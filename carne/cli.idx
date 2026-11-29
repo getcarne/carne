@@ -1,38 +1,38 @@
 nimTitle	cli	carne/cli.html	module carne/cli		0
 nim	nimbleVersionStr	carne/cli.html#nimbleVersionStr,string	proc nimbleVersionStr(spec: string): string		7
-nim	versionStr	carne/cli.html#versionStr	const versionStr		26
-nim	Span	carne/cli.html#Span	tuple Span		44
-nim	useColor	carne/cli.html#useColor	proc useColor(): bool		48
-nim	paint	carne/cli.html#paint,string,string	proc paint(s, code: string): string		55
-nim	label	carne/cli.html#label,string	proc label(s: string): string		61
-nim	grey	carne/cli.html#grey,string	proc grey(s: string): string		64
-nim	cmdHelp	carne/cli.html#cmdHelp,string,string	proc cmdHelp(cmd, comment: string)		67
-nim	flagHelp	carne/cli.html#flagHelp,string,string	proc flagHelp(flag, comment: string)		74
-nim	span	carne/cli.html#span,string,string	proc span(text: string; code = ""): Span		81
-nim	spansToStr	carne/cli.html#spansToStr,openArray[Span]	proc spansToStr(xs: openArray[Span]): string		85
-nim	spinnerActive	carne/cli.html#spinnerActive	proc spinnerActive(): bool		99
-nim	isTty	carne/cli.html#isTty	proc isTty(): bool		103
-nim	printBanner	carne/cli.html#printBanner	proc printBanner()		116
-nim	display	carne/cli.html#display,varargs[Span]	proc display(xs: varargs[Span])		127
-nim	displayError	carne/cli.html#displayError,string	proc displayError(x: string)		132
-nim	displayError	carne/cli.html#displayError,varargs[Span]	proc displayError(xs: varargs[Span])		137
-nim	displayWarning	carne/cli.html#displayWarning,string	proc displayWarning(x: string)		142
-nim	displayWarning	carne/cli.html#displayWarning,varargs[Span]	proc displayWarning(xs: varargs[Span])		147
-nim	displayInfo	carne/cli.html#displayInfo,string	proc displayInfo(x: string)		152
-nim	displayInfo	carne/cli.html#displayInfo,varargs[Span]	proc displayInfo(xs: varargs[Span])		157
-nim	displaySuccess	carne/cli.html#displaySuccess,string	proc displaySuccess(x: string)		162
-nim	displaySuccess	carne/cli.html#displaySuccess,varargs[Span]	proc displaySuccess(xs: varargs[Span])		167
-nim	Spinner	carne/cli.html#Spinner	object Spinner		191
-nim	startSpinner	carne/cli.html#startSpinner,string	proc startSpinner(msg: string): Spinner		195
-nim	stopSpinner	carne/cli.html#stopSpinner,Spinner	proc stopSpinner(s: var Spinner)		208
-nim	withSpinner	carne/cli.html#withSpinner.t,string,untyped	template withSpinner(msg: string; body: untyped): untyped		218
-nim	confirm	carne/cli.html#confirm,string	proc confirm(question: string): bool		228
-nim	findTestFiles	carne/cli.html#findTestFiles,string	proc findTestFiles(root = "tests"): seq[string]		240
-nim	resolveTestArg	carne/cli.html#resolveTestArg,string,string	proc resolveTestArg(arg: string; root = "tests"): string		251
-nim	carneCommands	carne/cli.html#carneCommands	const carneCommands		271
-nim	splitScriptArgs	carne/cli.html#splitScriptArgs,seq[string]	proc splitScriptArgs(raw: seq[string]): tuple[cli: seq[string], extra: seq[string]]		277
-nim	printHelp	carne/cli.html#printHelp	proc printHelp()		322
-nimgrp	displaywarning	carne/cli.html#displayWarning-procs-all	proc		142
-nimgrp	displayinfo	carne/cli.html#displayInfo-procs-all	proc		152
-nimgrp	displaysuccess	carne/cli.html#displaySuccess-procs-all	proc		162
-nimgrp	displayerror	carne/cli.html#displayError-procs-all	proc		132
+nim	versionStr	carne/cli.html#versionStr	const versionStr		38
+nim	Span	carne/cli.html#Span	tuple Span		54
+nim	useColor	carne/cli.html#useColor	proc useColor(): bool		58
+nim	paint	carne/cli.html#paint,string,string	proc paint(s, code: string): string		65
+nim	label	carne/cli.html#label,string	proc label(s: string): string		71
+nim	grey	carne/cli.html#grey,string	proc grey(s: string): string		74
+nim	cmdHelp	carne/cli.html#cmdHelp,string,string	proc cmdHelp(cmd, comment: string)		77
+nim	flagHelp	carne/cli.html#flagHelp,string,string	proc flagHelp(flag, comment: string)		84
+nim	span	carne/cli.html#span,string,string	proc span(text: string; code = ""): Span		91
+nim	spansToStr	carne/cli.html#spansToStr,openArray[Span]	proc spansToStr(xs: openArray[Span]): string		95
+nim	spinnerActive	carne/cli.html#spinnerActive	proc spinnerActive(): bool		109
+nim	isTty	carne/cli.html#isTty	proc isTty(): bool		113
+nim	printBanner	carne/cli.html#printBanner	proc printBanner()		126
+nim	display	carne/cli.html#display,varargs[Span]	proc display(xs: varargs[Span])		137
+nim	displayError	carne/cli.html#displayError,string	proc displayError(x: string)		142
+nim	displayError	carne/cli.html#displayError,varargs[Span]	proc displayError(xs: varargs[Span])		147
+nim	displayWarning	carne/cli.html#displayWarning,string	proc displayWarning(x: string)		152
+nim	displayWarning	carne/cli.html#displayWarning,varargs[Span]	proc displayWarning(xs: varargs[Span])		157
+nim	displayInfo	carne/cli.html#displayInfo,string	proc displayInfo(x: string)		162
+nim	displayInfo	carne/cli.html#displayInfo,varargs[Span]	proc displayInfo(xs: varargs[Span])		167
+nim	displaySuccess	carne/cli.html#displaySuccess,string	proc displaySuccess(x: string)		172
+nim	displaySuccess	carne/cli.html#displaySuccess,varargs[Span]	proc displaySuccess(xs: varargs[Span])		177
+nim	Spinner	carne/cli.html#Spinner	object Spinner		201
+nim	startSpinner	carne/cli.html#startSpinner,string	proc startSpinner(msg: string): Spinner		205
+nim	stopSpinner	carne/cli.html#stopSpinner,Spinner	proc stopSpinner(s: var Spinner)		218
+nim	withSpinner	carne/cli.html#withSpinner.t,string,untyped	template withSpinner(msg: string; body: untyped): untyped		228
+nim	confirm	carne/cli.html#confirm,string	proc confirm(question: string): bool		238
+nim	findTestFiles	carne/cli.html#findTestFiles,string	proc findTestFiles(root = "tests"): seq[string]		250
+nim	resolveTestArg	carne/cli.html#resolveTestArg,string,string	proc resolveTestArg(arg: string; root = "tests"): string		261
+nim	carneCommands	carne/cli.html#carneCommands	const carneCommands		281
+nim	splitScriptArgs	carne/cli.html#splitScriptArgs,seq[string]	proc splitScriptArgs(raw: seq[string]): tuple[cli: seq[string], extra: seq[string]]		287
+nim	printHelp	carne/cli.html#printHelp	proc printHelp()		332
+nimgrp	displaywarning	carne/cli.html#displayWarning-procs-all	proc		152
+nimgrp	displayinfo	carne/cli.html#displayInfo-procs-all	proc		162
+nimgrp	displaysuccess	carne/cli.html#displaySuccess-procs-all	proc		172
+nimgrp	displayerror	carne/cli.html#displayError-procs-all	proc		142

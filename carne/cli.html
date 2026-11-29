@@ -259,7 +259,7 @@
   <dt><pre><a href="#versionStr"><span class="Identifier">versionStr</span></a> <span class="Other">=</span> <span class="StringLit">&quot;0.1.9&quot;</span></pre></dt>
   <dd>
     
-    Binary version, kept in sync with carne.nimble by <tt class="docutils literal"><span class="pre"><span class="Identifier">tests</span><span class="Operator">/</span><span class="Identifier">test_cli</span><span class="Operator">.</span><span class="Identifier">nim</span></span></tt> (&quot;build version matches carne.nimble&quot;). Hardcoded instead of <tt class="docutils literal"><span class="pre"><span class="Identifier">staticRead</span><span class="Punctuation">(</span><span class="StringLit">&quot;../../carne.nimble&quot;</span><span class="Punctuation">)</span></span></tt>: installed layouts (clue strips <tt class="docutils literal"><span class="pre"><span class="Identifier">src</span><span class="Operator">/</span></span></tt>, so the importer is <tt class="docutils literal"><span class="pre"><span class="Identifier">packages</span><span class="Operator">/</span><span class="Identifier">carne</span><span class="Operator">/&lt;</span><span class="Identifier">ver</span><span class="Operator">&gt;/</span><span class="Identifier">carne</span><span class="Operator">/</span><span class="Identifier">cli</span><span class="Operator">.</span><span class="Identifier">nim</span></span></tt>) have no such relative file, which broke every downstream addon build with <tt class="docutils literal"><span class="pre"><span class="Identifier">cannot</span> <span class="Identifier">open</span> <span class="Identifier">file</span><span class="Punctuation">:</span> <span class="Operator">../../</span><span class="Identifier">carne</span><span class="Operator">.</span><span class="Identifier">nimble</span></span></tt>.
+    Binary version, always read from carne.nimble at compile time (CLI, help text and std tag resolution can never drift). The path is anchored at this file via <tt class="docutils literal"><span class="pre"><span class="Identifier">currentSourcePath</span></span></tt>, so downstream addon builds work from installed layouts too (<tt class="docutils literal"><span class="pre"><span class="Identifier">cannot</span> <span class="Identifier">open</span> <span class="Identifier">file</span><span class="Punctuation">:</span> <span class="Operator">../../</span><span class="Identifier">carne</span><span class="Operator">.</span><span class="Identifier">nimble</span></span></tt> otherwise).
     
   </dd>
 </div>
@@ -607,7 +607,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-11-29 17:40:21 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-11-29 18:07:05 UTC</small>
       </div>
     </div>
   </div>
