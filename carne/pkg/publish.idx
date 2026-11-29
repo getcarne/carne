@@ -1,37 +1,39 @@
 nimTitle	publish	carne/pkg/publish.html	module carne/pkg/publish		0
-nim	publishUpstream	carne/pkg/publish.html#publishUpstream	const publishUpstream		33
-nim	publishUpstreamUrl	carne/pkg/publish.html#publishUpstreamUrl	const publishUpstreamUrl		34
-nim	publishApiBase	carne/pkg/publish.html#publishApiBase	const publishApiBase		35
-nim	publishApiRoot	carne/pkg/publish.html#publishApiRoot	const publishApiRoot		36
-nim	publishDefaultBranch	carne/pkg/publish.html#publishDefaultBranch	const publishDefaultBranch		37
-nim	publishTokensFile	carne/pkg/publish.html#publishTokensFile	const publishTokensFile		38
-nim	tokensFileSuite	carne/pkg/publish.html#tokensFileSuite	const tokensFileSuite		39
-nim	tokensMinPasswordLen	carne/pkg/publish.html#tokensMinPasswordLen	const tokensMinPasswordLen		40
-nim	PublishOpts	carne/pkg/publish.html#PublishOpts	tuple PublishOpts		43
-nim	tokensFilePath	carne/pkg/publish.html#tokensFilePath,string	proc tokensFilePath(home = ""): string		46
-nim	checkTokensPassword	carne/pkg/publish.html#checkTokensPassword,string	proc checkTokensPassword(password: string)		53
-nim	tokensContentEncrypted	carne/pkg/publish.html#tokensContentEncrypted,string	proc tokensContentEncrypted(content: string): bool		59
-nim	encryptTokens	carne/pkg/publish.html#encryptTokens,string,string	proc encryptTokens(token, password: string): string		70
-nim	decryptTokens	carne/pkg/publish.html#decryptTokens,string,string	proc decryptTokens(content, password: string): string		89
-nim	writeTokensFile	carne/pkg/publish.html#writeTokensFile,string,string,string	proc writeTokensFile(path, token, password: string)		142
-nim	promptHidden	carne/pkg/publish.html#promptHidden,string	proc promptHidden(prompt: string): string		149
-nim	promptNewPassword	carne/pkg/publish.html#promptNewPassword	proc promptNewPassword(): string		156
-nim	setupTokensFile	carne/pkg/publish.html#setupTokensFile,string	proc setupTokensFile(path: string): string		166
-nim	loadPublishToken	carne/pkg/publish.html#loadPublishToken,string	proc loadPublishToken(path: string): string		178
-nim	tokensFileExposed	carne/pkg/publish.html#tokensFileExposed,string	proc tokensFileExposed(path: string): bool		210
-nim	splitPublishTags	carne/pkg/publish.html#splitPublishTags,string	proc splitPublishTags(s: string): seq[string]		219
-nim	normalizeRepoUrl	carne/pkg/publish.html#normalizeRepoUrl,string	proc normalizeRepoUrl(url: string): string		228
-nim	expandPublishForgeAlias	carne/pkg/publish.html#expandPublishForgeAlias,string	proc expandPublishForgeAlias(s: string): string		274
-nim	isPublishForgeAliasShape	carne/pkg/publish.html#isPublishForgeAliasShape,string	proc isPublishForgeAliasShape(s: string): bool		279
-nim	resolveRepoUrl	carne/pkg/publish.html#resolveRepoUrl,string	proc resolveRepoUrl(input: string): string		284
-nim	publishEntry	carne/pkg/publish.html#publishEntry,string,string,string,string,string,seq[string]	proc publishEntry(name, url, description, license, web: string; tags: seq[string]): JsonNode		294
-nim	entryExists	carne/pkg/publish.html#entryExists,JsonNode,string	proc entryExists(packagesJson: JsonNode; name: string): bool		310
-nim	insertEntrySorted	carne/pkg/publish.html#insertEntrySorted,JsonNode,JsonNode	proc insertEntrySorted(packagesJson: JsonNode; entry: JsonNode)		320
-nim	manifestKeywords	carne/pkg/publish.html#manifestKeywords,JsonNode	proc manifestKeywords(extra: JsonNode): seq[string]		334
-nim	manifestHomepage	carne/pkg/publish.html#manifestHomepage,JsonNode	proc manifestHomepage(extra: JsonNode): string		350
-nim	detectRepoUrl	carne/pkg/publish.html#detectRepoUrl,string	proc detectRepoUrl(dir: string): string		359
-nim	gitHubUser	carne/pkg/publish.html#gitHubUser,string	proc gitHubUser(token: string): string		383
-nim	ensureFork	carne/pkg/publish.html#ensureFork,string,string	proc ensureFork(user, token: string): bool		408
-nim	createPullRequest	carne/pkg/publish.html#createPullRequest,string,string,string,string,string	proc createPullRequest(token, user, branch, title, body: string): string		433
-nim	tokenCommand	carne/pkg/publish.html#tokenCommand,string	proc tokenCommand(home = ""): int		457
-nim	publishCommand	carne/pkg/publish.html#publishCommand,string,PublishOpts,string	proc publishCommand(dir: string; opts: PublishOpts; home = ""): int		478
+nim	publishUpstream	carne/pkg/publish.html#publishUpstream	const publishUpstream		34
+nim	publishUpstreamUrl	carne/pkg/publish.html#publishUpstreamUrl	const publishUpstreamUrl		35
+nim	publishApiBase	carne/pkg/publish.html#publishApiBase	const publishApiBase		36
+nim	publishApiRoot	carne/pkg/publish.html#publishApiRoot	const publishApiRoot		37
+nim	publishDefaultBranch	carne/pkg/publish.html#publishDefaultBranch	const publishDefaultBranch		38
+nim	publishTokensFile	carne/pkg/publish.html#publishTokensFile	const publishTokensFile		39
+nim	tokensFileSuite	carne/pkg/publish.html#tokensFileSuite	const tokensFileSuite		40
+nim	tokensMinPasswordLen	carne/pkg/publish.html#tokensMinPasswordLen	const tokensMinPasswordLen		41
+nim	PublishOpts	carne/pkg/publish.html#PublishOpts	tuple PublishOpts		44
+nim	tokensFilePath	carne/pkg/publish.html#tokensFilePath,string	proc tokensFilePath(home = ""): string		47
+nim	checkTokensPassword	carne/pkg/publish.html#checkTokensPassword,string	proc checkTokensPassword(password: string)		54
+nim	tokensContentEncrypted	carne/pkg/publish.html#tokensContentEncrypted,string	proc tokensContentEncrypted(content: string): bool		60
+nim	encryptTokens	carne/pkg/publish.html#encryptTokens,string,string	proc encryptTokens(token, password: string): string		71
+nim	decryptTokens	carne/pkg/publish.html#decryptTokens,string,string	proc decryptTokens(content, password: string): string		90
+nim	writeTokensFile	carne/pkg/publish.html#writeTokensFile,string,string,string	proc writeTokensFile(path, token, password: string)		143
+nim	promptHidden	carne/pkg/publish.html#promptHidden,string	proc promptHidden(prompt: string): string		150
+nim	promptNewPassword	carne/pkg/publish.html#promptNewPassword	proc promptNewPassword(): string		157
+nim	setupTokensFile	carne/pkg/publish.html#setupTokensFile,string	proc setupTokensFile(path: string): string		167
+nim	loadPublishToken	carne/pkg/publish.html#loadPublishToken,string	proc loadPublishToken(path: string): string		179
+nim	tokensFileExposed	carne/pkg/publish.html#tokensFileExposed,string	proc tokensFileExposed(path: string): bool		211
+nim	splitPublishTags	carne/pkg/publish.html#splitPublishTags,string	proc splitPublishTags(s: string): seq[string]		220
+nim	normalizeRepoUrl	carne/pkg/publish.html#normalizeRepoUrl,string	proc normalizeRepoUrl(url: string): string		229
+nim	expandPublishForgeAlias	carne/pkg/publish.html#expandPublishForgeAlias,string	proc expandPublishForgeAlias(s: string): string		275
+nim	isPublishForgeAliasShape	carne/pkg/publish.html#isPublishForgeAliasShape,string	proc isPublishForgeAliasShape(s: string): bool		280
+nim	resolveRepoUrl	carne/pkg/publish.html#resolveRepoUrl,string	proc resolveRepoUrl(input: string): string		285
+nim	publishEntry	carne/pkg/publish.html#publishEntry,string,string,string,string,string,seq[string]	proc publishEntry(name, url, description, license, web: string; tags: seq[string]): JsonNode		295
+nim	entryExists	carne/pkg/publish.html#entryExists,JsonNode,string	proc entryExists(packagesJson: JsonNode; name: string): bool		311
+nim	insertEntrySorted	carne/pkg/publish.html#insertEntrySorted,JsonNode,JsonNode	proc insertEntrySorted(packagesJson: JsonNode; entry: JsonNode)		321
+nim	manifestKeywords	carne/pkg/publish.html#manifestKeywords,JsonNode	proc manifestKeywords(extra: JsonNode): seq[string]		335
+nim	manifestHomepage	carne/pkg/publish.html#manifestHomepage,JsonNode	proc manifestHomepage(extra: JsonNode): string		351
+nim	detectRepoUrl	carne/pkg/publish.html#detectRepoUrl,string	proc detectRepoUrl(dir: string): string		360
+nim	gitHubUser	carne/pkg/publish.html#gitHubUser,string	proc gitHubUser(token: string): string		384
+nim	ensureFork	carne/pkg/publish.html#ensureFork,string,string	proc ensureFork(user, token: string): bool		409
+nim	redactCredentials	carne/pkg/publish.html#redactCredentials,string	proc redactCredentials(s: string): string		426
+nim	needsWorkflowScopeHint	carne/pkg/publish.html#needsWorkflowScopeHint,string	proc needsWorkflowScopeHint(output: string): bool		449
+nim	createPullRequest	carne/pkg/publish.html#createPullRequest,string,string,string,string,string	proc createPullRequest(token, user, branch, title, body: string): string		468
+nim	tokenCommand	carne/pkg/publish.html#tokenCommand,string	proc tokenCommand(home = ""): int		492
+nim	publishCommand	carne/pkg/publish.html#publishCommand,string,PublishOpts,string	proc publishCommand(dir: string; opts: PublishOpts; home = ""): int		513
