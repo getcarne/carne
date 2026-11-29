@@ -253,6 +253,18 @@
   <li><a class="reference" href="#hasKey%2CNimValue%2Cstring" title="hasKey(v: NimValue; key: string): bool">hasKey(v: NimValue; key: string): bool</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">hostArchName
+  <li><a class="reference" href="#hostArchName" title="hostArchName(): string">hostArchName(): string</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">hostOsName
+  <li><a class="reference" href="#hostOsName" title="hostOsName(): string">hostOsName(): string</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">hostPlatformTag
+  <li><a class="reference" href="#hostPlatformTag" title="hostPlatformTag(): string">hostPlatformTag(): string</a></li>
+
+</ul>
 <ul class="simple nested-toc-section">inHttpWorker
   <li><a class="reference" href="#inHttpWorker" title="inHttpWorker(): bool">inHttpWorker(): bool</a></li>
 
@@ -935,6 +947,39 @@
 </div>
 
 </div>
+<div id="hostArchName-procs-all">
+  <div id="hostArchName">
+  <dt><pre><span class="Keyword">proc</span> <a href="#hostArchName"><span class="Identifier">hostArchName</span></a><span class="Other">(</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">string</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+    
+    <tt class="docutils literal"><span class="pre"><span class="Identifier">arm64</span></span></tt> or <tt class="docutils literal"><span class="pre"><span class="Identifier">x86_64</span></span></tt> for the host. Falls back to <tt class="docutils literal"><span class="pre"><span class="Identifier">hostCPU</span></span></tt>.
+    
+  </dd>
+</div>
+
+</div>
+<div id="hostOsName-procs-all">
+  <div id="hostOsName">
+  <dt><pre><span class="Keyword">proc</span> <a href="#hostOsName"><span class="Identifier">hostOsName</span></a><span class="Other">(</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">string</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+    
+    <tt class="docutils literal"><span class="pre"><span class="Identifier">macos</span></span></tt> or <tt class="docutils literal"><span class="pre"><span class="Identifier">linux</span></span></tt> for the host (release assets, addon tags, <tt class="docutils literal"><span class="pre"><span class="Identifier">std</span><span class="Operator">/</span><span class="Identifier">os</span></span></tt>). Falls back to <tt class="docutils literal"><span class="pre"><span class="Identifier">hostOS</span></span></tt> anywhere else.
+    
+  </dd>
+</div>
+
+</div>
+<div id="hostPlatformTag-procs-all">
+  <div id="hostPlatformTag">
+  <dt><pre><span class="Keyword">proc</span> <a href="#hostPlatformTag"><span class="Identifier">hostPlatformTag</span></a><span class="Other">(</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">string</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+    
+    <tt class="docutils literal"><span class="pre"><span class="Identifier">macos</span><span class="Operator">-</span><span class="Identifier">arm64</span></span></tt> et al: baked into addon file names (<tt class="docutils literal"><span class="pre"><span class="Identifier">native</span><span class="Operator">/</span><span class="Identifier">foo</span><span class="Operator">.</span><span class="Identifier">macos</span><span class="Operator">-</span><span class="Identifier">arm64</span><span class="Operator">.</span><span class="Identifier">addon</span></span></tt>) and release assets.
+    
+  </dd>
+</div>
+
+</div>
 <div id="inHttpWorker-procs-all">
   <div id="inHttpWorker">
   <dt><pre><span class="Keyword">proc</span> <a href="#inHttpWorker"><span class="Identifier">inHttpWorker</span></a><span class="Other">(</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">bool</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
@@ -1605,7 +1650,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-11-27 18:15:15 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-11-29 16:49:31 UTC</small>
       </div>
     </div>
   </div>

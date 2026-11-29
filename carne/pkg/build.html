@@ -97,12 +97,24 @@
   <li><a class="reference" href="#closurePaths%2Cstring" title="closurePaths(srcFile: string; home = getHomeDir()): seq[string]">closurePaths(srcFile: string; home = getHomeDir()): seq[string]</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">defaultAddonOutput
+  <li><a class="reference" href="#defaultAddonOutput%2Cstring" title="defaultAddonOutput(inFile: string): string">defaultAddonOutput(inFile: string): string</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">discoverAddonInput
+  <li><a class="reference" href="#discoverAddonInput" title="discoverAddonInput(startDir = getCurrentDir()): string">discoverAddonInput(startDir = getCurrentDir()): string</a></li>
+
+</ul>
 <ul class="simple nested-toc-section">nimbleCarneDir
   <li><a class="reference" href="#nimbleCarneDir" title="nimbleCarneDir(): string">nimbleCarneDir(): string</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">nimbleRequires
   <li><a class="reference" href="#nimbleRequires%2Cstring" title="nimbleRequires(nimbleFile: string): seq[string]">nimbleRequires(nimbleFile: string): seq[string]</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">platformTag
+  <li><a class="reference" href="#platformTag" title="platformTag(): string">platformTag(): string</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">resolveCarneSrc
@@ -137,7 +149,7 @@
     <div class="section" id="6">
   <h1><a class="toc-backref" href="#6">Imports</a></h1>
   <dl class="item">
-    <a class="reference external" href="../cli.html">../cli</a>
+    <a class="reference external" href="../bridge.html">../bridge</a>, <a class="reference external" href="../cli.html">../cli</a>
   </dl>
 </div>
 <div class="section" id="10">
@@ -147,7 +159,7 @@
   <dt><pre><a href="#defaultAddonExt"><span class="Identifier">defaultAddonExt</span></a> <span class="Other">=</span> <span class="StringLit">&quot;.addon&quot;</span></pre></dt>
   <dd>
     
-    Canonical addon output: platform-independent name, so one JS wrapper loads it everywhere with no platform switch.
+    Canonical addon extension. File names carry the platform tag (<tt class="docutils literal"><span class="pre"><span class="Identifier">native</span><span class="Operator">/</span><span class="Identifier">foo</span><span class="Operator">.</span><span class="Identifier">macos</span><span class="Operator">-</span><span class="Identifier">arm64</span><span class="Operator">.</span><span class="Identifier">addon</span></span></tt>); explicit <tt class="docutils literal"><span class="pre"><span class="Operator">.</span><span class="Identifier">addon</span></span></tt> outputs are still honored verbatim as an escape hatch.
     
   </dd>
 </div>
@@ -228,6 +240,30 @@
 </div>
 
 </div>
+<div id="defaultAddonOutput-procs-all">
+  <div id="defaultAddonOutput,string">
+  <dt><pre><span class="Keyword">proc</span> <a href="#defaultAddonOutput%2Cstring"><span class="Identifier">defaultAddonOutput</span></a><span class="Other">(</span><span class="Identifier">inFile</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">string</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+    
+    <tt class="docutils literal"><span class="pre"><span class="Operator">&lt;</span><span class="Identifier">dir</span><span class="Operator">&gt;/&lt;</span><span class="Identifier">name</span><span class="Operator">&gt;.&lt;</span><span class="Identifier">os</span><span class="Operator">&gt;-&lt;</span><span class="Identifier">arch</span><span class="Operator">&gt;.</span><span class="Identifier">addon</span></span></tt> next to <tt class="docutils literal"><span class="pre"><span class="Identifier">inFile</span></span></tt>.
+    
+  </dd>
+</div>
+
+</div>
+<div id="discoverAddonInput-procs-all">
+  <div id="discoverAddonInput">
+  <dt><pre><span class="Keyword">proc</span> <a href="#discoverAddonInput"><span class="Identifier">discoverAddonInput</span></a><span class="Other">(</span><span class="Identifier">startDir</span> <span class="Other">=</span> <span class="Identifier">getCurrentDir</span><span class="Other">(</span><span class="Other">)</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">string</span> {.
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">ValueError</span><span class="Other">,</span> <span class="Identifier">OSError</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">ReadDirEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+    
+    Addon source for the project at <tt class="docutils literal"><span class="pre"><span class="Identifier">startDir</span></span></tt>: the nearest .nimble walking up names it (<tt class="docutils literal"><span class="pre"><span class="Identifier">foo</span><span class="Operator">.</span><span class="Identifier">nimble</span></span></tt> -&gt; <tt class="docutils literal"><span class="pre"><span class="Operator">&lt;</span><span class="Identifier">root</span><span class="Operator">&gt;/</span><span class="Identifier">native</span><span class="Operator">/</span><span class="Identifier">foo</span><span class="Operator">.</span><span class="Identifier">nim</span></span></tt>). &quot;&quot; when there is no project or no source (caller errors out).
+    
+  </dd>
+</div>
+
+</div>
 <div id="nimbleCarneDir-procs-all">
   <div id="nimbleCarneDir">
   <dt><pre><span class="Keyword">proc</span> <a href="#nimbleCarneDir"><span class="Identifier">nimbleCarneDir</span></a><span class="Other">(</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">string</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">ExecIOEffect</span><span class="Other">,</span> <span class="Identifier">ReadIOEffect</span><span class="Other">,</span>
@@ -247,6 +283,17 @@
   <dd>
     
     Dependency names from a .nimble file's <tt class="docutils literal"><span class="pre"><span class="Identifier">requires</span></span></tt> lines (<tt class="docutils literal"><span class="pre"><span class="Identifier">requires</span> <span class="StringLit">&quot;name ...&quot;</span></span></tt>; comma forms included, <tt class="docutils literal"><span class="pre"><span class="Identifier">nim</span></span></tt> skipped).
+    
+  </dd>
+</div>
+
+</div>
+<div id="platformTag-procs-all">
+  <div id="platformTag">
+  <dt><pre><span class="Keyword">proc</span> <a href="#platformTag"><span class="Identifier">platformTag</span></a><span class="Other">(</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">string</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+    
+    <tt class="docutils literal"><span class="pre"><span class="Identifier">macos</span><span class="Operator">-</span><span class="Identifier">arm64</span></span></tt>, <tt class="docutils literal"><span class="pre"><span class="Identifier">macos</span><span class="Operator">-</span><span class="Identifier">x86_64</span></span></tt>, <tt class="docutils literal"><span class="pre"><span class="Identifier">linux</span><span class="Operator">-</span><span class="Identifier">x86_64</span></span></tt> or <tt class="docutils literal"><span class="pre"><span class="Identifier">linux</span><span class="Operator">-</span><span class="Identifier">arm64</span></span></tt> for the host running this binary. Baked into addon file names (<tt class="docutils literal"><span class="pre"><span class="Identifier">native</span><span class="Operator">/</span><span class="Identifier">foo</span><span class="Operator">.</span><span class="Identifier">macos</span><span class="Operator">-</span><span class="Identifier">arm64</span><span class="Operator">.</span><span class="Identifier">addon</span></span></tt>) so one directory can hold prebuilts for every target and the loader picks its own.
     
   </dd>
 </div>
@@ -309,7 +356,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-11-27 18:15:21 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-11-29 16:49:39 UTC</small>
       </div>
     </div>
   </div>

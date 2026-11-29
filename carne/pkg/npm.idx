@@ -1,0 +1,14 @@
+nimTitle	npm	carne/pkg/npm.html	module carne/pkg/npm		0
+nim	npmRegistryUrl	carne/pkg/npm.html#npmRegistryUrl	const npmRegistryUrl		37
+nim	NpmSpec	carne/pkg/npm.html#NpmSpec	object NpmSpec		47
+nim	NpmPick	carne/pkg/npm.html#NpmPick	object NpmPick		52
+nim	NpmSession	carne/pkg/npm.html#NpmSession	object NpmSession		59
+nim	newNpmSession	carne/pkg/npm.html#newNpmSession	proc newNpmSession(): NpmSession		70
+nim	splitNpmSpec	carne/pkg/npm.html#splitNpmSpec,string	proc splitNpmSpec(spec: string): NpmSpec		75
+nim	npmEncodeName	carne/pkg/npm.html#npmEncodeName,string	proc npmEncodeName(name: string): string		122
+nim	npmPackument	carne/pkg/npm.html#npmPackument,DatpkgrConfig,NpmSession,string	proc npmPackument(cfg: DatpkgrConfig; session: var NpmSession; name: string): JsonNode		133
+nim	npmRangeSatisfies	carne/pkg/npm.html#npmRangeSatisfies,string,string	proc npmRangeSatisfies(versionStr, rangeStr: string): bool		373
+nim	pickNpmVersion	carne/pkg/npm.html#pickNpmVersion,string,string,JsonNode	proc pickNpmVersion(name, wanted: string; pack: JsonNode): NpmPick		395
+nim	pkgInstallNpm	carne/pkg/npm.html#pkgInstallNpm,DatpkgrConfig,string	proc pkgInstallNpm(cfg: DatpkgrConfig; spec: string; verbose = true): bool		840
+nim	pkgUpdateNpm	carne/pkg/npm.html#pkgUpdateNpm,DatpkgrConfig,string	proc pkgUpdateNpm(cfg: DatpkgrConfig; spec: string; verbose = true): bool		865
+nim	pkgUpdateAllNpm	carne/pkg/npm.html#pkgUpdateAllNpm,DatpkgrConfig	proc pkgUpdateAllNpm(cfg: DatpkgrConfig; verbose = true): bool		912
