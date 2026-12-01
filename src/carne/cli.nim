@@ -339,6 +339,7 @@ proc printHelp*() =
   echo ""
   echo label("Scripting:")
   cmdHelp("run <script.js> [args]", "run a .js file (script args pass through verbatim)")
+  flagHelp("--native", "pure-Nim VanCode engine (experimental, sync subset)")
   cmdHelp("test [file] [...]", "run tests/**/*.test.js (or the given file)")
   cmdHelp("build [input.nim [output]]", "compile a native addon (.addon)")
   flagHelp("--release", "optimized build (-d:release)")

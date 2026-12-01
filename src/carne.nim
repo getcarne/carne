@@ -26,8 +26,21 @@ when isMainModule:
   import ./carne/gen/addon as genaddon
   import ./carne/gen/bundle as genbundle
 
-  proc runScriptFile(filePath: string; extraArgs: seq[string]): int =
+  proc runScriptFile(filePath: string; extraArgs: seq[string];
+      engine: EngineKind = ekJsc): int =
     ## Execute JS from a file
+    if engine == ekNative:
+      try:
+        let res = runFileEx(filePath, extraArgs, engine)
+        if res.output.len > 0:
+          echo res.output
+        return res.code
+      except CarneError as e:
+        displayError(e.msg)
+        return 1
+      except IOError as e:
+        displayError(e.msg)
+        return 1
     initPkgLoaderLazy()
     initStdDispatcher()
     try:
@@ -189,13 +202,13 @@ when isMainModule:
       printPkgHelp()
       return 1
 
-  proc runTestFiles(files: seq[string]): int =
+  proc runTestFiles(files: seq[string]; engine: EngineKind = ekJsc): int =
     ## Runs each test file in a fresh runtime (std/test owns
     ## semantics; the driver only isolates and summarizes).
     var failedFiles: seq[string] = @[]
     for f in files:
       display(span(grey("# " & f)))
-      if runScriptFile(f, @[]) == 0:
+      if runScriptFile(f, @[], engine) == 0:
         discard
       else:
         failedFiles.add(f)
@@ -208,7 +221,7 @@ when isMainModule:
           " files: " & failedFiles.join(", "))
     if failedFiles.len == 0: 0 else: 1
 
-  proc runTestCommand(args: seq[string]): int =
+  proc runTestCommand(args: seq[string]; engine: EngineKind = ekJsc): int =
     ## `carne test` runs tests/**/*.test.js; `carne test <file>`
     ## runs the given test module (file-only).
     if args.len == 0:
@@ -219,7 +232,7 @@ when isMainModule:
         else:
           displayError("no test files found (tests/**/*.test.js)")
         return 1
-      return runTestFiles(files)
+      return runTestFiles(files, engine)
     var files: seq[string] = @[]
     for a in args:
       let f = resolveTestArg(a)
@@ -227,7 +240,7 @@ when isMainModule:
         displayError("test file not found: `" & a & "`")
         return 1
       files.add(f)
-    return runTestFiles(files)
+    return runTestFiles(files, engine)
 
   proc runBump(args: seq[string]; level, dep, missing: string): int =
     ## `carne bump [semver] [--level=..] [--dep=..]`: semver bumps for
@@ -429,6 +442,7 @@ when isMainModule:
     var buildRelease = false
     var isattyFlag = ""
     var hasIsatty = false
+    var useNative = false
     # Verbatim script tail: for `run <script> ...` (and a bare
     # `<script> ...`) everything after the script path bypasses
     # carne's option parser and reaches the script untouched.
@@ -516,6 +530,12 @@ when isMainModule:
           # --compat (bare flag): bare require("name") resolves from
           # installed packages, like pkg/name (npm/Node compat).
           compatNpm = true
+        of "native":
+          # --native (bare flag, before the script): pure-Nim VanCode
+          # engine (experimental, sync subset). Must precede the script
+          # path (see splitScriptArgs): everything after the script
+          # belongs to the script verbatim.
+          useNative = val notin ["false", "0"]
         else:
           displayError("unknown option --" & key)
           printHelp()
@@ -553,7 +573,8 @@ when isMainModule:
         return 1
       let script = positionals[0]
       let extra = if positionals.len > 1: positionals[1 .. ^1] else: @[]
-      return runScriptFile(script, extra & runExtra)
+      let eng = if useNative: ekNative else: ekJsc
+      return runScriptFile(script, extra & runExtra, eng)
     of "pkg":
       # package management on the ~/.carne home
       return runPkg(positionals, pkgUrl, pkgTags, pkgWeb, pkgDryRun, pkgYes,
@@ -569,7 +590,8 @@ when isMainModule:
       return runUpgrade(positionals, pkgDryRun)
     of "test":
       # test runner over tests/**/*.test.js
-      return runTestCommand(positionals)
+      let eng = if useNative: ekNative else: ekJsc
+      return runTestCommand(positionals, eng)
     of "build":
       # compile a native addon: project (no args), file (one arg),
       # or explicit input + output.
@@ -604,7 +626,8 @@ when isMainModule:
     else:
       # default command: a bare script path runs like `run <script>`
       if positionals.len >= 0 and fileExists(command):
-        return runScriptFile(command, positionals & runExtra)
+        let eng = if useNative: ekNative else: ekJsc
+        return runScriptFile(command, positionals & runExtra, eng)
       displayError("unknown command `" & command & "`")
       printHelp()
       return 1

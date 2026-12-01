@@ -20,8 +20,11 @@ import powpow/loop
 import ./bridge
 import ./modules
 import ./std/timers
+import ./jsnative/engine
+import ./jsnative/runtime as nativeRuntime
 
 export bridge
+export engine
 
 var logLock: Lock
 var logLockState: Atomic[int]
@@ -231,12 +234,16 @@ var loopCreatedLastRun* = false
   ## loop. Pure-sync scripts must leave it false (lazy loop contract).
 
 proc runCodeEx*(code: string; sourceURL = "script.js";
-    argv: seq[string] = @[]; baseDir = ""): tuple[output: string, code: int] =
+    argv: seq[string] = @[]; baseDir = ""; engine = ekJsc): tuple[output: string, code: int] =
   ## Evaluates `code`, drains async work, returns the completion value
   ## ("" for undefined) and the process exit code. Raises CarneError on
   ## JS exceptions (eval-time or uncaught async). The event loop is
   ## created lazily: pure-sync scripts never pay for it. `baseDir` seeds
   ## relative `require("./...")` for file-backed runs (see runFileEx).
+  ## `engine=ekNative` routes to the pure-Nim VanCode pipeline
+  ## (experimental, sync subset, no require/std/timers).
+  if engine == ekNative:
+    return nativeRuntime.runNativeCodeEx(code, sourceURL, argv, baseDir)
   let rt = Runtime(ctx: nil, argv: argv, loop: nil, pending: 0,
     exitRequested: false, exitCode: 0, uncaught: "",
     instances: initTable[string, JSObjectRef](), moduleStack: @[],
@@ -338,9 +345,11 @@ proc runCode*(code: string; sourceURL = "script.js";
   runCodeEx(code, sourceURL, argv).output
 
 proc runFileEx*(path: string;
-    extraArgs: seq[string] = @[]): tuple[output: string, code: int] =
+    extraArgs: seq[string] = @[]; engine = ekJsc): tuple[output: string, code: int] =
   ## Reads `path` and evaluates it. process.argv is
   ## ["carne", path, extraArgs...]. Raises CarneError / IOError.
+  if engine == ekNative:
+    return nativeRuntime.runNativeFileEx(path, extraArgs)
   let code = readFile(path)
   let argv = @["carne", path] & extraArgs
   runCodeEx(code, sourceURL = path, argv = argv,
