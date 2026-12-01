@@ -1,0 +1,13 @@
+nimTitle	bundle	carne/gen/bundle.html	module carne/gen/bundle		0
+nim	BundleError	carne/gen/bundle.html#BundleError	object BundleError		25
+nim	bfES	carne/gen/bundle.html#bfES	BundleFormat.bfES		28
+nim	bfCJS	carne/gen/bundle.html#bfCJS	BundleFormat.bfCJS		28
+nim	bfIIFE	carne/gen/bundle.html#bfIIFE	BundleFormat.bfIIFE		28
+nim	bfUMD	carne/gen/bundle.html#bfUMD	BundleFormat.bfUMD		28
+nim	bfAMD	carne/gen/bundle.html#bfAMD	BundleFormat.bfAMD		28
+nim	bfSystem	carne/gen/bundle.html#bfSystem	BundleFormat.bfSystem		28
+nim	BundleFormat	carne/gen/bundle.html#BundleFormat	enum BundleFormat		28
+nim	parseBundleFormat	carne/gen/bundle.html#parseBundleFormat,string	proc parseBundleFormat(s: string): BundleFormat		37
+nim	toSqueezyFormat	carne/gen/bundle.html#toSqueezyFormat,BundleFormat	proc toSqueezyFormat(f: BundleFormat): OutputFormat		59
+nim	isJsExt	carne/gen/bundle.html#isJsExt,string	proc isJsExt(ext: string): bool		69
+nim	bundleCommand	carne/gen/bundle.html#bundleCommand,string,string,string,seq[string],seq[string]	proc bundleCommand(entry, output: string; minify = true; mangle = false;\n              sourceMap = false; preserveComments = false; format = bfES;\n              moduleName = ""; externals: seq[string] = @[];\n              nodePaths: seq[string] = @[]): int		86
