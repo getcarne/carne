@@ -155,6 +155,32 @@ test "native: errors raise CarneError":
   expect CarneError:
     discard runCodeEx("let = ;", engine = ekNative)
 
+test "native: numeric literals":
+  check runCodeEx("0xFF;", engine = ekNative).output == "255"
+  check runCodeEx("0b101;", engine = ekNative).output == "5"
+  check runCodeEx("0o17;", engine = ekNative).output == "15"
+  check runCodeEx("1_000;", engine = ekNative).output == "1000"
+  check runCodeEx("1e3;", engine = ekNative).output == "1000"
+
+test "native: bitwise ops (32-bit)":
+  check runCodeEx("5 & 3;", engine = ekNative).output == "1"
+  check runCodeEx("5 | 3;", engine = ekNative).output == "7"
+  check runCodeEx("5 ^ 3;", engine = ekNative).output == "6"
+  check runCodeEx("~5;", engine = ekNative).output == "-6"
+  check runCodeEx("1 << 4;", engine = ekNative).output == "16"
+  check runCodeEx("256 >> 4;", engine = ekNative).output == "16"
+  check runCodeEx("-1 >>> 1;", engine = ekNative).output == "2147483647"
+  check runCodeEx("0xFFFFFFFF | 0;", engine = ekNative).output == "-1"
+  check runCodeEx("\"5\" & \"3\";", engine = ekNative).output == "1"
+  check runCodeEx("let m = 12; m &= 10; m;", engine = ekNative).output == "8"
+  check runCodeEx("let o = 5; o |= 3; o;", engine = ekNative).output == "7"
+  check runCodeEx("let s = 1; s <<= 4; s;", engine = ekNative).output == "16"
+
+test "native: comma sequences in parens":
+  check runCodeEx("(1, 2, 3);", engine = ekNative).output == "3"
+  check runCodeEx("(1 + 1, 2 + 2);", engine = ekNative).output == "4"
+  check runCodeEx("let x = (1, 2); x;", engine = ekNative).output == "2"
+
 test "native: unsupported constructs raise CarneError":
   for src in ["class A {}",
       "try { x(); } catch (e) {}",
@@ -168,7 +194,15 @@ test "native: unsupported constructs raise CarneError":
       "let o = {...a};",
       "let o = {m() {}};",
       "foo(() => 1);",
-      "foo`bar`;"]:
+      "foo`bar`;",
+      "let r = x instanceof Foo;",
+      "let v = void 0;",
+      "delete o.k;",
+      "let n = 5n;",
+      "let o = {[...k]: 1};",
+      "let o = {a, ...b};",
+      "function f(cb) { return 1; } f(() => 2);",
+      "let a = [1, ...b];"]:
     expect CarneError:
       discard runCodeEx(src, engine = ekNative)
 

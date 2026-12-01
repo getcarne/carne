@@ -15,24 +15,29 @@
 # - `if (c) s [else s]`, `while (c) s`, `for (init; cond; upd) s`,
 #   `for (x of arr)` / `for await (x of arr)`, `{ stmts }`
 # - arrows: `x => e`, `(a, b) => e`, `(a, b) => { ... }`, IIFE
-#   `(() => e)()`; statement `let f = (...) => ...` becomes a named proc
+#   `(() => e)()`; statement `let f = (...) => ...` and
+#   `let f = function ...` become named procs
 # - template literals `` `a${b}c` `` (nested supported, no tagged templates)
 # - `cond ? a : b`, `a ?? b`, `a?.b` / `a?.[i]` / `f?.(args)`
-# - object `{k: v, "s": v, {a} shorthand, [lit]: v}`, arrays (holes are nil)
-# - `console.log(a, ...)` / `print(a, ...)` desugared to `echo(...)`
-# - expressions: `=`, `||`, `&&`, `== != === !== < <= > >=`,
-#   `+ - * / % **`, prefix `++ --`, postfix `++ --`, unary `- ! typeof`,
-#   calls, `a.b`, `a[i]`
-# - literals: int, float, "str", 'str', true/false, null, undefined (-> nil)
-# - comments `//` and `/* */`, semicolons optional (newline-tolerant)
+# - expressions: full JS precedence (`=`, `?:`, `||`, `??`, `&&`, `|`,
+#   `^`, `&`, `== != === !==`, `< <= > >=`, `<< >> >>>`, `+ -`, `* / %`,
+#   `**`), assignment/compound forms, unary `- + ! ~ typeof`,
+#   calls, `a.b`, `a[i]`, paren-group comma sequences (via `seq2`)
+# - literals: ints (decimal, `0x`/`0b`/`0o`, separators, legacy sloppy
+#   octal), floats incl. exponents, "str", 'str', true/false, null,
+#   undefined (-> nil). No BigInt literals (clear error).
+# - comments `//` and `/* */`, semicolons optional (newline-tolerant;
+#   ASI hazards like `)\\n(` split into two statements instead of
+#   continuing the call — standard style unaffected)
 #
 # Explicitly rejected with a clear error (JSC fallback: drop `--native`):
 # classes, `try/catch/finally`, `switch`, `throw`, `import/export`,
-# `new`, `this`/`super`, generators/`yield`, `await`, object spread and
-# methods, `for-in`, `delete`/`void`, labels, tagged templates, regex
-# literals (a `/` starts division). First-class proc values (callbacks
-# as arguments, methods, `a?.b()` optional method calls) are unsupported:
-# indirect calls do not round-trip through the VM yet.
+# `new`, `this`/`super`, generators/`yield`, `await`, `instanceof`,
+# object spread and methods, `for-in`, `delete`/`void`, labels, tagged
+# templates, regex literals (a `/` starts division). First-class proc
+# values (callbacks as arguments, methods, `a?.b()` optional method
+# calls) are unsupported: indirect calls do not round-trip through
+# the VM yet.
 # Known desugar caveats (documented in plans/js-native-vancode.md):
 # arrows do not close over locals, `??`/`?.` evaluate a side-effectful
 # LHS twice, member compound assignment evaluates the receiver twice,
@@ -50,7 +55,8 @@ type
     tkEof, tkIdent, tkInt, tkFloat, tkString, tkTemplate, tkBool, tkNull, tkUndef,
     tkLet, tkConst, tkVar, tkFunction, tkReturn, tkIf, tkElse,
     tkWhile, tkDo, tkFor, tkBreak, tkContinue, tkTypeof,
-    tkIn, tkOf, tkSwitch, tkCase, tkDefault, tkTry, tkCatch, tkFinally,
+    tkIn, tkOf, tkInstanceof,
+    tkSwitch, tkCase, tkDefault, tkTry, tkCatch, tkFinally,
     tkClass, tkExtends, tkThrow, tkImport, tkExport, tkNew,
     tkThis, tkSuper, tkDebugger, tkWith, tkPunct, tkOp
 
@@ -228,6 +234,21 @@ proc readTemplate(p: var Parser, startLn, startCol: int): Tok =
   raise (ref JsParseError)(msg: "unterminated template literal",
     ln: startLn, col: startCol)
 
+proc parseRadixInt(digits: string, base: int): int64 =
+  ## Integer literal in an explicit radix (wraps on overflow).
+  result = 0
+  for ch in digits:
+    let d =
+      if ch in '0'..'9': ord(ch) - ord('0')
+      elif ch in 'a'..'f': ord(ch) - ord('a') + 10
+      elif ch in 'A'..'F': ord(ch) - ord('A') + 10
+      else: raise newException(ValueError, "bad digit in numeric literal")
+    if d >= base:
+      raise newException(ValueError, "bad digit in numeric literal")
+    result = result * base.int64 + d.int64
+
+proc isOctDigit(c: char): bool = c in {'0'..'7'}
+
 proc readTok(p: var Parser): Tok =
   p.skipWsAndComments()
   result = Tok(kind: tkEof, ln: p.ln, col: p.col)
@@ -272,11 +293,36 @@ proc readTok(p: var Parser): Tok =
   # template literals (`...${expr}...`): scan raw, split at parse time
   if c == '`':
     return p.readTemplate(startLn, startCol)
-  # numbers
+  # numbers (decimal, hex/binary/octal, separators, exponents)
   if c.isDigit() or (c == '.' and p.pos + 1 < p.src.len and p.src[p.pos+1].isDigit()):
+    # radix prefixes: 0x 0b 0o (also 0X 0B 0O)
+    if c == '0' and p.pos + 1 < p.src.len and p.src[p.pos+1] in {'x', 'X', 'b', 'B', 'o', 'O'}:
+      let base = case p.src[p.pos+1]
+        of 'x', 'X': 16
+        of 'b', 'B': 2
+        else: 8
+      var j = p.pos + 2
+      var digits = ""
+      while j < p.src.len and (p.src[j] in {'0'..'9', 'a'..'f', 'A'..'F'} or p.src[j] == '_'):
+        if p.src[j] != '_':
+          digits.add(p.src[j])
+        inc j
+      if digits.len == 0:
+        raise (ref JsParseError)(msg: "bad numeric literal", ln: startLn, col: startCol)
+      if j < p.src.len and p.src[j] == 'n':
+        raise (ref JsParseError)(msg: "BigInt literals are not yet supported " &
+          "in the native engine (run without --native to use JavaScriptCore)",
+          ln: startLn, col: startCol)
+      try:
+        let v = parseRadixInt(digits, base)
+        inc p.col, j - p.pos
+        p.pos = j
+        return Tok(kind: tkInt, i: v, ln: startLn, col: startCol)
+      except ValueError:
+        raise (ref JsParseError)(msg: "bad numeric literal", ln: startLn, col: startCol)
     var j = p.pos
     var hasDot = false
-    while j < p.src.len and (p.src[j].isDigit() or p.src[j] == '.'):
+    while j < p.src.len and (p.src[j].isDigit() or p.src[j] == '.' or p.src[j] == '_'):
       if p.src[j] == '.':
         if hasDot: break
         hasDot = true
@@ -286,13 +332,35 @@ proc readTok(p: var Parser): Tok =
       var k = j + 1
       if k < p.src.len and p.src[k] in {'+', '-'}: inc k
       var digits = 0
-      while k < p.src.len and p.src[k].isDigit():
+      while k < p.src.len and (p.src[k].isDigit() or p.src[k] == '_'):
         inc k
         inc digits
       if digits > 0:
         j = k
         hasDot = true
-    let lex = p.src[p.pos ..< j]
+    if j < p.src.len and p.src[j] == 'n':
+      raise (ref JsParseError)(msg: "BigInt literals are not yet supported " &
+        "in the native engine (run without --native to use JavaScriptCore)",
+        ln: startLn, col: startCol)
+    var lex = p.src[p.pos ..< j]
+    # numeric separators have no value
+    lex = lex.replace("_", "")
+    # legacy octal: leading 0 with all-octal digits (sloppy JS)
+    if not hasDot and lex.len > 1 and lex[0] == '0':
+      var allOct = true
+      for ch in lex:
+        if not ch.isOctDigit:
+          allOct = false
+          break
+      if allOct:
+        try:
+          let v = parseRadixInt(lex, 8)
+          let width = j - p.pos
+          inc p.pos, width
+          inc p.col, width
+          return Tok(kind: tkInt, i: v, ln: startLn, col: startCol)
+        except ValueError:
+          discard
     let width = j - p.pos
     inc p.pos, width
     inc p.col, width
@@ -329,6 +397,7 @@ proc readTok(p: var Parser): Tok =
     of "typeof": return Tok(kind: tkTypeof, s: w, ln: startLn, col: startCol)
     of "in": return Tok(kind: tkIn, s: w, ln: startLn, col: startCol)
     of "of": return Tok(kind: tkOf, s: w, ln: startLn, col: startCol)
+    of "instanceof": return Tok(kind: tkInstanceof, s: w, ln: startLn, col: startCol)
     of "switch": return Tok(kind: tkSwitch, s: w, ln: startLn, col: startCol)
     of "case": return Tok(kind: tkCase, s: w, ln: startLn, col: startCol)
     of "default": return Tok(kind: tkDefault, s: w, ln: startLn, col: startCol)
@@ -363,7 +432,13 @@ proc readTok(p: var Parser): Tok =
     inc p.pos, 3
     inc p.col, 3
     return Tok(kind: tkOp, s: "...", ln: startLn, col: startCol)
-  # multi-char ops (=== !== >>> <<= >>= ** etc; unsupported ones error later)
+  # `>>>=` is four chars; check before the three-char ops
+  let four = if p.pos + 3 < p.src.len: p.src[p.pos .. p.pos+3] else: ""
+  if four == ">>>=":
+    inc p.pos, 4
+    inc p.col, 4
+    return Tok(kind: tkOp, s: ">>>=", ln: startLn, col: startCol)
+  # multi-char ops (=== !== >>> <<= >>= **= etc; unsupported ones error later)
   let three = if p.pos + 2 < p.src.len: p.src[p.pos .. p.pos+2] else: ""
   if three in ["===", "!==", ">>>", "<<=", ">>=", "**="]:
     inc p.pos, 3
@@ -371,7 +446,7 @@ proc readTok(p: var Parser): Tok =
     return Tok(kind: tkOp, s: three, ln: startLn, col: startCol)
   let two = if p.pos + 1 < p.src.len: p.src[p.pos .. p.pos+1] else: ""
   if two in ["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=",
-      "++", "--", "**", "<<", ">>", "=>", "??"]:
+      "++", "--", "**", "<<", ">>", "=>", "??", "&=", "|=", "^="]:
     inc p.pos, 2
     inc p.col, 2
     return Tok(kind: tkOp, s: two, ln: startLn, col: startCol)
@@ -793,16 +868,23 @@ proc isArrowAhead(p: var Parser): bool =
   false
 
 proc infixPrec(op: string): int =
+  ## JS operator precedence (low to high). Assignment-family ops all sit
+  ## at 1 and parse their RHS with minPrec 1 (right-associative).
   case op
-  of "=": 1
+  of "=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=",
+      "<<=", ">>=", ">>>=": 1
   of "||", "or": 2
   of "??": 2
   of "&&", "and": 3
-  of "==", "!=", "===", "!==": 4
-  of "<", "<=", ">", ">=": 5
-  of "+", "-", "+=", "-=", "**=": 6
-  of "*", "/", "%", "*=", "/=", "%=": 7
-  of "**": 9
+  of "|": 4
+  of "^": 5
+  of "&": 6
+  of "==", "!=", "===", "!==": 7
+  of "<", "<=", ">", ">=": 8
+  of "<<", ">>", ">>>": 9
+  of "+", "-": 10
+  of "*", "/", "%": 11
+  of "**": 13
   else: -1
 
 proc parsePrimary(p: var Parser): Node =
@@ -832,16 +914,16 @@ proc parsePrimary(p: var Parser): Node =
     result = ast.newNil()
   of tkIdent:
     discard p.next()
-    if t.s in ["await", "yield"]:
-      raise err(t, "'" & t.s & "' is not yet supported in the native engine " &
-        "(run without --native to use JavaScriptCore)")
+    if t.s in ["await", "yield", "void", "delete"]:
+      raise err(t, "'" & t.s & "' is not yet supported in the native " &
+        "engine (run without --native to use JavaScriptCore)")
     result = ast.newIdent(t.s, t.ln, t.col)
   of tkTypeof:
     discard p.next()
     # vancode's `typeof` prefix evaluates and discards (pushes nothing),
     # so desugar to the runtime `jsTypeof` dispatch instead.
-    result = ast.newTree(nkCall, ast.newIdent("jsTypeof"), p.parseExpr(9))
-  of tkNew, tkThis, tkSuper:
+    result = ast.newTree(nkCall, ast.newIdent("jsTypeof"), p.parseExpr(13))
+  of tkNew, tkThis, tkSuper, tkInstanceof:
     raise err(t, "'" & t.s & "' is not yet supported in the native engine " &
       "(run without --native to use JavaScriptCore)")
   of tkPunct:
@@ -855,6 +937,14 @@ proc parsePrimary(p: var Parser): Node =
         p.expectPunct(")")
         return result
       result = p.parseExpr()
+      # comma sequences live in paren groups only (`(a, b, c)` evaluates
+      # left to right and yields the last). Desugared to nested `seq2`
+      # host calls: vancode's native `,` infix drops the wrong stack slot
+      # for non-void left sides (upstream quirk, see plans doc).
+      while p.atPunct(","):
+        discard p.next()
+        let rhs = p.parseExpr()
+        result = ast.newTree(nkCall, ast.newIdent("seq2"), result, rhs)
       p.expectPunct(")")
     elif t.s == "[":
       # array literal (holes are nil; spread needs concat: not yet)
@@ -948,15 +1038,19 @@ proc parsePrimary(p: var Parser): Node =
       # only handles bools (anything else hits an early return that
       # emits nothing, leaving the operand un-negated on the stack).
       result = ast.newTree(nkCall, ast.newIdent("jsNot"),
-        p.parseExpr(9))
+        p.parseExpr(13))
+    elif t.s == "~":
+      # bitwise NOT is 32-bit (ToInt32); desugar like the other unaries.
+      result = ast.newTree(nkCall, ast.newIdent("jsBitNot"), p.parseExpr(13))
     elif t.s == "-":
       # unary minus desugars to `jsNeg` (ToNumber, always float): the
       # prefix form is unreliable for dynamic/static-mixed operands.
-      # Operand level 9: binds looser than `**` (`-2 ** 2` is `-(2 ** 2)`).
-      result = ast.newTree(nkCall, ast.newIdent("jsNeg"), p.parseExpr(9))
+      # Operand level 13: binds looser than `**` prec 13 only via the
+      # strict `<` cutoff (`-2 ** 2` is `-(2 ** 2)`), tighter than `*`.
+      result = ast.newTree(nkCall, ast.newIdent("jsNeg"), p.parseExpr(13))
     elif t.s == "+":
       # unary plus is ToNumber in JS (the prefix form is a noop stub).
-      result = ast.newTree(nkCall, ast.newIdent("jsPos"), p.parseExpr(9))
+      result = ast.newTree(nkCall, ast.newIdent("jsPos"), p.parseExpr(13))
     elif t.s in ["++", "--"]:
       # prefix inc/dec -> `x = x +/- 1` (void; valid as a statement only,
       # like the postfix form: misuse as a value is a compile error)
@@ -1101,13 +1195,14 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
   var lhs = p.parsePostfix(p.parsePrimary())
   while true:
     let t = p.peek()
-    # ternary `c ? a : b` (lower than `||`, higher than `=`)
+    # ternary `c ? a : b` (between `=` and `||`; else-branch takes
+    # assignments, so `c ? a : b = d` groups as `c ? a : (b = d)`)
     if t.kind == tkPunct and t.s == "?":
       if 2 < minPrec: break
       discard p.next()
       let a = p.parseExpr()
       p.expectPunct(":")
-      let b = p.parseExpr(2)
+      let b = p.parseExpr(1)
       lhs = ast.newTree(nkIf, lhs, ast.newTree(nkBlock, a), ast.newTree(nkBlock, b))
       continue
     if t.kind != tkOp:
@@ -1130,26 +1225,62 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
       break
     discard p.next()
     let nextMin =
-      if op in ["=", "**"]: prec
+      if op in ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=",
+          "^=", "<<=", ">>=", ">>>=", "**"]: prec
       else: prec + 1
     let rhs = p.parseExpr(nextMin)
     if op == "=":
       lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs, rhs)
-    elif op in ["+=", "-=", "*=", "/=", "%=", "**="]:
-      # x += e  ->  x = x + e (vancode has += but keep desugar simple).
-      # `/=` divides through `jsDiv` (JS float division).
-      if op == "/=":
+    elif op in ["+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=",
+        "<<=", ">>=", ">>>="]:
+      # x OP= e  ->  x = x OP e. Bitwise and `/` go through host calls
+      # (JS 32-bit/float semantics the builtins do not provide).
+      case op
+      of "/=":
         lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs,
           ast.newTree(nkCall, ast.newIdent("jsDiv"), lhs, rhs))
+      of "&=":
+        lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs,
+          ast.newTree(nkCall, ast.newIdent("jsBitAnd"), lhs, rhs))
+      of "|=":
+        lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs,
+          ast.newTree(nkCall, ast.newIdent("jsBitOr"), lhs, rhs))
+      of "^=":
+        lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs,
+          ast.newTree(nkCall, ast.newIdent("jsBitXor"), lhs, rhs))
+      of "<<=":
+        lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs,
+          ast.newTree(nkCall, ast.newIdent("jsShl"), lhs, rhs))
+      of ">>=":
+        lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs,
+          ast.newTree(nkCall, ast.newIdent("jsShr"), lhs, rhs))
+      of ">>>=":
+        lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs,
+          ast.newTree(nkCall, ast.newIdent("jsUShr"), lhs, rhs))
       else:
         let baseOp = if op == "**=": "**" else: $op[0]
         lhs = ast.newTree(nkInfix, ast.newIdent("="), lhs,
           ast.newTree(nkInfix, ast.newIdent(baseOp), lhs, rhs))
     else:
       # JS `/` is float division; route every `/` through `jsDiv`
-      # (the int-division builtin would truncate).
-      if op == "/":
+      # (the int-division builtin would truncate). Bitwise ops route
+      # through 32-bit host impls (also dodging the `&`-as-concat
+      # special case for statically-string operands).
+      case op
+      of "/":
         lhs = ast.newTree(nkCall, ast.newIdent("jsDiv"), lhs, rhs)
+      of "&":
+        lhs = ast.newTree(nkCall, ast.newIdent("jsBitAnd"), lhs, rhs)
+      of "|":
+        lhs = ast.newTree(nkCall, ast.newIdent("jsBitOr"), lhs, rhs)
+      of "^":
+        lhs = ast.newTree(nkCall, ast.newIdent("jsBitXor"), lhs, rhs)
+      of "<<":
+        lhs = ast.newTree(nkCall, ast.newIdent("jsShl"), lhs, rhs)
+      of ">>":
+        lhs = ast.newTree(nkCall, ast.newIdent("jsShr"), lhs, rhs)
+      of ">>>":
+        lhs = ast.newTree(nkCall, ast.newIdent("jsUShr"), lhs, rhs)
       else:
         lhs = ast.newTree(nkInfix, ast.newIdent(op), lhs, rhs)
   lhs

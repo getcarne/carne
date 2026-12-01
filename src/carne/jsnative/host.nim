@@ -65,8 +65,7 @@ proc jsToNum(v: Value): float =
     except ValueError: 0.0/0.0
   else: 0.0/0.0
 
-proc jsTruthy(v: Value): bool =
-  ## JS truthiness: nil, false, 0, "", and NaN are falsy.
+proc jsTruthy(v: Value): bool =  ## JS truthiness: nil, false, 0, "", and NaN are falsy.
   if v == nil:
     return false
   case v.typeId
@@ -76,6 +75,24 @@ proc jsTruthy(v: Value): bool =
   of tyFloat: v.floatVal != 0.0 and v.floatVal == v.floatVal
   of tyString: v.stringVal != nil and v.stringVal[].len > 0
   else: true
+
+proc toInt32(v: Value): int32 =
+  ## JS ToInt32 (modulo 2^32 into the signed range). NaN/Infinities/zeros
+  ## map to 0; huge magnitudes follow double arithmetic like JS does.
+  let n = jsToNum(v)
+  if n != n or n == Inf or n == -Inf or n == 0.0:
+    return 0
+  var m = n - floor(n / 4294967296.0) * 4294967296.0
+  if m >= 2147483648.0:
+    m -= 4294967296.0
+  m.int32
+
+proc toUint32(v: Value): uint32 =
+  ## JS ToUint32 (modulo 2^32, unsigned).
+  let n = jsToNum(v)
+  if n != n or n == Inf or n == -Inf or n == 0.0:
+    return 0
+  uint32(n - floor(n / 4294967296.0) * 4294967296.0)
 
 proc makeArith(op: string): ForeignProc =
   ## Dynamic arithmetic fallback (`- * %` for non-statically-numeric
@@ -105,8 +122,28 @@ proc makeArith(op: string): ForeignProc =
     except CatchableError:
       result = initValue(0.0/0.0)
 
-proc makeCmp(op: string): ForeignProc =
-  ## Dynamic relational fallback. Both-strings compare lexicographically,
+proc makeBitOp(name: string): ForeignProc =
+  ## Bitwise ops (all 32-bit in JS). Dispatched by name so one factory
+  ## covers `& | ^ << >> >>>` (see installJsHost registrations).
+  result = proc (args: StackView, argc: int): Value =
+    try:
+      if argc < 2:
+        return initValue(0'i64)
+      let a = toInt32(args[0])
+      let b = toInt32(args[1])
+      case name
+      of "jsBitAnd": result = initValue((a and b).int64)
+      of "jsBitOr": result = initValue((a or b).int64)
+      of "jsBitXor": result = initValue((a xor b).int64)
+      of "jsShl": result = initValue((a shl (b and 31)).int64)
+      of "jsShr": result = initValue((a shr (b and 31)).int64)
+      else:
+        let au = toUint32(args[0])
+        result = initValue(int64(au shr (b and 31).uint32))
+    except CatchableError:
+      result = initValue(0'i64)
+
+proc makeCmp(op: string): ForeignProc =  ## Dynamic relational fallback. Both-strings compare lexicographically,
   ## otherwise ToNumber (NaN comparisons are false, per JS).
   result = proc (args: StackView, argc: int): Value =
     if argc < 2:
@@ -319,6 +356,16 @@ proc installJsHost*(script: Script, module: Module) =
         result = initValue("undefined")
   )
 
+  # `seq2(a, b)`: comma-sequence value (evaluates both, yields `b`).
+  # Used by the paren-group comma desugar.
+  script.addProc(module, "seq2",
+    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      if argc < 2:
+        return nil
+      result = args[1]
+  )
+
   # `jsNeg`/`jsPos`: unary `-`/`+` via ToNumber. The parser desugars every
   # unary minus/plus to these (vancode's prefix form only handles bools
   # for `!` and has a dead noBuiltin path for other prefix/matrix combos).
@@ -362,6 +409,25 @@ proc installJsHost*(script: Script, module: Module) =
       result = initValue(false)
   script.addProc(module, "jsNot",
     @[paramDef("x", ttyAny)], ttyBool, impl = jsNot)
+
+  # Bitwise ops are all 32-bit in JS (ToInt32/ToUint32). The parser routes
+  # every `& | ^ << >> >>> ~` (and compounds) through these host procs,
+  # dodging both the missing builtins and the `&`-as-string-concat
+  # special case for statically-string operands.
+  for opName in ["jsBitAnd", "jsBitOr", "jsBitXor",
+      "jsShl", "jsShr", "jsUShr"]:
+    script.addProc(module, opName,
+      @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyInt,
+      impl = makeBitOp(opName))
+  script.addProc(module, "jsBitNot", @[paramDef("x", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1:
+          return initValue(0'i64)
+        result = initValue((not toInt32(args[0])).int64)
+      except CatchableError:
+        result = initValue(0'i64)
+  )
 
   # `len(a: any) -> int`: array length for the for-of desugar.
   script.addProc(module, "len", @[paramDef("a", ttyAny)], ttyInt,
