@@ -329,6 +329,38 @@ proc splitScriptArgs*(raw: seq[string]): tuple[cli: seq[string],
     return
   (raw, @[])
 
+const runTailFlagKeys* = ["--native", "--compat", "--isatty"]
+  ## Global run-affecting options honored on either side of the script
+  ## path. Everything else after the script (script args, `--help`,
+  ## command-specific flags, unknowns) stays verbatim script input:
+  ## stealing those would break scripts that take same-named args.
+
+proc splitTailFlags*(tail: seq[string]): tuple[args: seq[string],
+    opts: seq[string]] =
+  ## Pulls `runTailFlagKeys` (bare or `=`/`:`-valued) out of a verbatim
+  ## script-arg tail. A bare `--` stops extraction: everything from it
+  ## on is positional, so `run x.js -- --native` still hands `--native`
+  ## to the script.
+  var args: seq[string] = @[]
+  var opts: seq[string] = @[]
+  var i = 0
+  while i < tail.len:
+    let a = tail[i]
+    if a == "--":
+      args.add(tail[i .. ^1])
+      break
+    var known = a in runTailFlagKeys
+    if not known and a.startsWith("--"):
+      let eq = a.find({'=', ':'})
+      if eq > 2 and a[0 ..< eq] in runTailFlagKeys:
+        known = true
+    if known:
+      opts.add(a)
+    else:
+      args.add(a)
+    inc i
+  (args, opts)
+
 proc printHelp*() =
   printBanner()
   echo grey("A JavaScript runtime in Nim")
@@ -339,7 +371,7 @@ proc printHelp*() =
   echo ""
   echo label("Scripting:")
   cmdHelp("run <script.js> [args]", "run a .js file (script args pass through verbatim)")
-  flagHelp("--native", "pure-Nim VanCode engine (experimental, sync subset)")
+  flagHelp("--native", "pure-Nim VanCode engine (experimental, sync subset; before or after the script)")
   cmdHelp("test [file] [...]", "run tests/**/*.test.js (or the given file)")
   cmdHelp("build [input.nim [output]]", "compile a native addon (.addon)")
   flagHelp("--release", "optimized build (-d:release)")
@@ -405,7 +437,7 @@ proc printHelp*() =
   cmdHelp("dump [pkg[@ref]]", "print package.json (cwd or an installed package)")
   echo ""
   echo label("options:")
-  flagHelp("--isatty:<true|false>", "override TTY detection (default: auto-detect)")
-  flagHelp("--compat", "bare require(\"name\") resolves from installed packages")
+  flagHelp("--isatty:<true|false>", "override TTY detection (default: auto-detect; before or after the script)")
+  flagHelp("--compat", "bare require(\"name\") resolves from installed packages (also after the script)")
   cmdHelp("-h, --help", "show this help")
   cmdHelp("--version", "show version")

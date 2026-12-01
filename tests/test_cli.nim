@@ -66,3 +66,17 @@ test "splitScriptArgs splits bare script paths, not commands":
   check splitScriptArgs(@[app]) == (@[app], @[])
   check splitScriptArgs(@["test", app]) == (@["test", app], @[])
   removeDir(dir)
+
+test "splitTailFlags honors run flags anywhere, keeps script args":
+  check splitTailFlags(@["--native"]) == (@[], @["--native"])
+  check splitTailFlags(@["foo", "--native", "bar"]) ==
+    (@["foo", "bar"], @["--native"])
+  check splitTailFlags(@["--native=false", "--isatty:0"]) ==
+    (@[], @["--native=false", "--isatty:0"])
+  check splitTailFlags(@["--compat", "--format", "json"]) ==
+    (@["--format", "json"], @["--compat"])
+  check splitTailFlags(@["--help", "--unknown", "--name", "ada"]) ==
+    (@["--help", "--unknown", "--name", "ada"], @[])
+  check splitTailFlags(@["--", "--native"]) ==
+    (@["--", "--native"], @[])
+  check splitTailFlags(@[]) == (@[], @[])

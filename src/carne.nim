@@ -531,10 +531,10 @@ when isMainModule:
           # installed packages, like pkg/name (npm/Node compat).
           compatNpm = true
         of "native":
-          # --native (bare flag, before the script): pure-Nim VanCode
-          # engine (experimental, sync subset). Must precede the script
-          # path (see splitScriptArgs): everything after the script
-          # belongs to the script verbatim.
+          # --native (bare flag, or =false/=0 to force off): pure-Nim
+          # VanCode engine (experimental, sync subset). Honored before
+          # the script via the option parser and after it via the tail
+          # extraction below.
           useNative = val notin ["false", "0"]
         else:
           displayError("unknown option --" & key)
@@ -545,6 +545,42 @@ when isMainModule:
     if bumpPending.len > 0:
       bumpMissing = bumpPending
       bumpPending = ""
+    proc honorTailOpt(tok: string) =
+      ## Applies one extracted tail flag; mirrors the matching getopt
+      ## arm above (same `val notin ["false", "0"]` truthiness, same
+      ## unconditional compat).
+      var key = tok
+      var val = ""
+      if tok.startsWith("--"):
+        let eq = tok.find({'=', ':'})
+        if eq >= 0:
+          key = tok[0 ..< eq]
+          val = tok[eq + 1 .. ^1]
+      case key
+      of "--native":
+        useNative = val notin ["false", "0"]
+      of "--compat":
+        compatNpm = true
+      of "--isatty":
+        hasIsatty = true
+        isattyFlag = val
+      else: discard
+    # Honor run-global flags wherever they appear: splitScriptArgs hands
+    # everything after the script path to the script verbatim, so pull
+    # the known run flags out of that tail here (before isatty
+    # validation and engine dispatch below). Anything else stays a
+    # verbatim script arg.
+    var tailArgs: seq[string] = runExtra
+    if command == "run" and positionals.len >= 1:
+      let after = if positionals.len > 1: positionals[1 .. ^1] else: @[]
+      let (kept, opts) = splitTailFlags(after & runExtra)
+      tailArgs = kept
+      for tok in opts: honorTailOpt(tok)
+    elif command != "" and command notin carneCommands and
+        fileExists(command):
+      let (kept, opts) = splitTailFlags(positionals & runExtra)
+      tailArgs = kept
+      for tok in opts: honorTailOpt(tok)
     if hasIsatty:
       case isattyFlag
       of "", "true":
@@ -571,10 +607,8 @@ when isMainModule:
         displayError("script is required")
         printHelp()
         return 1
-      let script = positionals[0]
-      let extra = if positionals.len > 1: positionals[1 .. ^1] else: @[]
       let eng = if useNative: ekNative else: ekJsc
-      return runScriptFile(script, extra & runExtra, eng)
+      return runScriptFile(positionals[0], tailArgs, eng)
     of "pkg":
       # package management on the ~/.carne home
       return runPkg(positionals, pkgUrl, pkgTags, pkgWeb, pkgDryRun, pkgYes,
@@ -627,7 +661,7 @@ when isMainModule:
       # default command: a bare script path runs like `run <script>`
       if positionals.len >= 0 and fileExists(command):
         let eng = if useNative: ekNative else: ekJsc
-        return runScriptFile(command, positionals & runExtra, eng)
+        return runScriptFile(command, tailArgs, eng)
       displayError("unknown command `" & command & "`")
       printHelp()
       return 1
