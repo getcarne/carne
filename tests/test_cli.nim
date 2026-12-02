@@ -73,6 +73,8 @@ test "splitTailFlags honors run flags anywhere, keeps script args":
     (@["foo", "bar"], @["--native"])
   check splitTailFlags(@["--native=false", "--isatty:0"]) ==
     (@[], @["--native=false", "--isatty:0"])
+  check splitTailFlags(@["foo", "--native", "--compat", "bar"]) ==
+    (@["foo", "bar"], @["--native", "--compat"])
   check splitTailFlags(@["--compat", "--format", "json"]) ==
     (@["--format", "json"], @["--compat"])
   check splitTailFlags(@["--help", "--unknown", "--name", "ada"]) ==

@@ -182,29 +182,332 @@ test "native: comma sequences in parens":
   check runCodeEx("let x = (1, 2); x;", engine = ekNative).output == "2"
 
 test "native: unsupported constructs raise CarneError":
+  # NOTE: `switch` and `for-in` used to be in this list; they are
+  # implemented now (see their dedicated tests below).
   for src in ["class A {}",
       "try { x(); } catch (e) {}",
-      "switch (x) { case 1: y(); }",
       "throw 1;",
       "import x from \"m\";",
       "export const x = 1;",
-      "new Foo();",
       "let t = this;",
-      "for (k in o) {}",
       "let o = {...a};",
       "let o = {m() {}};",
       "foo(() => 1);",
       "foo`bar`;",
       "let r = x instanceof Foo;",
-      "let v = void 0;",
-      "delete o.k;",
       "let n = 5n;",
       "let o = {[...k]: 1};",
       "let o = {a, ...b};",
       "function f(cb) { return 1; } f(() => 2);",
-      "let a = [1, ...b];"]:
+      "let a = [1, ...b];",
+      "[1, 2].sort((a, b) => a - b);",
+      "[1, 2].map((x) => x);",
+      "outer: { break outer; };",
+      "outer: switch (x) { default: break outer; };",
+      "break nowhere;",
+      "while (true) { continue missing; }"]:
     expect CarneError:
       discard runCodeEx(src, engine = ekNative)
+
+test "native: runtime errors raise CarneError":
+  # len() on a non-array (JS TypeError equivalent)
+  expect CarneError:
+    discard runCodeEx("let o = {a: 1}; len(o);", engine = ekNative)
+  # len is a host binding, not user syntax: direct call works on arrays
+  check runCodeEx("len([1, 2, 3]);", engine = ekNative).output == "3"
+
+test "native: switch":
+  # a bare trailing switch completes with leftover interpreter state
+  # (same class as `{ let a = 1; 99; }` completing with `1` in this
+  # engine); real assertions below end with an explicit value instead.
+  check runCodeEx("switch (2) { case 1: 10; break; case 2: 20; break; default: 30; } 0;",
+    engine = ekNative).output == "0"
+  check runCodeEx("let r = 0; switch (2) { case 1: r = 1; break; case 2: r = 2; break; default: r = 3; } r;",
+    engine = ekNative).output == "2"
+  check runCodeEx("let r = 0; switch (9) { case 1: r = 1; break; default: r = 3; } r;",
+    engine = ekNative).output == "3"
+  # fallthrough without break
+  check runCodeEx("let s = \"\"; switch (1) { case 1: s = s + \"a\"; case 2: s = s + \"b\"; break; default: s = s + \"d\"; } s;",
+    engine = ekNative).output == "ab"
+  # stacked cases share one body
+  check runCodeEx("let s = \"\"; switch (2) { case 1: case 2: s = \"hit\"; break; } s;",
+    engine = ekNative).output == "hit"
+  # mid-switch default only runs on fallthrough or no match
+  check runCodeEx("let s = \"\"; switch (1) { default: s = s + \"d\"; case 1: s = s + \"a\"; } s;",
+    engine = ekNative).output == "a"
+  check runCodeEx("let s = \"\"; switch (9) { default: s = s + \"d\"; case 1: s = s + \"a\"; } s;",
+    engine = ekNative).output == "da"
+  # break inside switch does not break an outer loop; continue does
+  check runCodeEx("let s = \"\"; for (let i = 0; i < 3; i++) { switch (i) { case 0: s = s + \"a\"; break; case 1: continue; default: s = s + \"d\"; } } s;",
+    engine = ekNative).output == "ad"
+  check runCodeEx("let s = \"\"; let n = 0; while (n < 3) { n = n + 1; switch (n) { case 2: continue; default: s = s + \"x\"; } } s;",
+    engine = ekNative).output == "xx"
+
+test "native: for-in":
+  check runCodeEx("let s = \"\"; for (let k in {a: 1, b: 2}) { s = s + k; } s;",
+    engine = ekNative).output == "ab"
+  check runCodeEx("let s = \"\"; for (k in {x: 1}) { s = s + k; } s;",
+    engine = ekNative).output == "x"
+  check runCodeEx("let s = \"\"; for (let i in [10, 20]) { s = s + i; } s;",
+    engine = ekNative).output == "01"
+  check runCodeEx("let o = {a: 5}; let v = 0; for (v in o) {} o[v];",
+    engine = ekNative).output == "5"
+  check runCodeEx("let o = {a: 5}; o[\"a\"];\n", engine = ekNative).output == "5"
+
+test "native: process":
+  check runCodeEx("process.argv.length;", engine = ekNative,
+    argv = @["carne", "x.js"]).output == "2"
+  check runCodeEx("process.argv[0];", engine = ekNative,
+    argv = @["carne", "x.js", "a"]).output == "carne"
+  check runCodeEx("process.argv[2];", engine = ekNative,
+    argv = @["carne", "x.js", "a"]).output == "a"
+  check runCodeEx("process.env.PATH == null ? \"x\" : \"y\";", engine = ekNative).output in ["x", "y"]
+  check runCodeEx("process.env.DEFINITELY_NOT_SET_XYZ;", engine = ekNative).output == ""
+  check runCodeEx("if (true) { 1; } process.exit(7);", engine = ekNative).code == 7
+
+test "native: console variants":
+  # stdout vs stderr routing; completion is always empty
+  check runCodeEx("""console.info("i");""", engine = ekNative).output == ""
+  check runCodeEx("""console.debug("d");""", engine = ekNative).output == ""
+  check runCodeEx("""console.warn("w");""", engine = ekNative).output == ""
+  check runCodeEx("""console.error("e");""", engine = ekNative).output == ""
+
+test "native: Math":
+  check runCodeEx("Math.floor(3.7);", engine = ekNative).output == "3"
+  check runCodeEx("Math.ceil(3.2);", engine = ekNative).output == "4"
+  check runCodeEx("Math.round(2.5);", engine = ekNative).output == "3"
+  check runCodeEx("Math.round(-2.5);", engine = ekNative).output == "-2"
+  check runCodeEx("Math.trunc(3.9);", engine = ekNative).output == "3"
+  check runCodeEx("Math.abs(-5);", engine = ekNative).output == "5"
+  check runCodeEx("Math.sqrt(16);", engine = ekNative).output == "4"
+  check runCodeEx("Math.pow(2, 10);", engine = ekNative).output == "1024"
+  check runCodeEx("Math.max(3, 7);", engine = ekNative).output == "7"
+  check runCodeEx("Math.min(3, 7);", engine = ekNative).output == "3"
+  check runCodeEx("Math.max(5, 1, 9, 2);", engine = ekNative).output == "9"
+  check runCodeEx("Math.max();", engine = ekNative).output == "-Infinity"
+  check runCodeEx("Math.min();", engine = ekNative).output == "Infinity"
+  check runCodeEx("Math.PI > 3;", engine = ekNative).output == "true"
+  check runCodeEx("Math.E > 2;", engine = ekNative).output == "true"
+  check runCodeEx("Math.sin(0);", engine = ekNative).output == "0"
+  check runCodeEx("Math.log(Math.E) > 0;", engine = ekNative).output == "true"
+
+test "native: JSON":
+  # a bare parsed value is the completion value (JSON text form)
+  check runCodeEx("""JSON.parse('{"a": 1}');""", engine = ekNative).output == """{"a":1}"""
+  check runCodeEx("""let j = JSON.parse('{"a": 1}'); j["a"];""", engine = ekNative).output == "1"
+  check runCodeEx("""JSON.parse('[1, 2]')[1];""", engine = ekNative).output == "2"
+  check runCodeEx("""JSON.parse('{"a": {"b": [7]}}')["a"]["b"][0];""", engine = ekNative).output == "7"
+  # missing keys throw on plain `[]` (like a TypeError); `?.` yields nil
+  check runCodeEx("""JSON.parse('{"a": 1}')?.["missing"];""", engine = ekNative).output == ""
+  check runCodeEx("""JSON.stringify({x: 1});""", engine = ekNative).output == """{"x":1}"""
+  check runCodeEx("""JSON.stringify([1, "a", null]);""", engine = ekNative).output == """[1,"a",null]"""
+  check runCodeEx("""JSON.parse("[1, 2]").length;""", engine = ekNative).output == "2"
+
+test "native: globals":
+  check runCodeEx("""parseInt("42");""", engine = ekNative).output == "42"
+  check runCodeEx("""parseInt("42px");""", engine = ekNative).output == "42"
+  check runCodeEx("""parseInt("0xff");""", engine = ekNative).output == "255"
+  check runCodeEx("""parseInt("101", 2);""", engine = ekNative).output == "5"
+  check runCodeEx("""parseInt("abc");""", engine = ekNative).output == "NaN"
+  check runCodeEx("""parseFloat("3.14m");""", engine = ekNative).output == "3.14"
+  check runCodeEx("""isNaN(0/0);""", engine = ekNative).output == "true"
+  check runCodeEx("""isNaN(1);""", engine = ekNative).output == "false"
+  check runCodeEx("""isFinite(1/0);""", engine = ekNative).output == "false"
+  check runCodeEx("""isFinite(5);""", engine = ekNative).output == "true"
+  check runCodeEx("""String(42);""", engine = ekNative).output == "42"
+  check runCodeEx("""Number("3.5") + 1;""", engine = ekNative).output == "4.5"
+  check runCodeEx("""Boolean("");""", engine = ekNative).output == "false"
+  check runCodeEx("""Boolean("x");""", engine = ekNative).output == "true"
+  check runCodeEx("""Array.isArray([1]);""", engine = ekNative).output == "true"
+  check runCodeEx("""Array.isArray({});""", engine = ekNative).output == "false"
+
+test "native: .length":
+  check runCodeEx(""""abc".length;""", engine = ekNative).output == "3"
+  check runCodeEx("""[10, 20, 30].length;""", engine = ekNative).output == "3"
+  check runCodeEx("""let s = "hi"; s.length;""", engine = ekNative).output == "2"
+  check runCodeEx("""let o = null; o.length;""", engine = ekNative).output == ""
+  check runCodeEx("""let a = [1]; a.length + 1;""", engine = ekNative).output == "2"
+  # float and numeric-string indices normalize like JS
+  check runCodeEx("let a = [10, 20, 30]; a[a.length - 1];", engine = ekNative).output == "30"
+  check runCodeEx("let a = [10, 20, 30]; a[1.0];", engine = ekNative).output == "20"
+  check runCodeEx("""let a = [10, 20, 30]; a["1"];""", engine = ekNative).output == "20"
+  check runCodeEx("""let s = "abc"; s[0];""", engine = ekNative).output == "a"
+
+test "native: Array.push/pop":
+  check runCodeEx("let a = []; a.push(1); a.length;", engine = ekNative).output == "1"
+  check runCodeEx("let a = [1]; a.push(2, 3); a.length;", engine = ekNative).output == "3"
+  check runCodeEx("let a = [1]; a.push(2, 3); a[2];", engine = ekNative).output == "3"
+  check runCodeEx("let a = []; a.push(1); a.push(2); a[0] + a[1];", engine = ekNative).output == "3"
+  check runCodeEx("let a = [1, 2, 3]; a.pop();", engine = ekNative).output == "3"
+  check runCodeEx("let a = [1, 2, 3]; a.pop(); a.length;", engine = ekNative).output == "2"
+  check runCodeEx("let a = [7]; a.push(8); a[a.length - 1];", engine = ekNative).output == "8"
+
+test "native: array prototype methods":
+  check runCodeEx("[1, 2, 3, 4].slice(1, 3).join(',');", engine = ekNative).output == "2,3"
+  check runCodeEx("[1, 2, 3].slice(-2).join(',');", engine = ekNative).output == "2,3"
+  check runCodeEx("let a = [1, 2]; a.slice().join(',');", engine = ekNative).output == "1,2"
+  check runCodeEx("[1, 2].concat([3, 4], 5).join(',');", engine = ekNative).output == "1,2,3,4,5"
+  check runCodeEx("[1, 2].concat().join(',');", engine = ekNative).output == "1,2"
+  check runCodeEx("[1, 2, 3].join('-');", engine = ekNative).output == "1-2-3"
+  check runCodeEx("[1, 2, 3].join();", engine = ekNative).output == "1,2,3"
+  check runCodeEx("[10, 20, 30].indexOf(20);", engine = ekNative).output == "1"
+  check runCodeEx("[10, 20, 30].indexOf(20, 2);", engine = ekNative).output == "-1"
+  check runCodeEx("[10, 20, 30].indexOf(99);", engine = ekNative).output == "-1"
+  check runCodeEx("[1, 2, 2, 3].lastIndexOf(2);", engine = ekNative).output == "2"
+  check runCodeEx("[1, 2, 3].includes(2);", engine = ekNative).output == "true"
+  check runCodeEx("[1, 2, 3].includes(9);", engine = ekNative).output == "false"
+  check runCodeEx("let a = [1, 2, 3]; a.reverse(); a.join(',');", engine = ekNative).output == "3,2,1"
+  check runCodeEx("let a = [1, 2, 3]; a.shift();", engine = ekNative).output == "1"
+  check runCodeEx("let a = [1, 2, 3]; a.shift(); a.join(',');", engine = ekNative).output == "2,3"
+  check runCodeEx("let a = [2, 3]; a.unshift(0, 1); a.join(',');", engine = ekNative).output == "0,1,2,3"
+  check runCodeEx("[1, 2, 3].at(0);", engine = ekNative).output == "1"
+  check runCodeEx("[1, 2, 3].at(-1);", engine = ekNative).output == "3"
+  check runCodeEx("[1, 2, 3].at(9);", engine = ekNative).output == ""
+  check runCodeEx("let a = [1, 2, 3, 4]; a.fill(0, 1, 3); a.join(',');", engine = ekNative).output == "1,0,0,4"
+  check runCodeEx("let a = [1, 2, 3, 4, 5]; a.splice(1, 2).join(',');", engine = ekNative).output == "2,3"
+  check runCodeEx("let a = [1, 2, 3, 4, 5]; a.splice(1, 2); a.join(',');", engine = ekNative).output == "1,4,5"
+  check runCodeEx("let a = [1, 2, 3]; a.splice(1, 0, 8, 9); a.join(',');", engine = ekNative).output == "1,8,9,2,3"
+  check runCodeEx("['banana', 'apple'].sort().join(',');", engine = ekNative).output == "apple,banana"
+  check runCodeEx("[10, 9, 80].sort().join(',');", engine = ekNative).output == "10,80,9"
+
+test "native: string prototype methods":
+  check runCodeEx("'hello'.charAt(1);", engine = ekNative).output == "e"
+  check runCodeEx("'hello'.charCodeAt(1);", engine = ekNative).output == "101"
+  check runCodeEx("'hello'.slice(1, 3);", engine = ekNative).output == "el"
+  check runCodeEx("'hello'.slice(-3);", engine = ekNative).output == "llo"
+  check runCodeEx("'hello'.substring(1, 3);", engine = ekNative).output == "el"
+  check runCodeEx("'hello'.substring(3, 1);", engine = ekNative).output == "el"
+  check runCodeEx("'hello'.substr(1, 2);", engine = ekNative).output == "el"
+  check runCodeEx("'a,b,c'.split(',').join('|');", engine = ekNative).output == "a|b|c"
+  check runCodeEx("'abc'.split('').join('|');", engine = ekNative).output == "a|b|c"
+  check runCodeEx("'AbC'.toUpperCase();", engine = ekNative).output == "ABC"
+  check runCodeEx("'AbC'.toLowerCase();", engine = ekNative).output == "abc"
+  check runCodeEx("'  hi  '.trim();", engine = ekNative).output == "hi"
+  check runCodeEx("'  hi  '.trimStart();", engine = ekNative).output == "hi  "
+  check runCodeEx("'  hi  '.trimEnd();", engine = ekNative).output == "  hi"
+  check runCodeEx("'hello'.startsWith('he');", engine = ekNative).output == "true"
+  check runCodeEx("'hello'.startsWith('lo', 3);", engine = ekNative).output == "true"
+  check runCodeEx("'hello'.endsWith('lo');", engine = ekNative).output == "true"
+  check runCodeEx("'hello'.endsWith('he', 2);", engine = ekNative).output == "true"
+  check runCodeEx("'hello'.includes('ll');", engine = ekNative).output == "true"
+  check runCodeEx("'hello'.includes('zz');", engine = ekNative).output == "false"
+  check runCodeEx("'hello'.indexOf('l');", engine = ekNative).output == "2"
+  check runCodeEx("'hello'.indexOf('l', 3);", engine = ekNative).output == "3"
+  check runCodeEx("'hello'.indexOf('z');", engine = ekNative).output == "-1"
+  check runCodeEx("'hello'.lastIndexOf('l');", engine = ekNative).output == "3"
+  check runCodeEx("'ab'.repeat(3);", engine = ekNative).output == "ababab"
+  check runCodeEx("'5'.padStart(3, '0');", engine = ekNative).output == "005"
+  check runCodeEx("'5'.padEnd(3, '0');", engine = ekNative).output == "500"
+  check runCodeEx("'hello'.replace('l', 'L');", engine = ekNative).output == "heLlo"
+  check runCodeEx("'hello'.at(1);", engine = ekNative).output == "e"
+  check runCodeEx("'hello'.at(-1);", engine = ekNative).output == "o"
+  check runCodeEx("'abc'.concat('d', 'e');", engine = ekNative).output == "abcde"
+  check runCodeEx("'abc'.toString();", engine = ekNative).output == "abc"
+
+test "native: shared slice/indexOf/includes/at/concat dispatch on type":
+  # The parser routes by method name only; the host branches on the
+  # runtime receiver, so `any`-typed values work for both kinds.
+  check runCodeEx("function sl(x) { return x.slice(1); } sl([10, 20, 30]).join(',');", engine = ekNative).output == "20,30"
+  check runCodeEx("function sl(x) { return x.slice(1); } sl('hello');", engine = ekNative).output == "ello"
+  check runCodeEx("function f(x) { return x.indexOf(2); } f([1, 2, 3]);", engine = ekNative).output == "1"
+  check runCodeEx("function f(x) { return x.indexOf('b'); } f('abc');", engine = ekNative).output == "1"
+  check runCodeEx("function f(x) { return x.includes(2); } f([1, 2, 3]);", engine = ekNative).output == "true"
+
+test "native: Object.assign":
+  # Bracket reads see dynamically added keys through the dynamic
+  # runtime dispatch. Dot reads use declaration-time field ids unless
+  # the build enables `-d:features.vancode.dynGetField` (the carne
+  # binary does via `src/carne.nims`; plain `clue test` does not),
+  # which resolves unknown fields by name through `sysGetField`.
+  check runCodeEx("let t = {a: 1}; Object.assign(t, {b: 2}); t['b'];", engine = ekNative).output == "2"
+  check runCodeEx("let t = {a: 1}; Object.assign(t, {b: 2}, {c: 3}); t['b'] + t['c'];", engine = ekNative).output == "5"
+  check runCodeEx("let t = {a: 1}; Object.assign(t, [10, 20]); t['0'] + t['1'];", engine = ekNative).output == "30"
+  check runCodeEx("let t = {a: 1}; t.a;", engine = ekNative).output == "1"
+  when defined(features.vancode.dynGetField):
+    check runCodeEx("let t = {a: 1}; Object.assign(t, {b: 2}); t.b;", engine = ekNative).output == "2"
+    check runCodeEx("let t = {a: 1}; Object.assign(t, {b: 2}, {c: 3}); t.a + t.b + t.c;", engine = ekNative).output == "6"
+    check runCodeEx("let t = {a: 1}; Object.assign(t, {b: 2}); t.missing == undefined;", engine = ekNative).output == "true"
+    check runCodeEx("function get(o) { return o.b; } let t = {a: 1}; Object.assign(t, {b: 2}); get(t);", engine = ekNative).output == "2"
+
+test "native: void and delete":
+  check runCodeEx("void 42;", engine = ekNative).output == ""
+  check runCodeEx("let x = void 0; x;", engine = ekNative).output == ""
+  check runCodeEx("let o = {a: 1, b: 2}; delete o.a;", engine = ekNative).output == "true"
+  check runCodeEx("let o = {a: 1, b: 2}; delete o.a; o.a;", engine = ekNative).output == ""
+  check runCodeEx("let o = {a: 1, b: 2}; delete o.a; o.b;", engine = ekNative).output == "2"
+  check runCodeEx("let a = [1, 2, 3]; delete a[1]; a.length;", engine = ekNative).output == "3"
+  check runCodeEx("let a = [1, 2, 3]; delete a[1]; a[1];", engine = ekNative).output == ""
+  check runCodeEx("delete missingVar;", engine = ekNative).output == "false"
+
+test "native: new as plain call":
+  check runCodeEx("function Point(x) { return x * 2; } new Point(21);", engine = ekNative).output == "42"
+  check runCodeEx("function Point() { return 7; } new Point();", engine = ekNative).output == "7"
+
+test "native: labeled break and continue":
+  check runCodeEx("let total = 0; outer: for (let i = 0; i < 10; i++) { for (let j = 0; j < 10; j++) { if (j > 2) break outer; total++; } } total;", engine = ekNative).output == "3"
+  check runCodeEx("let total = 0; outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 5; j++) { if (j == 2) continue outer; total++; } } total;", engine = ekNative).output == "6"
+  check runCodeEx("let t = 0; outer: while (t < 100) { t++; if (t > 2) break outer; } t;", engine = ekNative).output == "3"
+  check runCodeEx("let t = 0; outer: while (t < 100) { t++; if (t == 2) continue outer; } t;", engine = ekNative).output == "100"
+
+test "native: dynamic numeric dispatch":
+  # statically-`any` operands (params, calls, subscripts) route through
+  # the jsAdd/jsSub/jsMul/jsMod/jsEq/jsNe/jsLt/jsLe/jsGt/jsGe host
+  # procs: the int-family substitution would miscompile floats.
+  check runCodeEx("function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; } isEven(4);",
+    engine = ekNative).output == "true"
+  check runCodeEx("function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; } isEven(5);",
+    engine = ekNative).output == "false"
+  check runCodeEx("function f(x) { return x * 3 + 1; } f(1.5);",
+    engine = ekNative).output == "5.5"
+  check runCodeEx("function f(x) { return x - 1; } f(4.5);",
+    engine = ekNative).output == "3.5"
+  check runCodeEx("function f(x) { let z = x - 0.5; return z == 3; } f(3.5);",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(x) { return x > 1; } f(1.5);",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(x) { let s = 0; s += x; return s; } f(2);",
+    engine = ekNative).output == "2"
+  check runCodeEx("function f(x) { x++; return x; } f(1.5);",
+    engine = ekNative).output == "2.5"
+  check runCodeEx("function f(x) { let r = 0; switch (x) { case 1: r = 1; break; case 2.5: r = 2; break; default: r = 9; } return r; } f(2.5);",
+    engine = ekNative).output == "2"
+  # small collatz (the bench shape: any-typed loop var through /2, *3+1)
+  check runCodeEx("function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; } function cl(n) { let x = n, len = 0; while (x > 1) { x = isEven(x) ? x / 2 : x * 3 + 1; len++; } return len; } cl(10);",
+    engine = ekNative).output == "6"
+
+test "native: jit int loop":
+  # verified JIT shape: pure-int loop trace (no calls/fields inside).
+  # Programs with loop shapes the trace JIT miscompiles (per-iteration
+  # lets incl. for-of, user calls, field access) auto-fall-back to the
+  # exact interpreter even with jit = true (locked below).
+  check runCodeEx("let s = 0; for (let i = 0; i <= 1000; i++) s += i; s;",
+    engine = ekNative, jit = true).output == "500500"
+
+test "native: jit auto-fallback stays exact":
+  # for-of (per-iteration let in the desugared loop) segfaulted under
+  # the trace JIT; now falls back.
+  check runCodeEx("let a = []; for (let i = 0; i < 50; i++) a.push(i); let s = 0; for (let v of a) { s = s + 1; } s;",
+    engine = ekNative, jit = true).output == "50"
+  # native-proc call with used return in a loop trace dropped the value.
+  check runCodeEx("function bump(x) { return x + 1; } let t = 0; for (let i = 0; i < 60; i++) t = bump(t); t;",
+    engine = ekNative, jit = true).output == "60"
+  # object field access in a loop trace garbled locals.
+  check runCodeEx("const p = {x: 0}; for (let i = 0; i < 1000; i++) p.x = p.x + 1; p.x;",
+    engine = ekNative, jit = true).output == "1000"
+
+test "native: jit tagged bool condition":
+  # any-returning predicate used as a loop condition: the result is a
+  # tagged bool, so the trace must resolve it before branching (a raw
+  # nonzero test spins forever).
+  check runCodeEx("function pred(x) { return x < 60; } let i = 0; while (pred(i)) i++; i;",
+    engine = ekNative, jit = true).output == "60"
+
+test "native: Object helpers":
+  check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
+  check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
+  check runCodeEx("""Object.values({a: 1})[0];""", engine = ekNative).output == "1"
+  check runCodeEx("""Object.entries({a: 1})[0][1];""", engine = ekNative).output == "1"
+  check runCodeEx("""Object.keys(JSON.parse('{"k": 1}'))[0];""", engine = ekNative).output == "k"
 
 test "native: runtime errors raise CarneError":
   # len() on a non-array (JS TypeError equivalent)

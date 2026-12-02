@@ -1,17 +1,36 @@
-# Carne native JS: host bindings (console.log/print, JS operators, toStr).
+# Carne native JS: host bindings (console, process, Math, JSON, operators).
 #
 # VanCode base already emits builtin number `+ - * / %` and `== != < <= > >=`
 # for matching static types. The host fills JS gaps that have no builtin:
-# - `toStr(v: any) -> string` (JS String(v) coercion for console.log/templates)
-# - `echo(x: string)` (console.log desugar target; writes to stdout)
-# - `+` for string combos (JS concat; numbers stay on the builtin path)
-# - `==`/`!=` for mixed/string cases (strict equality)
-# - `**` (pow), `len` (for-of desugar), `optGet`/`optIdx` (`?.` chains)
+# - `toStr(v: any) -> string` (JS String(v) coercion; `String(x)` desugars here)
+# - `echo(x: string)` / `echoErr(x: string)` (console.log/info/debug and
+#   console.warn/error desugar targets; stdout vs stderr)
+# - `processArgv()` / `processExit(code?)` / `processEnv(name)`
+#   (`process.argv`, `process.exit()`, `process.env.NAME` desugars;
+#   argv is captured per run, exit raises NativeExit)
+# - `Math_*` (floor/ceil/round/trunc/abs/sqrt/cbrt/exp/log/log10/log2/
+#   sin/cos/tan/max/min/random; `Math.PI`/`Math.E` desugar to literals)
+# - `objKeys`/`objValues`/`objEntries` (`Object.*` desugars; for-in uses keys)
+# - `jsonParse`/`jsonStringify` (`JSON.*` desugars; objects stringify via
+#   a Value->JsonNode walk, bracket access reads parsed JSON)
+# - `parseInt`/`parseFloat` (JS prefix parsing), `isNaN`/`isFinite`,
+#   `Number`/`Boolean` coercions, `isArray`, `lenient len` (`jsLenOf`
+#   for `.length`: arrays/strings, nil otherwise)
+# - `+` for string combos, `==`/`!=` strict, `**`, dynamic `- * / %
+#   < <= > >=` fallbacks, `optGet`/`optIdx` (`?.` chains), `len`
+#   (for-of desugar; strict, raises on non-arrays), `seq2` (comma desugar)
+# - `jsAdd/jsSub/jsMul/jsMod/jsEq/jsNe/jsLt/jsLe/jsGt/jsGe`: the same
+#   operators under distinct names for explicit dynamic dispatch (the
+#   parser emits them when an operand is statically `any`, where the
+#   int-family substitution would miscompile floats), plus
+#   `arrPush`/`arrPop` (`Array.push/pop` desugar targets)
 #
 # Type errors in `len` raise a CatchableError (surfaced as CarneError,
-# matching JS TypeError). Every other proc is total: failures yield
-# nil/false instead. Raising is safe here because each run uses a fresh
-# VM that is discarded when interpretation aborts.
+# matching JS TypeError). `process.exit` raises NativeExit (translated to
+# an exit code, no teardown needed: each run owns its VM). Every other
+# proc is total: failures yield nil/false instead. Raising is safe here
+# because each run uses a fresh VM that is discarded when interpretation
+# aborts.
 #
 # Upstream gap (vancode): when both static operand types are `any`
 # (e.g. untyped function params), the gradual substitution emits the
@@ -19,10 +38,16 @@
 # (`f("a","b")` with `a+b` inside). Tracked for a dynamic-dispatch fix
 # in vancode; meanwhile prefer union-typed or literal-shaped values.
 
-import std/[math, strutils, tables]
+import std/[math, strutils, tables, unicode, random, os, sequtils, algorithm]
 import pkg/vancode/interpreter/[ast, chunk, codegen, sym, value, vm]
 import pkg/vancode/interpreter/stdlib/[syslib, utils]
 import pkg/openparser/json as ojson
+
+type
+  NativeExit* = object of CatchableError
+    ## Raised by `process.exit(code)`; translated to a process exit code
+    ## by runNativeCodeEx (no VM teardown needed: each run owns its VM).
+    code*: int
 
 proc jsToDisplayString*(v: Value): string =
   if v == nil:
@@ -32,8 +57,15 @@ proc jsToDisplayString*(v: Value): string =
   of tyBool: $v.boolVal
   of tyInt: $v.intVal
   of tyFloat:
-    # JS prints integral floats without decimals (3, not 3.0)
-    if v.floatVal == trunc(v.floatVal) and
+    # JS prints integral floats without decimals (3, not 3.0),
+    # NaN as "NaN" and infinities as "Infinity"/"-Infinity".
+    if v.floatVal != v.floatVal:
+      "NaN"
+    elif v.floatVal == Inf:
+      "Infinity"
+    elif v.floatVal == -Inf:
+      "-Infinity"
+    elif v.floatVal == trunc(v.floatVal) and
         abs(v.floatVal) < 9007199254740991.0:
       $v.floatVal.int64
     else:
@@ -87,12 +119,198 @@ proc toInt32(v: Value): int32 =
     m -= 4294967296.0
   m.int32
 
+proc jsonEntries(j: JsonNode): seq[tuple[k: string, v: Value]] =
+  ## Object fields / array items as (key, value) pairs (indices as
+  ## strings for arrays), so host procs treat parsed JSON like vancode
+  ## objects. Anything else yields no pairs.
+  if j == nil:
+    return @[]
+  if j.kind == JObject:
+    for k, v in j.pairs:
+      result.add((k, initValue(v)))
+  elif j.kind == JArray:
+    for i in 0 ..< j.len:
+      result.add(($i, initValue(j[i])))
+
+proc idxToArrayPos(idx: Value): tuple[ok: bool, n: int64]
+proc idxToObjectKey(idx: Value): tuple[ok: bool, key: string]
+
+proc optIdxRead(o, idx: Value): Value =
+  ## Shared element/field read (`optIdx`, `arrSwap`, `arrCmp`): nil base
+  ## or miss yields nil, never raises. Arrays take int/integral-float/
+  ## canonical-numeric-string positions (out of range -> nil); objects
+  ## take int/stringified keys (integral floats stringify as ints);
+  ## strings index by rune; parsed JSON reads either shape.
+  if o == nil:
+    return nil
+  if o.typeId == tyArrayObject and o.objectVal != nil:
+    let (ok, n) = idxToArrayPos(idx)
+    if ok and n >= 0 and n < o.objectVal.fields.len:
+      return o.objectVal.fields[n].toValue()
+    return nil
+  if o.typeId == tyString and o.stringVal != nil:
+    # JS string indexing (rune-based; OOB is nil, not an error)
+    let (ok, n) = idxToArrayPos(idx)
+    if not ok or n < 0:
+      return nil
+    var pos = 0'i64
+    for r in o.stringVal[].runes():
+      if pos == n:
+        return initValue($r)
+      inc pos
+    return nil
+  if o.typeId == tyObjectStorage and o.objectVal != nil and idx != nil:
+    let (ok, key) = idxToObjectKey(idx)
+    if not ok:
+      return nil
+    for i, k in o.objectVal.keys.pairs:
+      if k == key:
+        return o.objectVal.fields[i].toValue()
+    return nil
+  if o.typeId == tyJsonStorage:
+    let (okA, n) = idxToArrayPos(idx)
+    let (okO, key) = idxToObjectKey(idx)
+    for (k, v) in jsonEntries(o.jsonVal):
+      if okA and k == $n:
+        return v
+      if okO and k == key:
+        return v
+    return nil
+  return nil
+
+proc optSetWrite(o, idx, val: Value): Value =
+  ## Shared element/field store (`optSet`, `arrSwap`): arrays grow with
+  ## nil holes like JS (capped against OOM); objects gain keys; parsed
+  ## JSON stays immutable. Always returns the assigned value.
+  ## Nil base is a no-op returning the value (callers map nil to their
+  ## own convention first).
+  if o == nil:
+    return val
+  if o.typeId == tyArrayObject and o.objectVal != nil:
+    let (ok, n) = idxToArrayPos(idx)
+    if not ok or n < 0:
+      return val
+    # JS arrays are sparse, ours are dense: cap growth so a huge
+    # index cannot OOM the process (loud error instead).
+    if n > 4_000_000:
+      raise newException(CatchableError, "array index too large")
+    while o.objectVal.fields.len <= n:
+      o.objectVal.fields.add(ValueStorage(typeId: tyNil))
+    o.objectVal.fields[n] = val.toStorage()
+    return val
+  if o.typeId == tyObjectStorage and o.objectVal != nil and idx != nil:
+    let (ok, key) = idxToObjectKey(idx)
+    if not ok:
+      return val
+    for i, k in o.objectVal.keys.pairs:
+      if k == key and i < o.objectVal.fields.len:
+        o.objectVal.fields[i] = val.toStorage()
+        return val
+    o.objectVal.keys.add(key)
+    o.objectVal.fields.add(val.toStorage())
+    return val
+  return val
+
 proc toUint32(v: Value): uint32 =
   ## JS ToUint32 (modulo 2^32, unsigned).
   let n = jsToNum(v)
   if n != n or n == Inf or n == -Inf or n == 0.0:
     return 0
   uint32(n - floor(n / 4294967296.0) * 4294967296.0)
+
+proc idxToArrayPos(idx: Value): tuple[ok: bool, n: int64] =
+  ## Normalize a subscript for array indexing (JS semantics): ints
+  ## directly, integral floats that fit (`a[a.length - 1]` is float
+  ## through `jsSub`), and canonical numeric strings (`a["0"]`).
+  ## Anything else is not an array position.
+  if idx == nil:
+    return (false, 0)
+  case idx.typeId
+  of tyInt:
+    result = (true, idx.intVal)
+  of tyFloat:
+    if idx.floatVal == trunc(idx.floatVal) and
+        abs(idx.floatVal) < 9223372036854775807.0:
+      result = (true, idx.floatVal.int64)
+    else:
+      result = (false, 0)
+  of tyString:
+    result = (false, 0)
+    if idx.stringVal != nil:
+      let s = idx.stringVal[]
+      if s.len > 0 and s.len <= 18:
+        try:
+          let n = parseBiggestInt(s)
+          if $n == s:
+            result = (true, n)
+        except ValueError:
+          discard
+  else:
+    result = (false, 0)
+
+proc idxToObjectKey(idx: Value): tuple[ok: bool, key: string] =
+  ## Normalize a subscript for object key lookup: ints stringify,
+  ## integral floats stringify as ints (`o[1.0]` is `o["1"]` in JS),
+  ## strings pass through.
+  if idx == nil:
+    return (false, "")
+  case idx.typeId
+  of tyInt:
+    result = (true, $idx.intVal)
+  of tyFloat:
+    if idx.floatVal == trunc(idx.floatVal) and
+        abs(idx.floatVal) < 9223372036854775807.0:
+      result = (true, $idx.floatVal.int64)
+    else:
+      result = (false, "")
+  of tyString:
+    if idx.stringVal == nil: result = (false, "")
+    else: result = (true, idx.stringVal[])
+  else:
+    result = (false, "")
+
+proc jsValueToJson(v: Value): JsonNode =
+  ## VanCode value -> JsonNode for `JSON.stringify`. Non-serializable
+  ## values (procs, pointers, coroutines) and NaN/Infinity become null,
+  ## mirroring JSON's representable set.
+  if v == nil:
+    return ojson.newJNull()
+  case v.typeId
+  of tyNil:
+    result = ojson.newJNull()
+  of tyBool:
+    result = %(v.boolVal)
+  of tyInt:
+    result = %(v.intVal)
+  of tyFloat:
+    if v.floatVal != v.floatVal or v.floatVal == Inf or
+        v.floatVal == -Inf:
+      result = ojson.newJNull()
+    else:
+      result = %(v.floatVal)
+  of tyString:
+    if v.stringVal == nil:
+      result = ojson.newJString("")
+    else:
+      result = %(v.stringVal[])
+  of tyJsonStorage:
+    if v.jsonVal == nil:
+      result = ojson.newJNull()
+    else:
+      result = v.jsonVal
+  of tyArrayObject:
+    result = ojson.newJArray()
+    if v.objectVal != nil:
+      for f in v.objectVal.fields:
+        result.add(jsValueToJson(f.toValue()))
+  of tyObjectStorage:
+    result = ojson.newJObject()
+    if v.objectVal != nil:
+      for i, k in v.objectVal.keys.pairs:
+        if i < v.objectVal.fields.len:
+          result[k] = jsValueToJson(v.objectVal.fields[i].toValue())
+  else:
+    result = ojson.newJNull()
 
 proc makeArith(op: string): ForeignProc =
   ## Dynamic arithmetic fallback (`- * %` for non-statically-numeric
@@ -143,32 +361,38 @@ proc makeBitOp(name: string): ForeignProc =
     except CatchableError:
       result = initValue(0'i64)
 
-proc makeCmp(op: string): ForeignProc =  ## Dynamic relational fallback. Both-strings compare lexicographically,
-  ## otherwise ToNumber (NaN comparisons are false, per JS).
+proc cmpValues(op: string, a, b: Value): Value =
+  ## Shared JS relational core (both-strings lexicographic, otherwise
+  ## ToNumber; NaN comparisons are false, per JS). Used by the
+  ## `jsLt/jsLe/jsGt/jsGe` fallbacks and `arrCmp` (compare idiom).
+  try:
+    if a != nil and b != nil and a.typeId == tyString and
+        b.typeId == tyString and a.stringVal != nil and
+        b.stringVal != nil:
+      case op
+      of "<": result = initValue(a.stringVal[] < b.stringVal[])
+      of "<=": result = initValue(a.stringVal[] <= b.stringVal[])
+      of ">": result = initValue(a.stringVal[] > b.stringVal[])
+      else: result = initValue(a.stringVal[] >= b.stringVal[])
+    else:
+      let fa = jsToNum(a)
+      let fb = jsToNum(b)
+      case op
+      of "<": result = initValue(fa < fb)
+      of "<=": result = initValue(fa <= fb)
+      of ">": result = initValue(fa > fb)
+      else: result = initValue(fa >= fb)
+  except CatchableError:
+    result = initValue(false)
+
+proc makeCmp(op: string): ForeignProc =
+  ## Dynamic relational fallback (same stranded-stack hazard as
+  ## arithmetic: an `any` operand with a statically-numeric pair would
+  ## otherwise emit the wrong int-family opcode).
   result = proc (args: StackView, argc: int): Value =
     if argc < 2:
       return initValue(false)
-    let a = args[0]
-    let b = args[1]
-    try:
-      if a != nil and b != nil and a.typeId == tyString and
-          b.typeId == tyString and a.stringVal != nil and
-          b.stringVal != nil:
-        case op
-        of "<": result = initValue(a.stringVal[] < b.stringVal[])
-        of "<=": result = initValue(a.stringVal[] <= b.stringVal[])
-        of ">": result = initValue(a.stringVal[] > b.stringVal[])
-        else: result = initValue(a.stringVal[] >= b.stringVal[])
-      else:
-        let fa = jsToNum(a)
-        let fb = jsToNum(b)
-        case op
-        of "<": result = initValue(fa < fb)
-        of "<=": result = initValue(fa <= fb)
-        of ">": result = initValue(fa > fb)
-        else: result = initValue(fa >= fb)
-    except CatchableError:
-      result = initValue(false)
+    cmpValues(op, args[0], args[1])
 
 proc forceAddProc(script: Script, module: Module, name: string,
     params: seq[TempParamDef], returnTy: TypeKind, impl: ForeignProc) =
@@ -206,7 +430,89 @@ proc forceAddProc(script: Script, module: Module, name: string,
     discard module.addCallable(sym, sym.name)
   script.procs.add(theProc)
 
-proc installJsHost*(script: Script, module: Module) =
+
+proc argGiven(args: StackView, argc: int, i: int): bool =
+  ## Whether optional arg `i` was actually passed. The parser pads
+  ## missing trailing args with nil, and explicit `undefined` arrives
+  ## as a `tyNil` value; both count as absent (JS treats an explicit
+  ## `undefined` like an omission for defaults).
+  i < argc and args[i] != nil and args[i].typeId != tyNil
+
+proc toJsInt(v: Value): int64 =
+  ## JS ToInteger (truncate toward zero; NaN -> +0; infinities saturate;
+  ## nil -> +0, matching `jsToNum(nil)` NaN).
+  if v == nil:
+    return 0
+  let f = jsToNum(v)
+  if f != f:
+    return 0
+  if f == Inf:
+    return high(int64)
+  if f == -Inf:
+    return low(int64)
+  trunc(f).int64
+
+proc clampRel(n, len: int64): int64 =
+  ## Resolve a possibly-negative index against `len`, clamped to bounds.
+  if n < 0: max(len + n, 0'i64)
+  else: min(n, len)
+
+proc runeSliceStr(s: string, lo, hi: int64): string =
+  ## Rune slice [lo, hi) with already-resolved bounds.
+  result = newStringOfCap(max(0, min(hi - lo, s.len.int64)).int)
+  var i = 0'i64
+  for r in s.runes:
+    if i >= lo and i < hi:
+      result.add(r)
+    inc i
+    if i >= hi:
+      break
+
+proc sameValueZero(a, b: Value): bool =
+  ## `Array.includes`/`indexOf` equality: SameValueZero (NaN matches
+  ## NaN, int/float bridge numerically, strings by value, objects and
+  ## other refs by identity, nil matches nil holes).
+  if a == nil or b == nil:
+    return a == nil and b == nil
+  if a.typeId != b.typeId:
+    if a.typeId == tyInt and b.typeId == tyFloat:
+      return float(a.intVal) == b.floatVal
+    if a.typeId == tyFloat and b.typeId == tyInt:
+      return a.floatVal == float(b.intVal)
+    return false
+  case a.typeId
+  of tyBool: a.boolVal == b.boolVal
+  of tyInt: a.intVal == b.intVal
+  of tyFloat:
+    a.floatVal == b.floatVal or
+      (a.floatVal != a.floatVal and b.floatVal != b.floatVal)
+  of tyString:
+    if a.stringVal == nil or b.stringVal == nil:
+      a.stringVal == nil and b.stringVal == nil
+    else:
+      a.stringVal[] == b.stringVal[]
+  of tyNil: true
+  else: cast[pointer](a) == cast[pointer](b)
+
+proc joinStr(v: Value): string =
+  ## `Array.join` element coercion: nil holes -> "", objects (incl.
+  ## arrays) -> "[object Object]", everything else via display.
+  if v == nil:
+    return ""
+  case v.typeId
+  of tyNil: ""
+  of tyObjectStorage, tyArrayObject: "[object Object]"
+  else: jsToDisplayString(v)
+
+proc strOf(v: Value): string =
+  ## ToString for string-method receivers/args (nil -> "undefined",
+  ## matching the display helper).
+  jsToDisplayString(v)
+
+proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
+  ## Installs the JS host surface. `argv` is captured per run (the full
+  ## `["carne", script, ...]` vector) for `process.argv`.
+  randomize()
   module.initSystemTypes()
   script.initSystemOps(module)
 
@@ -230,6 +536,54 @@ proc installJsHost*(script: Script, module: Module) =
           echo jsToDisplayString(if argc >= 1: args[0] else: nil)
       except CatchableError:
         discard
+  )
+
+  # `echoErr(x: string)`: console.warn/error target (stderr).
+  script.addProc(module, "echoErr", @[paramDef("x", ttyString)], ttyVoid,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc >= 1 and args[0] != nil and args[0].typeId == tyString and
+            args[0].stringVal != nil:
+          stderr.writeLine(args[0].stringVal[])
+        else:
+          stderr.writeLine(jsToDisplayString(if argc >= 1: args[0] else: nil))
+      except CatchableError:
+        discard
+  )
+
+  # `process.argv`: the full argv vector as an array. Desugared from
+  # member access; indexed with `[]` like any other array.
+  let argvCopy = argv
+  script.addProc(module, "processArgv", @[], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      result = initArray(argvCopy.len)
+      for i, s in argvCopy:
+        result.objectVal.fields[i] = initValue(s).toStorage()
+  )
+
+  # `process.exit(code?)`: terminates the run via NativeExit.
+  script.addProc(module, "processExit", @[paramDef("code", ttyAny)], ttyVoid,
+    proc (args: StackView, argc: int): Value =
+      var code = 0
+      if argc >= 1 and args[0] != nil and args[0].typeId == tyInt:
+        let n = args[0].intVal
+        code = if n < 0 or n > 255: 1 else: n.int
+      raise (ref NativeExit)(code: code, msg: "process.exit(" & $code & ")")
+  )
+
+  # `process.env.NAME`: environment variable or nil when absent.
+  script.addProc(module, "processEnv", @[paramDef("name", ttyString)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId != tyString or
+            args[0].stringVal == nil:
+          return nil
+        let key = args[0].stringVal[]
+        if existsEnv(key):
+          return initValue(getEnv(key))
+        return nil
+      except CatchableError:
+        return nil
   )
 
   # JS `+`: string concat when either side is a string, numeric add
@@ -261,6 +615,13 @@ proc installJsHost*(script: Script, module: Module) =
   # generic fallback: would be dropped by canAdd dedup (`any` matches
   # every existing signature), so force-append it last
   forceAddProc(script, module, "+",
+    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyString,
+    impl = jsPlus)
+  # `jsAdd`: the same `+` under a distinct host name so the parser can
+  # force dynamic dispatch for statically-`any` operands. The infix
+  # path substitutes the int family for `any` and miscompiles floats
+  # (vancode gap); an explicit host call always runs jsPlus.
+  script.addProc(module, "jsAdd",
     @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyString,
     impl = jsPlus)
 
@@ -312,6 +673,13 @@ proc installJsHost*(script: Script, module: Module) =
     @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool, impl = jsEq)
   forceAddProc(script, module, "!=",
     @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool, impl = jsNe)
+  # `jsEq`/`jsNe`: the same strict equality under distinct host names
+  # so the parser can force dynamic dispatch for statically-`any`
+  # operands (same int-family substitution gap as arithmetic).
+  script.addProc(module, "jsEq",
+    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool, impl = jsEq)
+  script.addProc(module, "jsNe",
+    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool, impl = jsNe)
 
   # Dynamic arithmetic fallbacks (`- * %` for non-statically-numeric
   # pairs; `/` always desugars to `jsDiv`). Without these, operations
@@ -319,6 +687,13 @@ proc installJsHost*(script: Script, module: Module) =
   # results).
   for op in ["-", "*", "%"]:
     forceAddProc(script, module, op,
+      @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
+      impl = makeArith(op))
+  # `jsSub`/`jsMul`/`jsMod`: the same arithmetic under distinct host
+  # names so the parser can force dynamic dispatch for
+  # statically-`any` operands (always float, like the fallbacks).
+  for (nm, op) in [("jsSub", "-"), ("jsMul", "*"), ("jsMod", "%")]:
+    script.addProc(module, nm,
       @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
       impl = makeArith(op))
 
@@ -394,6 +769,14 @@ proc installJsHost*(script: Script, module: Module) =
     forceAddProc(script, module, op,
       @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool,
       impl = makeCmp(op))
+  # `jsLt`/`jsLe`/`jsGt`/`jsGe`: the same comparisons under distinct
+  # host names so the parser can force dynamic dispatch for
+  # statically-`any` operands.
+  for (nm, op) in [("jsLt", "<"), ("jsLe", "<="),
+      ("jsGt", ">"), ("jsGe", ">=")]:
+    script.addProc(module, nm,
+      @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool,
+      impl = makeCmp(op))
 
   # Dynamic `not`: the parser desugars every `!x` to a `jsNot` runtime
   # call (vancode's `not` prefix only handles bools; anything else hits
@@ -436,6 +819,51 @@ proc installJsHost*(script: Script, module: Module) =
           args[0].typeId == tyArrayObject and args[0].objectVal != nil:
         return initValue(args[0].objectVal.fields.len.int64)
       raise newException(CatchableError, "len() expects an array")
+  )
+
+  # `arrPush(a, v)`: `a.push(v)` desugar target. Appends (plain arrays
+  # grow; parsed-JSON arrays append the converted value) and returns the
+  # new length, like JS. Total on non-arrays (nil); out-of-range caps
+  # from `optSet` do not apply (push is always adjacent).
+  script.addProc(module, "arrPush",
+    @[paramDef("a", ttyAny), paramDef("v", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 2 or args[0] == nil:
+          return nil
+        let o = args[0]
+        if o.typeId == tyArrayObject and o.objectVal != nil:
+          o.objectVal.fields.add(
+            if args[1] == nil: ValueStorage(typeId: tyNil)
+            else: args[1].toStorage())
+          return initValue(o.objectVal.fields.len.int64)
+        if o.typeId == tyJsonStorage and o.jsonVal != nil and
+            o.jsonVal.kind == JArray:
+          o.jsonVal.add(jsValueToJson(if argc >= 2: args[1] else: nil))
+          return initValue(o.jsonVal.len.int64)
+        return nil
+      except CatchableError:
+        return nil
+  )
+
+  # `arrPop(a)`: `a.pop()` desugar target. Removes and returns the last
+  # element (nil for empty/non-arrays); plain and parsed-JSON arrays.
+  script.addProc(module, "arrPop", @[paramDef("a", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil:
+          return nil
+        let o = args[0]
+        if o.typeId == tyArrayObject and o.objectVal != nil:
+          if o.objectVal.fields.len == 0:
+            return nil
+          return o.objectVal.fields.pop().toValue()
+        if o.typeId == tyJsonStorage and o.jsonVal != nil and
+            o.jsonVal.kind == JArray and o.jsonVal.len > 0:
+          return initValue(o.jsonVal.elems.pop())
+        return nil
+      except CatchableError:
+        return nil
   )
 
   # `**`: JS exponentiation for dynamically-typed operand combinations
@@ -486,39 +914,1294 @@ proc installJsHost*(script: Script, module: Module) =
           for i, k in o.objectVal.keys.pairs:
             if k == key:
               return o.objectVal.fields[i].toValue()
+        elif o.typeId == tyJsonStorage:
+          for (k, v) in jsonEntries(o.jsonVal):
+            if k == key:
+              return v
         return nil
       except CatchableError:
         return nil
   )
 
   # `optIdx(o, i)`: dynamic index read for `?.[` chains. Arrays index by
-  # int (out of range -> nil); objects accept int/stringified keys.
+  # int, integral float (`a[a.length - 1]` is float via `jsSub`), or
+  # canonical numeric string (out of range -> nil); objects accept
+  # int/stringified keys (integral floats stringify as ints).
   script.addProc(module, "optIdx",
     @[paramDef("o", ttyAny), paramDef("i", ttyAny)], ttyAny,
     proc (args: StackView, argc: int): Value =
       try:
         if argc < 2 or args[0] == nil:
           return nil
+        optIdxRead(args[0], args[1])
+      except CatchableError:
+        return nil
+  )
+
+  # `optSet(o, k, v)`: element/field store for `a[i] = v` / `o[k] = v`.
+  # (The parser rewrites `nkInfix(=, optIdx-call, rhs)` into this.)
+  # Arrays grow with nil holes like JS; objects gain keys; parsed JSON
+  # stays immutable (assignment is a no-op returning the value).
+  # Returns the assigned value so chains keep working.
+  script.addProc(module, "optSet",
+    @[paramDef("o", ttyAny), paramDef("k", ttyAny), paramDef("v", ttyAny)],
+    ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 3 or args[0] == nil:
+          return nil
+        optSetWrite(args[0], args[1], args[2])
+      except CatchableError:
+        if argc >= 3: return args[2] else: return nil
+  )
+
+  # `arrSwap(a, i, j)`: swap-idiom desugar target (`tmp = a[i];
+  # `a[i] = a[j]; a[j] = tmp` in one call). Reads/writes use
+  # optIdx/optSet semantics exactly (JS order: read both, then write
+  # both; nil holes, growth, index normalization); returns the old
+  # `a[i]`, matching the last statement's value. Each index evaluates
+  # once (the naive idiom evaluates them twice: documented caveat).
+  script.addProc(module, "arrSwap",
+    @[paramDef("a", ttyAny), paramDef("i", ttyAny),
+      paramDef("j", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 3 or args[0] == nil:
+          return nil
         let o = args[0]
-        let idx = args[1]
-        if o.typeId == tyArrayObject and o.objectVal != nil and
-            idx != nil and idx.typeId == tyInt:
-          let n = idx.intVal
-          if n >= 0 and n < o.objectVal.fields.len:
-            return o.objectVal.fields[n].toValue()
+        let ti = optIdxRead(o, args[1])
+        let tj = optIdxRead(o, args[2])
+        discard optSetWrite(o, args[1], tj)
+        discard optSetWrite(o, args[2], ti)
+        return ti
+      except CatchableError:
+        return nil
+  )
+
+  # `arrCmp(a, i, j, op)`: compare-idiom desugar target (`a[i] <op>
+  # `a[j]` in one call; op is 0=`<`, 1=`<=`, 2=`>`, 3=`>=`). Reads use
+  # optIdx semantics; the comparison is `cmpValues` (strings
+  # lexicographic, else ToNumber).
+  script.addProc(module, "arrCmp",
+    @[paramDef("a", ttyAny), paramDef("i", ttyAny),
+      paramDef("j", ttyAny), paramDef("op", ttyInt)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 4 or args[0] == nil:
+          return initValue(false)
+        let ti = optIdxRead(args[0], args[1])
+        let tj = optIdxRead(args[0], args[2])
+        if args[3] == nil or args[3].typeId != tyInt:
+          return initValue(false)
+        let opStr =
+          case args[3].intVal
+          of 0: "<"
+          of 1: "<="
+          of 2: ">"
+          else: ">="
+        cmpValues(opStr, ti, tj)
+      except CatchableError:
+        return initValue(false)
+  )
+
+  # --- Math.* (desugared from member access; unknown members are a
+  # parse error, so every name here is reachable) ---
+  proc makeMath1(op: string): ForeignProc =
+    result = proc (args: StackView, argc: int): Value =
+      if argc < 1:
+        return initValue(0.0/0.0)
+      let x = jsToNum(args[0])
+      try:
+        case op
+        of "floor": result = initValue(floor(x))
+        of "ceil": result = initValue(ceil(x))
+        of "round": result = initValue(floor(x + 0.5))
+        of "trunc": result = initValue(trunc(x))
+        of "abs": result = initValue(abs(x))
+        of "sqrt": result = initValue(sqrt(x))
+        of "cbrt":
+          result = initValue(if x < 0.0: -pow(-x, 1.0/3.0)
+                             else: pow(x, 1.0/3.0))
+        of "exp": result = initValue(exp(x))
+        of "log": result = initValue(ln(x))
+        of "log10": result = initValue(log10(x))
+        of "log2": result = initValue(log2(x))
+        of "sin": result = initValue(sin(x))
+        of "cos": result = initValue(cos(x))
+        of "tan": result = initValue(tan(x))
+        else: result = initValue(0.0/0.0)
+      except CatchableError:
+        result = initValue(0.0/0.0)
+  for opName in ["Math_floor", "Math_ceil", "Math_round", "Math_trunc",
+      "Math_abs", "Math_sqrt", "Math_cbrt", "Math_exp", "Math_log",
+      "Math_log10", "Math_log2", "Math_sin", "Math_cos", "Math_tan"]:
+    script.addProc(module, opName, @[paramDef("x", ttyAny)], ttyFloat,
+      impl = makeMath1(opName[5 .. ^1]))
+  # Math.max/Math.min fold in the parser (variadic via nesting); the
+  # binary hosts below do the pairwise work (NaN propagates, like JS).
+  script.addProc(module, "Math_max",
+    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
+    proc (args: StackView, argc: int): Value =
+      if argc < 2:
+        return initValue(0.0/0.0)
+      let a = jsToNum(args[0])
+      let b = jsToNum(args[1])
+      if a != a or b != b:
+        return initValue(0.0/0.0)
+      result = initValue(if a >= b: a else: b)
+  )
+  script.addProc(module, "Math_min",
+    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
+    proc (args: StackView, argc: int): Value =
+      if argc < 2:
+        return initValue(0.0/0.0)
+      let a = jsToNum(args[0])
+      let b = jsToNum(args[1])
+      if a != a or b != b:
+        return initValue(0.0/0.0)
+      result = initValue(if a <= b: a else: b)
+  )
+  script.addProc(module, "Math_random", @[], ttyFloat,
+    proc (args: StackView, argc: int): Value =
+      result = initValue(rand(1.0))
+  )
+  script.addProc(module, "Math_pow",
+    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
+    proc (args: StackView, argc: int): Value =
+      if argc < 2:
+        return initValue(0.0/0.0)
+      result = initValue(pow(jsToNum(args[0]), jsToNum(args[1])))
+  )
+
+  # --- Object.keys/values/entries (desugared; for-in uses keys) ---
+  proc objKeysOf(o: Value): seq[string] =
+    if o == nil:
+      return @[]
+    if o.typeId == tyObjectStorage and o.objectVal != nil:
+      return o.objectVal.keys
+    if o.typeId == tyArrayObject and o.objectVal != nil:
+      for i in 0 ..< o.objectVal.fields.len:
+        result.add($i)
+      return result
+    if o.typeId == tyJsonStorage:
+      for (k, _) in jsonEntries(o.jsonVal):
+        result.add(k)
+      return result
+  script.addProc(module, "objKeys", @[paramDef("o", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      let ks = if argc >= 1: objKeysOf(args[0]) else: @[]
+      result = initArray(ks.len)
+      for i, k in ks:
+        result.objectVal.fields[i] = initValue(k).toStorage()
+  )
+  script.addProc(module, "objValues", @[paramDef("o", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil:
+          return initArray(0)
+        let o = args[0]
+        if o.typeId == tyObjectStorage and o.objectVal != nil:
+          result = initArray(o.objectVal.fields.len)
+          for i, f in o.objectVal.fields:
+            result.objectVal.fields[i] = f
+          return result
+        if o.typeId == tyArrayObject and o.objectVal != nil:
+          result = initArray(o.objectVal.fields.len)
+          for i, f in o.objectVal.fields:
+            result.objectVal.fields[i] = f
+          return result
+        if o.typeId == tyJsonStorage:
+          let es = jsonEntries(o.jsonVal)
+          result = initArray(es.len)
+          for i, (_, v) in es:
+            result.objectVal.fields[i] = v.toStorage()
+          return result
+        return initArray(0)
+      except CatchableError:
+        return initArray(0)
+  )
+  script.addProc(module, "objEntries", @[paramDef("o", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      try:
+        var pairs: seq[(string, ValueStorage)] = @[]
+        if argc >= 1 and args[0] != nil:
+          let o = args[0]
+          if o.typeId == tyObjectStorage and o.objectVal != nil:
+            for i, k in o.objectVal.keys.pairs:
+              if i < o.objectVal.fields.len:
+                pairs.add((k, o.objectVal.fields[i]))
+          elif o.typeId == tyArrayObject and o.objectVal != nil:
+            for i, f in o.objectVal.fields:
+              pairs.add(($i, f))
+          elif o.typeId == tyJsonStorage:
+            for (k, v) in jsonEntries(o.jsonVal):
+              pairs.add((k, v.toStorage()))
+        result = initArray(pairs.len)
+        for i, (k, f) in pairs:
+          let entry = initArray(2)
+          entry.objectVal.fields[0] = initValue(k).toStorage()
+          entry.objectVal.fields[1] = f
+          result.objectVal.fields[i] = ValueStorage(
+            typeId: tyArrayObject, refVal: entry)
+      except CatchableError:
+        result = initArray(0)
+  )
+
+  # --- JSON.parse / JSON.stringify ---
+  script.addProc(module, "jsonParse", @[paramDef("s", ttyAny)], ttyJson,
+    proc (args: StackView, argc: int): Value =
+      var text = ""
+      if argc >= 1 and args[0] != nil and args[0].typeId == tyString and
+          args[0].stringVal != nil:
+        text = args[0].stringVal[]
+      elif argc >= 1 and args[0] != nil:
+        text = jsToDisplayString(args[0])
+      try:
+        result = initValue(ojson.fromJson(text))
+      except Exception as e:
+        raise newException(CatchableError, "JSON.parse: " & e.msg)
+  )
+  script.addProc(module, "jsonStringify", @[paramDef("v", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      var v: Value = nil
+      if argc >= 1:
+        v = args[0]
+      result = initValue(ojson.toJson(jsValueToJson(v)))
+  )
+
+  # --- global coercions and predicates (plain calls, no desugar needed) ---
+  # `parseInt(s, radix?)`: JS prefix parsing (trailing junk ignored,
+  # `0x` auto-detect, explicit radix strips a `0x` prefix like JS).
+  # Two overloads so 1-arg calls match: a missing non-optional param
+  # fails overload resolution, which strands the argument with no call
+  # emitted (silent wrong value downstream).
+  let jsParseIntImpl = proc (args: StackView, argc: int): Value =
+      var text = ""
+      if argc >= 1 and args[0] != nil:
+        text = jsToDisplayString(args[0]).strip()
+      var radix = 0
+      if argc >= 2 and args[1] != nil and args[1].typeId == tyInt:
+        radix = args[1].intVal.int
+      if radix != 0 and (radix < 2 or radix > 36):
+        return initValue(0.0/0.0)
+      var i = 0
+      var neg = false
+      if i < text.len and text[i] in {'+', '-'}:
+        neg = text[i] == '-'
+        inc i
+      if radix == 0:
+        if text.len - i >= 2 and text[i] == '0' and
+            text[i+1] in {'x', 'X'}:
+          radix = 16
+          inc i, 2
+        else:
+          radix = 10
+      elif radix == 16:
+        # explicit 16 strips an optional 0x prefix, like JS
+        if text.len - i >= 2 and text[i] == '0' and
+            text[i+1] in {'x', 'X'}:
+          inc i, 2
+      var digits = ""
+      while i < text.len:
+        let d =
+          if text[i] in '0'..'9': ord(text[i]) - ord('0')
+          elif text[i] in 'a'..'z': ord(text[i]) - ord('a') + 10
+          elif text[i] in 'A'..'Z': ord(text[i]) - ord('A') + 10
+          else: -1
+        if d < 0 or d >= radix:
+          break
+        digits.add(text[i])
+        inc i
+      if digits.len == 0:
+        return initValue(0.0/0.0)
+      var acc = 0.0
+      for ch in digits:
+        let d =
+          if ch in '0'..'9': ord(ch) - ord('0')
+          elif ch in 'a'..'z': ord(ch) - ord('a') + 10
+          else: ord(ch) - ord('A') + 10
+        acc = acc * radix.float + d.float
+      result = initValue(if neg: -acc else: acc)
+  script.addProc(module, "parseInt", @[paramDef("s", ttyAny)], ttyFloat,
+    impl = jsParseIntImpl)
+  script.addProc(module, "parseInt",
+    @[paramDef("s", ttyAny), paramDef("radix", ttyAny)], ttyFloat,
+    impl = jsParseIntImpl)
+  script.addProc(module, "parseFloat", @[paramDef("s", ttyAny)], ttyFloat,
+    proc (args: StackView, argc: int): Value =
+      var text = ""
+      if argc >= 1 and args[0] != nil:
+        text = jsToDisplayString(args[0]).strip()
+      var i = 0
+      if i < text.len and text[i] in {'+', '-'}:
+        inc i
+      let rest = if i < text.len: text[i .. ^1] else: ""
+      if rest.startsWith("Infinity"):
+        let v = Inf
+        return initValue(if i > 0 and text[0] == '-': -v else: v)
+      var j = i
+      while j < text.len and text[j].isDigit():
+        inc j
+      if j < text.len and text[j] == '.':
+        inc j
+        while j < text.len and text[j].isDigit():
+          inc j
+      if j == i or (j == i + 1 and text[i] == '.'):
+        return initValue(0.0/0.0)
+      var k = j
+      if k < text.len and text[k] in {'e', 'E'}:
+        var m = k + 1
+        if m < text.len and text[m] in {'+', '-'}:
+          inc m
+        var edigits = 0
+        while m < text.len and text[m].isDigit():
+          inc m
+          inc edigits
+        if edigits > 0:
+          j = m
+      try:
+        result = initValue(parseFloat(text[0 ..< j]))
+      except ValueError:
+        result = initValue(0.0/0.0)
+  )
+  script.addProc(module, "isNaN", @[paramDef("v", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      if argc < 1:
+        return initValue(true)
+      let n = jsToNum(args[0])
+      result = initValue(n != n)
+  )
+  script.addProc(module, "isFinite", @[paramDef("v", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      if argc < 1:
+        return initValue(false)
+      let n = jsToNum(args[0])
+      result = initValue(n == n and n != Inf and n != -Inf)
+  )
+  script.addProc(module, "Number", @[paramDef("v", ttyAny)], ttyFloat,
+    proc (args: StackView, argc: int): Value =
+      if argc < 1:
+        return initValue(0.0)
+      result = initValue(jsToNum(args[0]))
+  )
+  script.addProc(module, "Boolean", @[paramDef("v", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      if argc < 1:
+        return initValue(false)
+      result = initValue(jsTruthy(args[0]))
+  )
+  script.addProc(module, "jsIsArray", @[paramDef("v", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      result = initValue(argc >= 1 and args[0] != nil and
+        args[0].typeId == tyArrayObject)
+  )
+
+  # `jsLenOf(v)`: lenient `.length` (arrays and strings; nil otherwise).
+  # `len()` stays strict (TypeError on non-arrays) for internal use.
+  script.addProc(module, "jsLenOf", @[paramDef("v", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil:
           return nil
-        if o.typeId == tyObjectStorage and o.objectVal != nil and idx != nil:
-          let key =
-            case idx.typeId
-            of tyInt: $idx.intVal
-            of tyString:
-              if idx.stringVal == nil: "" else: idx.stringVal[]
-            else: return nil
-          for i, k in o.objectVal.keys.pairs:
-            if k == key:
-              return o.objectVal.fields[i].toValue()
-          return nil
+        let v = args[0]
+        if v.typeId == tyArrayObject and v.objectVal != nil:
+          return initValue(v.objectVal.fields.len.int64)
+        if v.typeId == tyString and v.stringVal != nil:
+          return initValue(unicode.runeLen(v.stringVal[]).int64)
+        if v.typeId == tyJsonStorage and v.jsonVal != nil and
+            v.jsonVal.kind == JArray:
+          return initValue(v.jsonVal.len.int64)
         return nil
       except CatchableError:
         return nil
+  )
+
+  # --- Array.prototype (no-callback subset) ---------------------------
+  # Each desugars from `a.<m>(...)` in the parser; receivers that are
+  # not arrays yield nil (lenient, like `optIdx` misses).
+
+  script.addProc(module, "arrSlice",
+    @[paramDef("a", ttyAny), paramDef("s", ttyAny), paramDef("e", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        let f = args[0].objectVal.fields
+        let n = f.len.int64
+        let lo = if argGiven(args, argc, 1): clampRel(toJsInt(args[1]), n) else: 0'i64
+        let hi = if argGiven(args, argc, 2): clampRel(toJsInt(args[2]), n) else: n
+        result = initArray(max(0, hi - lo).int)
+        for i in lo ..< hi:
+          result.objectVal.fields[i - lo] = f[i]
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "arrConcat",
+    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      # Variadic: `a.concat(x, y, ...)` spreads array args one level.
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        var items: seq[ValueStorage] = @[]
+        for k in 0 ..< argc:
+          let v = args[k]
+          if v != nil and v.typeId == tyArrayObject and v.objectVal != nil:
+            for f in v.objectVal.fields:
+              items.add(f)
+          else:
+            items.add(v.toStorage())
+        result = initArray(items.len)
+        for i, f in items:
+          result.objectVal.fields[i] = f
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "arrJoin",
+    @[paramDef("a", ttyAny), paramDef("s", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        let sep = if argGiven(args, argc, 1): strOf(args[1]) else: ","
+        var parts: seq[string] = @[]
+        for f in args[0].objectVal.fields:
+          parts.add(joinStr(f.toValue()))
+        result = initValue(parts.join(sep))
+      except CatchableError:
+        return nil
+  )
+
+  proc arrFindIdx(args: StackView, argc: int, fromEnd: bool): int64 =
+    ## Shared indexOf/lastIndexOf/includes scan. Returns -1 on miss.
+    if argc < 2 or args[0] == nil or args[0].typeId != tyArrayObject or
+        args[0].objectVal == nil:
+      return -1
+    let f = args[0].objectVal.fields
+    let n = f.len
+    if n == 0:
+      return -1
+    let want = args[1]
+    if fromEnd and argc >= 3 and args[2] != nil and
+        args[2].typeId == tyFloat and args[2].floatVal != args[2].floatVal:
+      # Explicit NaN fromIndex on arrays matches nothing (nil padding
+      # means "absent" and searches from the end, like omitting it).
+      return -1
+    var i =
+      if argc < 3 or not argGiven(args, argc, 2): (if fromEnd: n - 1 else: 0)
+      else:
+        let r = toJsInt(args[2])
+        if fromEnd:
+          if r < 0: n + r else: min(r, n - 1)
+        else:
+          if r < 0: max(n + r, 0) else: r
+    if fromEnd:
+      while i >= 0:
+        if sameValueZero(f[i].toValue(), want):
+          return i.int64
+        dec i
+    else:
+      while i < n:
+        if sameValueZero(f[i].toValue(), want):
+          return i.int64
+        inc i
+    -1
+
+  script.addProc(module, "arrIndexOf",
+    @[paramDef("a", ttyAny), paramDef("v", ttyAny), paramDef("f", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(arrFindIdx(args, argc, false))
+      except CatchableError:
+        result = initValue(-1'i64)
+  )
+
+  script.addProc(module, "arrLastIndexOf",
+    @[paramDef("a", ttyAny), paramDef("v", ttyAny), paramDef("f", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(arrFindIdx(args, argc, true))
+      except CatchableError:
+        result = initValue(-1'i64)
+  )
+
+  script.addProc(module, "arrIncludes",
+    @[paramDef("a", ttyAny), paramDef("v", ttyAny), paramDef("f", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(arrFindIdx(args, argc, false) >= 0)
+      except CatchableError:
+        result = initValue(false)
+  )
+
+  script.addProc(module, "arrReverse",
+    @[paramDef("a", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        let f = addr args[0].objectVal.fields
+        var i = 0
+        var j = f[].len - 1
+        while i < j:
+          swap(f[][i], f[][j])
+          inc i
+          dec j
+        result = args[0]
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "arrShift",
+    @[paramDef("a", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        let fs = addr args[0].objectVal.fields
+        if fs[].len == 0:
+          return nil
+        result = fs[][0].toValue()
+        fs[].delete(0)
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "arrUnshift",
+    @[paramDef("a", ttyAny), paramDef("items", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      # `a.unshift(...items)`: parser packs items into an array, so
+      # arity stays exact. Prepends in order, returns new length.
+      try:
+        if argc < 2 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        var items: seq[ValueStorage] = @[]
+        if args[1] != nil and args[1].typeId == tyArrayObject and
+            args[1].objectVal != nil:
+          for f in args[1].objectVal.fields:
+            items.add(f)
+        for f in args[0].objectVal.fields:
+          items.add(f)
+        args[0].objectVal.fields = items
+        result = initValue(items.len.int64)
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "arrAt",
+    @[paramDef("a", ttyAny), paramDef("i", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 2 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        let f = args[0].objectVal.fields
+        var i = toJsInt(args[1])
+        if i < 0:
+          i += f.len.int64
+        if i < 0 or i >= f.len.int64:
+          return nil
+        result = f[i].toValue()
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "arrFill",
+    @[paramDef("a", ttyAny), paramDef("v", ttyAny), paramDef("s", ttyAny),
+       paramDef("e", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 2 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        let n = args[0].objectVal.fields.len.int64
+        let lo = if argGiven(args, argc, 2): clampRel(toJsInt(args[2]), n) else: 0'i64
+        let hi = if argGiven(args, argc, 3): clampRel(toJsInt(args[3]), n) else: n
+        for i in lo ..< hi:
+          args[0].objectVal.fields[i] = args[1].toStorage()
+        result = args[0]
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "arrSplice",
+    @[paramDef("a", ttyAny), paramDef("s", ttyAny), paramDef("d", ttyAny),
+     paramDef("items", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      # `a.splice(start, deleteCount?, ...items)`: parser packs items
+      # into an array, so arity stays exact. Missing deleteCount removes
+      # through the end (explicit undefined counts as missing here).
+      try:
+        if argc < 4 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        let fs = addr args[0].objectVal.fields
+        let n = fs[].len.int64
+        let at = if argGiven(args, argc, 1): clampRel(toJsInt(args[1]), n) else: 0'i64
+        var del = n - at
+        if argGiven(args, argc, 2):
+          del = max(0'i64, min(toJsInt(args[2]), n - at))
+        result = initArray(del.int)
+        for i in 0 ..< del.int:
+          result.objectVal.fields[i] = fs[][at.int + i]
+        var rest: seq[ValueStorage] = @[]
+        if args[3] != nil and args[3].typeId == tyArrayObject and
+            args[3].objectVal != nil:
+          for f in args[3].objectVal.fields:
+            rest.add(f)
+        for i in (at.int + del.int) ..< fs[].len:
+          rest.add(fs[][i])
+        fs[].setLen(at.int)
+        for f in rest:
+          fs[].add(f)
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "arrSort",
+    @[paramDef("a", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      # Default lexicographic sort only (comparators are rejected in the
+      # parser: callbacks cannot round-trip yet). Sorts in place by
+      # string coercion, like JS without arguments.
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId != tyArrayObject or
+            args[0].objectVal == nil:
+          return nil
+        let fs = addr args[0].objectVal.fields
+        var keys: seq[(string, int)] = @[]
+        for i, f in fs[]:
+          keys.add((joinStr(f.toValue()), i))
+        keys.sort(proc (x, y: (string, int)): int = cmp(x[0], y[0]))
+        var done: seq[ValueStorage] = @[]
+        for (_, i) in keys:
+          done.add(fs[][i])
+        fs[] = done
+        result = args[0]
+      except CatchableError:
+        return nil
+  )
+
+  # --- String.prototype (rune-based, matching `s[i]` indexing) ---------
+  # Non-string receivers coerce via ToString; nil receivers raise
+  # (mirroring TypeError, mapped to CarneError by the run boundary).
+
+  proc strRecv(args: StackView, argc: int): string =
+    if argc < 1 or args[0] == nil:
+      raise newException(CatchableError, "method called on nil")
+    strOf(args[0])
+
+  script.addProc(module, "strCharAt",
+    @[paramDef("s", ttyAny), paramDef("i", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        let rs = s.toRunes()
+        let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
+        if i < 0 or i >= rs.len.int64:
+          return initValue("")
+        result = initValue($rs[i])
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strCharCodeAt",
+    @[paramDef("s", ttyAny), paramDef("i", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        let rs = s.toRunes()
+        let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
+        if i < 0 or i >= rs.len.int64:
+          return initValue(0.0/0.0)
+        result = initValue(rs[i].ord.int64)
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strSlice",
+    @[paramDef("s", ttyAny), paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        let n = unicode.runeLen(s).int64
+        let lo = if argc >= 2: clampRel(toJsInt(args[1]), n) else: 0'i64
+        let hi = if argGiven(args, argc, 2): clampRel(toJsInt(args[2]), n) else: n
+        result = initValue(runeSliceStr(s, lo, max(lo, hi)))
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strSubstring",
+    @[paramDef("s", ttyAny), paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        let n = unicode.runeLen(s).int64
+        var lo = if argc >= 2 and args[1] != nil: max(toJsInt(args[1]), 0'i64) else: 0'i64
+        var hi = if argGiven(args, argc, 2): max(toJsInt(args[2]), 0'i64) else: n
+        lo = min(lo, n)
+        hi = min(hi, n)
+        if lo > hi:
+          swap(lo, hi)
+        result = initValue(runeSliceStr(s, lo, hi))
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strSubstr",
+    @[paramDef("s", ttyAny), paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        let n = unicode.runeLen(s).int64
+        var lo = if argc >= 2: toJsInt(args[1]) else: 0'i64
+        if lo < 0:
+          lo = max(n + lo, 0'i64)
+        var hi = n
+        if argGiven(args, argc, 2):
+          hi = min(lo + max(toJsInt(args[2]), 0'i64), n)
+        result = initValue(runeSliceStr(s, lo, hi))
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strSplit",
+    @[paramDef("s", ttyAny), paramDef("d", ttyAny), paramDef("l", ttyAny)], ttyArray,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        var parts: seq[string] = @[]
+        if not argGiven(args, argc, 1):
+          parts.add(s)
+        else:
+          let d = strOf(args[1])
+          if d.len == 0:
+            for r in s.runes:
+              parts.add($r)
+          else:
+            parts = s.split(d)
+        if argGiven(args, argc, 2):
+          # ToUint32 limit (negative wraps huge -> effectively no cut).
+          let f = jsToNum(args[2])
+          var lim = parts.len
+          if f == f and f != Inf and f != -Inf:
+            var m = f - floor(f / 4294967296.0) * 4294967296.0
+            lim = min(m.int, parts.len)
+          parts.setLen(min(lim, parts.len))
+        result = initArray(parts.len)
+        for i, p in parts:
+          result.objectVal.fields[i] = initValue(p).toStorage()
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strUpper",
+    @[paramDef("s", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(strRecv(args, argc).toUpper())
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strLower",
+    @[paramDef("s", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(strRecv(args, argc).toLower())
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strTrim",
+    @[paramDef("s", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(strRecv(args, argc).strip())
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strTrimStart",
+    @[paramDef("s", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(strRecv(args, argc).strip(leading = true, trailing = false))
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strTrimEnd",
+    @[paramDef("s", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(strRecv(args, argc).strip(leading = false, trailing = true))
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strStartsWith",
+    @[paramDef("s", ttyAny), paramDef("w", ttyAny), paramDef("p", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc).toRunes()
+        let w = if argc >= 2: strOf(args[1]).toRunes() else: @[]
+        var pos = if argc >= 3: max(toJsInt(args[2]), 0'i64) else: 0'i64
+        pos = min(pos, s.len.int64)
+        if w.len == 0:
+          return initValue(true)
+        if pos + w.len.int64 > s.len.int64:
+          return initValue(false)
+        for i in 0 ..< w.len:
+          if s[pos.int + i] != w[i]:
+            return initValue(false)
+        result = initValue(true)
+      except CatchableError:
+        result = initValue(false)
+  )
+
+  script.addProc(module, "strEndsWith",
+    @[paramDef("s", ttyAny), paramDef("w", ttyAny), paramDef("e", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc).toRunes()
+        let w = if argc >= 2: strOf(args[1]).toRunes() else: @[]
+        var fin = s.len.int64
+        if argGiven(args, argc, 2):
+          fin = clampRel(toJsInt(args[2]), fin)
+        if w.len == 0:
+          return initValue(true)
+        if w.len.int64 > fin:
+          return initValue(false)
+        for i in 0 ..< w.len:
+          if s[(fin - w.len.int64).int + i] != w[i]:
+            return initValue(false)
+        result = initValue(true)
+      except CatchableError:
+        result = initValue(false)
+  )
+
+  proc strFind(args: StackView, argc: int, fromEnd: bool): int64 =
+    ## Shared indexOf/lastIndexOf/includes scan over runes. -1 on miss.
+    let s = strRecv(args, argc).toRunes()
+    let w =
+      if argc >= 2 and args[1] != nil: strOf(args[1]).toRunes()
+      else: strOf(nil).toRunes()
+    let n = s.len
+    if w.len == 0:
+      if fromEnd:
+        var e = n
+        if argGiven(args, argc, 2):
+          e = clampRel(toJsInt(args[2]), n.int64).int
+        return min(e, n).int64
+      var p = if argGiven(args, argc, 2): max(toJsInt(args[2]), 0'i64).int else: 0
+      return min(p, n).int64
+    if fromEnd:
+      var e = n - w.len
+      if argGiven(args, argc, 2) and not
+          (args[2].typeId == tyFloat and args[2].floatVal != args[2].floatVal):
+        e = clampRel(toJsInt(args[2]), n.int64).int
+      e = min(e, n - w.len)
+      var i = e
+      while i >= 0:
+        var ok = true
+        for k in 0 ..< w.len:
+          if s[i + k] != w[k]:
+            ok = false
+            break
+        if ok:
+          return i.int64
+        dec i
+      return -1
+    var p = if argGiven(args, argc, 2): max(toJsInt(args[2]), 0'i64).int else: 0
+    while p + w.len <= n:
+      var ok = true
+      for k in 0 ..< w.len:
+        if s[p + k] != w[k]:
+          ok = false
+          break
+      if ok:
+        return p.int64
+      inc p
+    -1
+
+  script.addProc(module, "strIndexOf",
+    @[paramDef("s", ttyAny), paramDef("w", ttyAny), paramDef("p", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(strFind(args, argc, false))
+      except CatchableError:
+        result = initValue(-1'i64)
+  )
+
+  script.addProc(module, "strLastIndexOf",
+    @[paramDef("s", ttyAny), paramDef("w", ttyAny), paramDef("p", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(strFind(args, argc, true))
+      except CatchableError:
+        result = initValue(-1'i64)
+  )
+
+  script.addProc(module, "strIncludes",
+    @[paramDef("s", ttyAny), paramDef("w", ttyAny), paramDef("p", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      try:
+        result = initValue(strFind(args, argc, false) >= 0)
+      except CatchableError:
+        result = initValue(false)
+  )
+
+  script.addProc(module, "strRepeat",
+    @[paramDef("s", ttyAny), paramDef("c", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        let c = if argc >= 2: toJsInt(args[1]) else: 0'i64
+        if c < 0 or (argc >= 2 and args[1] != nil and
+            args[1].typeId == tyFloat and args[1].floatVal == Inf):
+          raise newException(CatchableError, "repeat count out of range")
+        result = initValue(s.repeat(c.int))
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strPadStart",
+    @[paramDef("s", ttyAny), paramDef("l", ttyAny), paramDef("p", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        let rs = s.toRunes()
+        var target = if argc >= 2: max(toJsInt(args[1]), 0'i64) else: 0'i64
+        var pad = " "
+        if argGiven(args, argc, 2):
+          pad = strOf(args[2])
+        if pad.len == 0 or rs.len.int64 >= target:
+          return initValue(s)
+        var fill = ""
+        while unicode.runeLen(fill).int64 < target - rs.len.int64:
+          fill.add(pad)
+        let fr = fill.toRunes()
+        var take = ""
+        for i in 0 ..< (target - rs.len.int64).int:
+          take.add(fr[i mod fr.len])
+        result = initValue(take & s)
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strPadEnd",
+    @[paramDef("s", ttyAny), paramDef("l", ttyAny), paramDef("p", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let s = strRecv(args, argc)
+        let rs = s.toRunes()
+        var target = if argc >= 2: max(toJsInt(args[1]), 0'i64) else: 0'i64
+        var pad = " "
+        if argGiven(args, argc, 2):
+          pad = strOf(args[2])
+        if pad.len == 0 or rs.len.int64 >= target:
+          return initValue(s)
+        var fill = ""
+        while unicode.runeLen(fill).int64 < target - rs.len.int64:
+          fill.add(pad)
+        let fr = fill.toRunes()
+        var take = s
+        for i in 0 ..< (target - rs.len.int64).int:
+          take.add(fr[i mod fr.len])
+        result = initValue(take)
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strReplace",
+    @[paramDef("s", ttyAny), paramDef("w", ttyAny), paramDef("r", ttyAny)], ttyString,
+    proc (args: StackView, argc: int): Value =
+      # String-pattern only (regex literals are unsupported in the
+      # native engine, so no RegExp can reach here). Replacement is
+      # literal: `$` sequences are not processed.
+      try:
+        let s = strRecv(args, argc)
+        let w = if argc >= 2: strOf(args[1]) else: "undefined"
+        let r = if argc >= 3: strOf(args[2]) else: "undefined"
+        let at = s.find(w)
+        if at < 0:
+          return initValue(s)
+        result = initValue(s[0 ..< at] & r & s[at + w.len .. ^1])
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "strAt",
+    @[paramDef("s", ttyAny), paramDef("i", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        let rs = strRecv(args, argc).toRunes()
+        if argc < 2:
+          return nil
+        var i = toJsInt(args[1])
+        if i < 0:
+          i += rs.len.int64
+        if i < 0 or i >= rs.len.int64:
+          return nil
+        result = initValue($rs[i])
+      except CatchableError:
+        return nil
+  )
+
+  # --- Combined array/string dispatch (parser routes by name only) ----
+  # `x.slice/indexOf/...` on an `any` receiver must work for both, so
+  # these hosts branch on the runtime type instead of the parser doing
+  # it (the parser has no receiver types in `desugarCall`).
+  script.addProc(module, "jsSlice",
+    @[paramDef("v", ttyAny), paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## `x.slice(start?, end?)` for arrays (copy) and strings (rune
+      ## substring); nil for anything else.
+      try:
+        if argc < 1 or args[0] == nil:
+          return nil
+        let v = args[0]
+        if v.typeId == tyArrayObject and v.objectVal != nil:
+          let f = v.objectVal.fields
+          let n = f.len.int64
+          let lo = if argc >= 2 and args[1] != nil: clampRel(toJsInt(args[1]), n) else: 0'i64
+          let hi = if argGiven(args, argc, 2): clampRel(toJsInt(args[2]), n) else: n
+          result = initArray(max(0, hi - lo).int)
+          for i in lo ..< hi:
+            result.objectVal.fields[i - lo] = f[i]
+          return result
+        if v.typeId == tyString and v.stringVal != nil:
+          let str = v.stringVal[]
+          let n = unicode.runeLen(str).int64
+          let lo = if argc >= 2 and args[1] != nil: clampRel(toJsInt(args[1]), n) else: 0'i64
+          let hi = if argGiven(args, argc, 2): clampRel(toJsInt(args[2]), n) else: n
+          return initValue(runeSliceStr(str, lo, max(lo, hi)))
+        return nil
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "jsIndexOf",
+    @[paramDef("v", ttyAny), paramDef("w", ttyAny), paramDef("p", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      ## `x.indexOf(search, from?)` for arrays (SameValueZero) and
+      ## strings (rune substring); -1 on miss or wrong receiver.
+      try:
+        if argc < 2 or args[0] == nil:
+          return initValue(-1'i64)
+        let v = args[0]
+        if v.typeId == tyArrayObject and v.objectVal != nil:
+          return initValue(arrFindIdx(args, argc, false))
+        if v.typeId == tyString and v.stringVal != nil:
+          let rs = v.stringVal[].toRunes()
+          let w =
+            if args[1] != nil: strOf(args[1]).toRunes()
+            else: strOf(nil).toRunes()
+          var p = if argc >= 3 and args[2] != nil: max(toJsInt(args[2]), 0'i64).int else: 0
+          while p + w.len <= rs.len:
+            var ok = true
+            for k in 0 ..< w.len:
+              if rs[p + k] != w[k]:
+                ok = false
+                break
+            if ok:
+              return initValue(p.int64)
+            inc p
+          return initValue(-1'i64)
+        return initValue(-1'i64)
+      except CatchableError:
+        return initValue(-1'i64)
+  )
+
+  script.addProc(module, "jsLastIndexOf",
+    @[paramDef("v", ttyAny), paramDef("w", ttyAny), paramDef("p", ttyAny)], ttyInt,
+    proc (args: StackView, argc: int): Value =
+      ## `x.lastIndexOf(search, from?)`; -1 on miss or wrong receiver.
+      try:
+        if argc < 2 or args[0] == nil:
+          return initValue(-1'i64)
+        let v = args[0]
+        if v.typeId == tyArrayObject and v.objectVal != nil:
+          return initValue(arrFindIdx(args, argc, true))
+        if v.typeId == tyString and v.stringVal != nil:
+          return initValue(strFind(args, argc, true))
+        return initValue(-1'i64)
+      except CatchableError:
+        return initValue(-1'i64)
+  )
+
+  script.addProc(module, "jsIncludes",
+    @[paramDef("v", ttyAny), paramDef("w", ttyAny), paramDef("p", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      ## `x.includes(search, from?)`; false on miss or wrong receiver.
+      try:
+        if argc < 2 or args[0] == nil:
+          return initValue(false)
+        let v = args[0]
+        if v.typeId == tyArrayObject and v.objectVal != nil:
+          return initValue(arrFindIdx(args, argc, false) >= 0)
+        if v.typeId == tyString and v.stringVal != nil:
+          return initValue(strFind(args, argc, false) >= 0)
+        return initValue(false)
+      except CatchableError:
+        return initValue(false)
+  )
+
+  script.addProc(module, "jsAt",
+    @[paramDef("v", ttyAny), paramDef("i", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## `x.at(i)` for arrays and strings (negative from the end).
+      try:
+        if argc < 2 or args[0] == nil:
+          return nil
+        let v = args[0]
+        if v.typeId == tyArrayObject and v.objectVal != nil:
+          let f = v.objectVal.fields
+          var i = toJsInt(args[1])
+          if i < 0:
+            i += f.len.int64
+          if i < 0 or i >= f.len.int64:
+            return nil
+          return f[i].toValue()
+        if v.typeId == tyString and v.stringVal != nil:
+          let rs = v.stringVal[].toRunes()
+          var i = toJsInt(args[1])
+          if i < 0:
+            i += rs.len.int64
+          if i < 0 or i >= rs.len.int64:
+            return nil
+          return initValue($rs[i])
+        return nil
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "jsConcat",
+    @[paramDef("v", ttyAny), paramDef("w", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## `x.concat(...)`: arrays spread one level; strings join all
+      ## parts as strings; anything else yields nil.
+      try:
+        if argc < 1 or args[0] == nil:
+          return nil
+        let v = args[0]
+        if v.typeId == tyArrayObject and v.objectVal != nil:
+          var items: seq[ValueStorage] = @[]
+          for k in 0 ..< argc:
+            let u = args[k]
+            if u != nil and u.typeId == tyArrayObject and u.objectVal != nil:
+              for f in u.objectVal.fields:
+                items.add(f)
+            else:
+              items.add(u.toStorage())
+          result = initArray(items.len)
+          for i, f in items:
+            result.objectVal.fields[i] = f
+          return result
+        if v.typeId == tyString:
+          var res = strOf(v)
+          for k in 1 ..< argc:
+            res.add(strOf(args[k]))
+          return initValue(res)
+        return nil
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "jsDelete",
+    @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      ## `delete o.k` / `delete o[k]` / `delete ident` (the last arrives
+      ## with a nil/undefined base and always yields false, like an
+      ## unqualified identifier in sloppy mode). Objects keep the key
+      ## with a nil hole and arrays get a nil hole too: vancode field
+      ## access is positional (baked slot ids), so physically removing a
+      ## key would shift later fields and corrupt compiled reads.
+      ## Caveat: deleted keys still enumerate in `Object.keys` (as
+      ## undefined values); reads resolve to undefined, like JS.
+      try:
+        if argc < 2:
+          return initValue(true)
+        let o = args[0]
+        if o == nil or o.typeId == tyNil:
+          return initValue(false)
+        if o.typeId == tyObjectStorage and o.objectVal != nil:
+          let (ok, key) = idxToObjectKey(args[1])
+          if ok:
+            for i, k in o.objectVal.keys.pairs:
+              if k == key and i < o.objectVal.fields.len:
+                o.objectVal.fields[i] = ValueStorage(typeId: tyNil)
+                break
+          return initValue(true)
+        if o.typeId == tyArrayObject and o.objectVal != nil:
+          let (ok, n) = idxToArrayPos(args[1])
+          if ok and n >= 0 and n < o.objectVal.fields.len.int64:
+            o.objectVal.fields[n] = ValueStorage(typeId: tyNil)
+          return initValue(true)
+        return initValue(true)
+      except CatchableError:
+        return initValue(false)
+  )
+
+  # `sysGetField(o, k)`: vancode-side dynamic field read used by the
+  # gradual-mode unknown-field fallback when
+  # `-d:features.vancode.dynGetField` is set (see vancode codegen's
+  # `genDynGetField`). Same read semantics as `optIdx` (misses are nil),
+  # so field access keeps working after `Object.assign` adds keys the
+  # static shape never declared.
+  script.addProc(module, "sysGetField",
+    @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 2:
+          return nil
+        result = optIdxRead(args[0], args[1])
+        if result == nil:
+          return nil
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "objAssign",
+    @[paramDef("t", ttyAny), paramDef("s", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## `Object.assign(target, ...sources)`: parser packs sources into
+      ## an array, so arity stays exact. Own string keys (array indices
+      ## count) copy over; nil sources are skipped, like JS.
+      ## Non-object targets raise (mirroring TypeError).
+      try:
+        if argc < 2 or args[0] == nil:
+          raise newException(CatchableError, "assign of nil target")
+        let t = args[0]
+        if t.typeId != tyObjectStorage or t.objectVal == nil:
+          raise newException(CatchableError, "assign target must be an object")
+        if args[1] != nil and args[1].typeId == tyArrayObject and
+            args[1].objectVal != nil:
+          for src in args[1].objectVal.fields:
+            let s = src.toValue()
+            if s == nil:
+              continue
+            if s.typeId == tyObjectStorage and s.objectVal != nil:
+              for i, key in s.objectVal.keys.pairs:
+                if i < s.objectVal.fields.len:
+                  discard optSetWrite(t, initValue(key), s.objectVal.fields[i].toValue())
+            elif s.typeId == tyArrayObject and s.objectVal != nil:
+              for i, f in s.objectVal.fields:
+                discard optSetWrite(t, initValue(i.int64), f.toValue())
+            elif s.typeId == tyJsonStorage:
+              for (key, v) in jsonEntries(s.jsonVal):
+                discard optSetWrite(t, initValue(key), v)
+        result = t
+      except CatchableError as e:
+        raise e
   )

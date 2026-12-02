@@ -27,11 +27,11 @@ when isMainModule:
   import ./carne/gen/bundle as genbundle
 
   proc runScriptFile(filePath: string; extraArgs: seq[string];
-      engine: EngineKind = ekJsc): int =
+      engine: EngineKind = ekJsc; jit = false): int =
     ## Execute JS from a file
     if engine == ekNative:
       try:
-        let res = runFileEx(filePath, extraArgs, engine)
+        let res = runFileEx(filePath, extraArgs, engine, jit = jit)
         if res.output.len > 0:
           echo res.output
         return res.code
@@ -202,13 +202,14 @@ when isMainModule:
       printPkgHelp()
       return 1
 
-  proc runTestFiles(files: seq[string]; engine: EngineKind = ekJsc): int =
+  proc runTestFiles(files: seq[string]; engine: EngineKind = ekJsc;
+      jit = false): int =
     ## Runs each test file in a fresh runtime (std/test owns
     ## semantics; the driver only isolates and summarizes).
     var failedFiles: seq[string] = @[]
     for f in files:
       display(span(grey("# " & f)))
-      if runScriptFile(f, @[], engine) == 0:
+      if runScriptFile(f, @[], engine, jit = jit) == 0:
         discard
       else:
         failedFiles.add(f)
@@ -221,7 +222,8 @@ when isMainModule:
           " files: " & failedFiles.join(", "))
     if failedFiles.len == 0: 0 else: 1
 
-  proc runTestCommand(args: seq[string]; engine: EngineKind = ekJsc): int =
+  proc runTestCommand(args: seq[string]; engine: EngineKind = ekJsc;
+      jit = false): int =
     ## `carne test` runs tests/**/*.test.js; `carne test <file>`
     ## runs the given test module (file-only).
     if args.len == 0:
@@ -232,7 +234,7 @@ when isMainModule:
         else:
           displayError("no test files found (tests/**/*.test.js)")
         return 1
-      return runTestFiles(files, engine)
+      return runTestFiles(files, engine, jit = jit)
     var files: seq[string] = @[]
     for a in args:
       let f = resolveTestArg(a)
@@ -240,7 +242,7 @@ when isMainModule:
         displayError("test file not found: `" & a & "`")
         return 1
       files.add(f)
-    return runTestFiles(files, engine)
+    return runTestFiles(files, engine, jit = jit)
 
   proc runBump(args: seq[string]; level, dep, missing: string): int =
     ## `carne bump [semver] [--level=..] [--dep=..]`: semver bumps for
@@ -532,9 +534,9 @@ when isMainModule:
           compatNpm = true
         of "native":
           # --native (bare flag, or =false/=0 to force off): pure-Nim
-          # VanCode engine (experimental, sync subset). Honored before
-          # the script via the option parser and after it via the tail
-          # extraction below.
+          # VanCode engine with dynasm JIT (experimental, sync subset).
+          # Honored before the script via the option parser and after
+          # it via the tail extraction below.
           useNative = val notin ["false", "0"]
         else:
           displayError("unknown option --" & key)
@@ -608,7 +610,7 @@ when isMainModule:
         printHelp()
         return 1
       let eng = if useNative: ekNative else: ekJsc
-      return runScriptFile(positionals[0], tailArgs, eng)
+      return runScriptFile(positionals[0], tailArgs, eng, jit = true)
     of "pkg":
       # package management on the ~/.carne home
       return runPkg(positionals, pkgUrl, pkgTags, pkgWeb, pkgDryRun, pkgYes,
@@ -625,7 +627,7 @@ when isMainModule:
     of "test":
       # test runner over tests/**/*.test.js
       let eng = if useNative: ekNative else: ekJsc
-      return runTestCommand(positionals, eng)
+      return runTestCommand(positionals, eng, jit = true)
     of "build":
       # compile a native addon: project (no args), file (one arg),
       # or explicit input + output.
@@ -661,7 +663,7 @@ when isMainModule:
       # default command: a bare script path runs like `run <script>`
       if positionals.len >= 0 and fileExists(command):
         let eng = if useNative: ekNative else: ekJsc
-        return runScriptFile(command, tailArgs, eng)
+        return runScriptFile(command, tailArgs, eng, jit = true)
       displayError("unknown command `" & command & "`")
       printHelp()
       return 1

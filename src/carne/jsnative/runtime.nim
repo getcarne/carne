@@ -7,7 +7,8 @@
 # Phase 0 limits (experimental):
 # - sync only, no `require`, no `std/*`, no timers, no top-level await
 # - `console.log`/`print` via `echo(toStr(...))`; output goes to stdout,
-#   completion value is the last statement's display string ("" for nil)
+#   inline completion is the last statement's display string ("" for nil);
+#   file runs discard it (`allowExprResult=false`, dfkup `runFile` parity)
 # - gradual typing ON (`-d:vancodeGradualTypes` + strictTypes=false) so
 #   undeclared names degrade to `any` instead of hard compile errors.
 #   NOTE: caseSensitive stays OFF in Phase 0. VanCode `newProc`/`addProc`
@@ -18,6 +19,8 @@
 
 import std/options
 import pkg/vancode/interpreter/[ast, codegen, chunk, sym, value, vm]
+when defined(vancodeJitNim):
+  import pkg/vancode/interpreter/jit/jit
 import ../bridge
 import ./parser
 import ./host
@@ -33,7 +36,8 @@ proc nativeCompletionText*(v: Value): string =
   jsToDisplayString(v)
 
 proc runNativeCodeEx*(code: string, sourceURL = "script.js",
-    argv: seq[string] = @[], baseDir = ""): tuple[output: string, code: int] =
+    argv: seq[string] = @[], baseDir = "",
+    allowExprResult = true, jit = false): tuple[output: string, code: int] =
   var program: Ast
   try:
     program = parseJsToVanCode(code, sourceURL)
@@ -46,22 +50,54 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
     mainChunk = newChunk(sourceURL)
     script = newScript(mainChunk)
     module = newModule("jsnative", some(sourceURL))
-  installJsHost(script, module)
+  installJsHost(script, module, argv)
   var gen = initCompiler(script, module, mainChunk, nil, nil)
   when compiles(gen.withStrictTypes(false)):
     discard gen.withStrictTypes(false)
-  gen.allowExprResult = true
+  # dfkup parity (`src/dfkup.nim:exec`): file runs discard the trailing
+  # completion value (`false`), inline eval keeps it (`true`, the
+  # default here so `runCodeEx` tests keep asserting completions).
+  gen.allowExprResult = allowExprResult
   try:
     gen.genScript(program, none(string))
   except Exception as e:
     # Exception (not just CatchableError): codegen defects become compile
     # errors, never process crashes.
     raise newException(CarneError, e.msg)
+  # JIT via dynasm (vancode): hot loops/traces and recursive-arithmetic
+  # procs compile to native code. Compiled in when `-d:vancodeJitNim`
+  # is set (see `src/carne.nims`); activated per-run by the `jit` flag
+  # (the CLI always enables it; dfkup `exec` parity for the wiring).
+  # Without either, this is plain interpretation.
+  let jitOn =
+    when defined(vancodeJitNim):
+      # Auto-guard: programs with loop shapes the trace JIT cannot take
+      # (early `return` inside a loop) fall back to the exact interpreter,
+      # flag or no flag.
+      var unsafeShapes = false
+      for n in program.nodes:
+        if jitUnsafe(n, false):
+          unsafeShapes = true
+          break
+      jit and not unsafeShapes
+    else: false
   var vmInstance = newVirtualMachine(VMPreferences(
-    enableHotCodeDetection: false))
+    enableHotCodeDetection: jitOn))
+  when defined(vancodeJitNim):
+    if jitOn:
+      installJit(vmInstance)
+  # dfkup parity: warm the opcode cache. (deliberately NOT calling
+  # detectRecursiveAndCompile: its detector matches any proc with
+  # 2 calls + add + sub and swaps in iterative-fib native code —
+  # unsound for non-fib shapes, and our dynamic dispatch hides the
+  # int opcodes from it anyway, so it can never fire usefully here.)
+  vmInstance.prewarmScriptOps(script)
   try:
     let res = vmInstance.interpret(script, mainChunk)
     return (nativeCompletionText(res), 0)
+  except NativeExit as e:
+    # process.exit(code): a clean run termination, not an error.
+    return ("", e.code)
   except Exception as e:
     # Exception (not just CatchableError): VM defects (e.g. a FieldDefect
     # from a dynamic-shape gap) become runtime errors, never process
@@ -69,12 +105,14 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
     raise newException(CarneError, "runtime error: " & e.msg)
 
 proc runNativeFileEx*(path: string,
-    extraArgs: seq[string] = @[]): tuple[output: string, code: int] =
+    extraArgs: seq[string] = @[], jit = false): tuple[output: string, code: int] =
   let code =
     try:
       readFile(path)
     except IOError as e:
       raise newException(CarneError, e.msg)
   let argv = @["carne", path] & extraArgs
+  # File runs discard completions (dfkup `runFile` parity + JSC parity:
+  # `carne run` only prints console output, never the trailing value).
   runNativeCodeEx(code, sourceURL = path, argv = argv,
-    baseDir = path)
+    baseDir = path, allowExprResult = false, jit = jit)

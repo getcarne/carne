@@ -3,8 +3,10 @@
 --define:boogieNoCrashHandlers
 --define:features.nimcypher.nimsimd
 --define:features.nimcypher.nimdynasm
+--define:features.vancode.dynGetField
+--define:features.vancode.disableUFCS
 --define:vancodeGradualTypes
+--define:vancodeJitNim
 
 when defined(release):
-  --define:danger
   --passC:"-O3"
