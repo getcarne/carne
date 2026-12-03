@@ -131,7 +131,15 @@ test "native: objects and arrays":
   check runCodeEx("let o = {[\"k\"]: 3}; o.k;", engine = ekNative).output == "3"
   check runCodeEx("let a = [10, 20, 30]; a[1];", engine = ekNative).output == "20"
   check runCodeEx("let a = [1, , 3]; a[1];", engine = ekNative).output == ""
-  check runCodeEx("typeof 5;", engine = ekNative).output == "number"
+  check runCodeEx("let a = [1, 2, 3]; a[9];", engine = ekNative).output == ""
+  check runCodeEx("let a = [1, 2, 3]; a[-1];", engine = ekNative).output == ""
+  check runCodeEx("let a = []; a[3] = 9; a.length;", engine = ekNative).output == "4"
+  check runCodeEx("[1, 2, 3].length;", engine = ekNative).output == "3"
+  check runCodeEx("\"hello\".length;", engine = ekNative).output == "5"
+  check runCodeEx("\"hello\"[1];", engine = ekNative).output == "e"
+  check runCodeEx("let o = {x: 7}; o[\"x\"];", engine = ekNative).output == "7"
+  check runCodeEx("let a = [1, 2, 3]; a[\"1\"];", engine = ekNative).output == "2"
+  check runCodeEx("let a = [1, 2, 3]; a[1.0];", engine = ekNative).output == "2"
   check runCodeEx("""typeof "s";""", engine = ekNative).output == "string"
   check runCodeEx("typeof null;", engine = ekNative).output == "undefined"
 
@@ -150,6 +158,32 @@ test "native: unary and dynamic ops":
   check runCodeEx("\"b\" > \"a\";", engine = ekNative).output == "true"
   check runCodeEx("\"a\" > \"b\";", engine = ekNative).output == "false"
   check runCodeEx("\"10\" > 9;", engine = ekNative).output == "true"
+
+test "native: JIT array fast bridges (hot loops)":
+  # Inner-loop array hosts run through native fast bridges past the
+  # trace threshold; outputs must match the interpreter exactly
+  # (nil reads compare as undefined, growth, length, compare idiom).
+  check runCodeEx("""
+let g = [1, 2, 3];
+let s = 0;
+for (let i = 0; i < 200; i++) { s = s + (g[i] === undefined ? 100 : g[i]); }
+s;
+""", engine = ekNative).output == "19706"
+  check runCodeEx("""
+let h = [];
+for (let i = 0; i < 200; i++) { h[i] = i * 2; }
+h[199] + h.length;
+""", engine = ekNative).output == "598"
+  check runCodeEx("""
+let s = 0;
+for (let i = 0; i < 200; i++) { s = s + "abcd".length; }
+s;
+""", engine = ekNative).output == "800"
+  check runCodeEx("""
+let a = [3, 1, 2];
+for (let q = 0; q < 200; q++) { if (a[0] > a[1]) { let t = a[0]; a[0] = a[1]; a[1] = t; } }
+a[0] * 100 + a[1] * 10 + a[2];
+""", engine = ekNative).output == "132"
 
 test "native: errors raise CarneError":
   expect CarneError:

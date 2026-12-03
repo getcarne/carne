@@ -41,6 +41,7 @@
 import std/[math, strutils, tables, unicode, random, os, sequtils, algorithm]
 import pkg/vancode/interpreter/[ast, chunk, codegen, sym, value, vm]
 import pkg/vancode/interpreter/stdlib/[syslib, utils]
+import pkg/vancode/interpreter/jit/[jit_values, compiler_bridge]
 import pkg/openparser/json as ojson
 
 type
@@ -509,12 +510,223 @@ proc strOf(v: Value): string =
   ## matching the display helper).
   jsToDisplayString(v)
 
+# --- JIT fast bridges -------------------------------------------------
+# Allocation-light native entry points for the hottest host calls
+# (array indexing, the compare idiom, `.length`), registered below via
+# `registerJitForeignFast` so the method and trace compilers emit them
+# instead of the generic bridge. Same C ABI as `jitCallProcBridgeFlat`:
+# raw native-stack slots plus the baked kind array.
+#
+# Bit-identity contract (checked by the differential bench suite): each
+# bridge resolves args exactly like `jitFillTmpBuf` (resolve-first: a
+# live tag wins, untagged slots box by kind) and packs the result
+# exactly like the generic bridge (`jitPackResult` with the callee's
+# tagAll: tagged for the `ttyAny` trio, raw 0/1 for `ttyBool` arrCmp).
+# The fast paths only skip Value boxing, the shared tmpbuf, and the
+# ForeignProc dispatch; exotic shapes run the real host helpers above,
+# so semantics stay identical by construction.
+
+proc fastBridgeArg(slot: int64, kind: int32): Value {.inline.} =
+  ## One arg exactly like `jitFillTmpBuf` (see its resolve-first note).
+  let (rv, rok) = jitTryUnroot(slot)
+  if rok:
+    rv
+  else:
+    case kind
+    of tyInt: initValue(slot)
+    of tyBool: Value(typeId: tyBool, boolVal: slot != 0)
+    of tyFloat: initValue(cast[float64](slot))
+    else: initValue(slot)
+
+proc fastLenOf(procId: int32, flatArgs: ptr int64, argc: int32,
+    argTypes: ptr int32): int64 {.cdecl, exportc.} =
+  ## Fast bridge for `jsLenOf`: lenient `.length` (arrays and strings,
+  ## nil otherwise), mirroring the host registration exactly. Misses
+  ## travel as tagged nils (never raw 0, which reads as int 0).
+  try:
+    if argc < 1:
+      return jitRootValue(nil)
+    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+    let tys = cast[ptr UncheckedArray[int32]](argTypes)
+    let v = fastBridgeArg(arr[0],
+      if argTypes == nil: tyAny.int32 else: tys[0])
+    if v == nil:
+      return jitRootValue(nil)
+    if v.typeId == tyArrayObject and v.objectVal != nil:
+      return jitPackResult(initValue(v.objectVal.fields.len.int64), true)
+    if v.typeId == tyString and v.stringVal != nil:
+      return jitPackResult(
+        initValue(unicode.runeLen(v.stringVal[]).int64), true)
+    if v.typeId == tyJsonStorage and v.jsonVal != nil and
+        v.jsonVal.kind == JArray:
+      return jitPackResult(initValue(v.jsonVal.len.int64), true)
+    return jitRootValue(nil)
+  except CatchableError:
+    return jitRootValue(nil)
+
+proc fastArrCmp(procId: int32, flatArgs: ptr int64, argc: int32,
+    argTypes: ptr int32): int64 {.cdecl, exportc.} =
+  ## Fast bridge for `arrCmp(a, i, j, op)`: the compare-idiom desugar
+  ## target. Zero-alloc fast path for plain arrays with int indices and
+  ## int/float elements (float64 comparison, exactly like `cmpValues`
+  ## via `jsToNum`); everything else runs the real helpers.
+  try:
+    if argc < 4:
+      return 0
+    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+    let tys = cast[ptr UncheckedArray[int32]](argTypes)
+    let k0 = if argTypes == nil: tyAny.int32 else: tys[0]
+    let k1 = if argTypes == nil: tyAny.int32 else: tys[1]
+    let k2 = if argTypes == nil: tyAny.int32 else: tys[2]
+    let k3 = if argTypes == nil: tyAny.int32 else: tys[3]
+    let a = fastBridgeArg(arr[0], k0)
+    if a != nil and a.typeId == tyArrayObject and a.objectVal != nil and
+        not a.objectVal.isForeign and argTypes != nil and
+        tys[1] == tyInt.int32 and tys[2] == tyInt.int32 and
+        tys[3] == tyInt.int32 and
+        (arr[1].uint64 shr 32) == 0 and (arr[2].uint64 shr 32) == 0 and
+        (arr[3].uint64 shr 32) == 0:
+      let f = a.objectVal.fields
+      let i = arr[1]
+      let j = arr[2]
+      if i >= 0 and j >= 0 and i < f.len and j < f.len:
+        let ei = f[i].typeId
+        let ej = f[j].typeId
+        if ei in {tyInt, tyFloat} and ej in {tyInt, tyFloat}:
+          let fa = if ei == tyInt: float(f[i].intVal) else: f[i].floatVal
+          let fb = if ej == tyInt: float(f[j].intVal) else: f[j].floatVal
+          let r = case arr[3]
+            of 0: fa < fb
+            of 1: fa <= fb
+            of 2: fa > fb
+            else: fa >= fb
+          return if r: 1 else: 0
+    let v1 = fastBridgeArg(arr[1], k1)
+    let v2 = fastBridgeArg(arr[2], k2)
+    let v3 = fastBridgeArg(arr[3], k3)
+    let ti = optIdxRead(a, v1)
+    let tj = optIdxRead(a, v2)
+    if v3 == nil or v3.typeId != tyInt:
+      return 0
+    let opStr = case v3.intVal
+      of 0: "<"
+      of 1: "<="
+      of 2: ">"
+      else: ">="
+    return jitPackResult(cmpValues(opStr, ti, tj), false)
+  except CatchableError:
+    return 0
+
+proc fastOptIdx(procId: int32, flatArgs: ptr int64, argc: int32,
+    argTypes: ptr int32): int64 {.cdecl, exportc.} =
+  ## Fast bridge for `optIdx(o, i)`: element/field read, nil on miss.
+  ## Zero-boxing fast path for plain arrays with int indices and
+  ## int/float/nil elements; everything else runs `optIdxRead`. Misses
+  ## travel as tagged nils (never raw 0, which reads as int 0).
+  try:
+    if argc < 2:
+      return jitRootValue(nil)
+    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+    let tys = cast[ptr UncheckedArray[int32]](argTypes)
+    let k0 = if argTypes == nil: tyAny.int32 else: tys[0]
+    let k1 = if argTypes == nil: tyAny.int32 else: tys[1]
+    let (oav, oook) = jitTryUnroot(arr[0])
+    if oook and oav != nil and oav.typeId == tyArrayObject and
+        oav.objectVal != nil and not oav.objectVal.isForeign and
+        argTypes != nil and tys[1] == tyInt.int32 and
+        (arr[1].uint64 shr 32) == 0:
+      let f = oav.objectVal.fields
+      let n = arr[1]
+      if n >= 0 and n < f.len:
+        case f[n].typeId
+        of tyInt:
+          return jitPackResult(initValue(f[n].intVal), true)
+        of tyFloat:
+          return jitPackResult(initValue(f[n].floatVal), true)
+        of tyNil:
+          return jitRootValue(nil)
+        else:
+          discard
+    let o = fastBridgeArg(arr[0], k0)
+    if o == nil:
+      return jitRootValue(nil)
+    return jitPackResult(optIdxRead(o, fastBridgeArg(arr[1], k1)), true)
+  except CatchableError:
+    return jitRootValue(nil)
+
+proc fastOptSet(procId: int32, flatArgs: ptr int64, argc: int32,
+    argTypes: ptr int32): int64 {.cdecl, exportc.} =
+  ## Fast bridge for `optSet(o, k, v)`: element/field store, returns the
+  ## assigned value. Zero-boxing fast path for plain arrays with int
+  ## indices (nil-hole growth included); everything else runs
+  ## `optSetWrite`. The 4M growth cap mirrors the host: it raises, the
+  ## registration catches, and the value is returned unchanged. Misses
+  ## (short argc) travel as tagged nils.
+  try:
+    if argc < 3:
+      return jitRootValue(nil)
+    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+    let tys = cast[ptr UncheckedArray[int32]](argTypes)
+    let k0 = if argTypes == nil: tyAny.int32 else: tys[0]
+    let k1 = if argTypes == nil: tyAny.int32 else: tys[1]
+    let k2 = if argTypes == nil: tyAny.int32 else: tys[2]
+    let (oav, oook) = jitTryUnroot(arr[0])
+    if oook and oav != nil and oav.typeId == tyArrayObject and
+        oav.objectVal != nil and not oav.objectVal.isForeign and
+        argTypes != nil and tys[1] == tyInt.int32 and
+        (arr[1].uint64 shr 32) == 0:
+      let n = arr[1]
+      if n >= 0 and n <= oav.objectVal.fields.len:
+        if n > 4_000_000:
+          return jitPackResult(fastBridgeArg(arr[2], k2), true)
+        while oav.objectVal.fields.len <= n:
+          oav.objectVal.fields.add(ValueStorage(typeId: tyNil))
+        let (vv, vok) = jitTryUnroot(arr[2])
+        if vok:
+          if vv == nil:
+            oav.objectVal.fields[n] = ValueStorage(typeId: tyNil)
+          else:
+            oav.objectVal.fields[n] = vv.toStorage()
+        else:
+          case k2
+          of tyBool:
+            oav.objectVal.fields[n] = ValueStorage(typeId: tyBool,
+              boolVal: arr[2] != 0)
+          of tyFloat:
+            oav.objectVal.fields[n] = ValueStorage(typeId: tyFloat,
+              floatVal: cast[float64](arr[2]))
+          else:
+            oav.objectVal.fields[n] = ValueStorage(typeId: tyInt,
+              intVal: arr[2])
+        return jitPackResult(fastBridgeArg(arr[2], k2), true)
+    let o = fastBridgeArg(arr[0], k0)
+    if o == nil:
+      return jitPackResult(fastBridgeArg(arr[2], k2), true)
+    return jitPackResult(
+      optSetWrite(o, fastBridgeArg(arr[1], k1), fastBridgeArg(arr[2], k2)),
+      true)
+  except CatchableError:
+    if argc >= 3:
+      let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+      let tys = cast[ptr UncheckedArray[int32]](argTypes)
+      return jitPackResult(fastBridgeArg(arr[2],
+        if argTypes == nil: tyAny.int32 else: tys[2]), true)
+    return jitRootValue(nil)
+
 proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
   ## Installs the JS host surface. `argv` is captured per run (the full
   ## `["carne", script, ...]` vector) for `process.argv`.
   randomize()
   module.initSystemTypes()
   script.initSystemOps(module)
+  # JIT fast bridges (see above): keyed by (name, arity), both the
+  # registration spelling and the lowered runtime name.
+  for (nm, ar, fn) in [("arrCmp", 4, fastArrCmp), ("arrcmp", 4, fastArrCmp),
+      ("optIdx", 2, fastOptIdx), ("optidx", 2, fastOptIdx),
+      ("optSet", 3, fastOptSet), ("optset", 3, fastOptSet),
+      ("jsLenOf", 1, fastLenOf), ("jslenof", 1, fastLenOf)]:
+    registerJitForeignFast(nm, JitForeignFast(arity: ar,
+      bridgeFn: cast[pointer](fn)))
 
   script.addProc(module, "toStr", @[paramDef("v", ttyAny)], ttyString,
     proc (args: StackView, argc: int): Value =
