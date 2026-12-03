@@ -550,6 +550,17 @@ test "native: JIT compare intrinsics (large ints)":
   check runCodeEx("let a = [3]; let c = 0; for (let i = 0; i < 200; i++) { if (a[0] < 5) c = c + 1; } c;",
     engine = ekNative).output == "200"
 
+test "native: JIT leaf inlining (hot user calls)":
+  # Trace-level monomorphic inline cache: small branch-free user procs
+  # with intrinsic/fast-bridge-only bodies emit inline instead of
+  # bridging per lap. Hot-loop pins (values verified on both engines).
+  check runCodeEx("function bump(x) { return x + 1; } let t = 0; for (let i = 0; i < 200; i++) { t = bump(t); } t;",
+    engine = ekNative).output == "200"
+  check runCodeEx("function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; } let c = 0; for (let i = 0; i < 200; i++) { c = c + (isEven(i) ? 1 : 0); } c;",
+    engine = ekNative).output == "100"
+  check runCodeEx("function sq(x) { return x * x; } let s = 0; for (let i = 0; i < 200; i++) { s = s + sq(i % 10); } s;",
+    engine = ekNative).output == "5700"
+
 test "native: JIT strict equality intrinsic":
   # `===`/`!==` on dynamic operands inline as an allocation-free native
   # op (JSC StrictEq fast path); exactness incl. int<->float bridge,
