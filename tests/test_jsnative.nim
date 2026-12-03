@@ -508,6 +508,46 @@ test "native: dynamic numeric dispatch":
   # small collatz (the bench shape: any-typed loop var through /2, *3+1)
   check runCodeEx("function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; } function cl(n) { let x = n, len = 0; while (x > 1) { x = isEven(x) ? x / 2 : x * 3 + 1; len++; } return len; } cl(10);",
     engine = ekNative).output == "6"
+  # int-preserving `+` (dynamic path): int+int stays int (fields keep
+  # hitting the int fast paths); strings still concat, mixed still float.
+  check runCodeEx("function f(x) { return x + 1; } f(2);",
+    engine = ekNative).output == "3"
+  check runCodeEx("function f(x) { return x + 1; } f(2.5);",
+    engine = ekNative).output == "3.5"
+  check runCodeEx("function f(x) { return x + \"!\"; } f(2);",
+    engine = ekNative).output == "2!"
+
+test "native: JIT strict equality intrinsic":
+  # `===`/`!==` on dynamic operands inline as an allocation-free native
+  # op (JSC StrictEq fast path); exactness incl. int<->float bridge,
+  # nil identity, and string contents — plus a hot-loop pin.
+  check runCodeEx("function f(x) { return x === 1000; } f(1000);",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(x) { return x === 1000; } f(999);",
+    engine = ekNative).output == "false"
+  check runCodeEx("function f(x) { return x === 1.5; } f(1.5);",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(x) { return x === 1; } f(1.0);",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(x) { return x !== 1; } f(2);",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(x) { return x === \"a\"; } f(\"a\");",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(x) { return x === \"a\"; } f(\"b\");",
+    engine = ekNative).output == "false"
+  check runCodeEx("function f(x) { return x === 1; } f(\"1\");",
+    engine = ekNative).output == "false"
+  check runCodeEx("let g = [1, 2, 3]; let s = 0; for (let i = 0; i < 200; i++) { s = s + (g[i] === undefined ? 100 : g[i]); } s;",
+    engine = ekNative).output == "19706"
+
+test "native: JIT int field stores (hot loop)":
+  # Guarded SetF fast path (JSC PutByIdReplace analog): int values with
+  # unknown/ref static kinds store inline; exactness via the slow bridge
+  # on any other value shape.
+  check runCodeEx("let p = {x: 0}; for (let i = 0; i < 200; i++) { p.x = i; } p.x;",
+    engine = ekNative).output == "199"
+  check runCodeEx("function churn(n) { const p = { x: 0, y: 0 }; let cycles = 0; for (let i = 0; i < n; i++) { p.x = p.x + 1; p.y = p.y + p.x; if (p.x === 1000) { p.x = 0; p.y = 0; cycles++; } } return cycles; } churn(5000);",
+    engine = ekNative).output == "5"
 
 test "native: jit int loop":
   # verified JIT shape: pure-int loop trace (no calls/fields inside).

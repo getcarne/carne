@@ -811,6 +811,18 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
       let bStr = b != nil and b.typeId == tyString
       if aStr or bStr:
         result = initValue(jsToDisplayString(a) & jsToDisplayString(b))
+      elif a != nil and b != nil and a.typeId == tyInt and
+          b.typeId == tyInt:
+        # JSC Int32-shape analog: pure-int adds stay ints so field/array
+        # fast paths keep hitting; overflow falls back to the float path
+        # (JS doubles lose precision, never wrap).
+        let ai = a.intVal
+        let bi = b.intVal
+        if (bi > 0 and ai > high(int64) - bi) or
+            (bi < 0 and ai < low(int64) - bi):
+          result = initValue(float(ai) + float(bi))
+        else:
+          result = initValue(ai + bi)
       else:
         # numeric add as float (declared ttyString, but this path only
         # runs for dynamic/static-mixed operands; a float mistyped as
