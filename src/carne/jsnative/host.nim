@@ -120,6 +120,35 @@ proc toInt32(v: Value): int32 =
     m -= 4294967296.0
   m.int32
 
+proc jsPlusImpl(a, b: Value): Value =
+  ## Shared JS `+` core (used by the `+`/`jsAdd` host registrations and
+  ## the `fastAdd` JIT bridge, so all three stay bit-identical): string
+  ## concat when either side is a string, int-preserving numeric add for
+  ## int+int (int64 overflow falls back to the float path, matching JS
+  ## doubles that never wrap), float numeric add otherwise. May raise on
+  ## unexpected defects (callers map that to "undefined").
+  let aStr = a != nil and a.typeId == tyString
+  let bStr = b != nil and b.typeId == tyString
+  if aStr or bStr:
+    result = initValue(jsToDisplayString(a) & jsToDisplayString(b))
+  elif a != nil and b != nil and a.typeId == tyInt and
+      b.typeId == tyInt:
+    # JSC Int32-shape analog: pure-int adds stay ints so field/array
+    # fast paths keep hitting; overflow falls back to the float path
+    # (JS doubles lose precision, never wrap).
+    let ai = a.intVal
+    let bi = b.intVal
+    if (bi > 0 and ai > high(int64) - bi) or
+        (bi < 0 and ai < low(int64) - bi):
+      result = initValue(float(ai) + float(bi))
+    else:
+      result = initValue(ai + bi)
+  else:
+    # numeric add as float (declared ttyString, but this path only
+    # runs for dynamic/static-mixed operands; a float mistyped as
+    # string fails loudly downstream instead of silently)
+    result = initValue(jsToNum(a) + jsToNum(b))
+
 proc jsonEntries(j: JsonNode): seq[tuple[k: string, v: Value]] =
   ## Object fields / array items as (key, value) pairs (indices as
   ## strings for arrays), so host procs treat parsed JSON like vancode
@@ -722,6 +751,59 @@ proc fastOptSet(procId: int32, flatArgs: ptr int64, argc: int32,
         if argTypes == nil: tyAny.int32 else: tys[2]), true)
     return jitRootValue(nil)
 
+proc fastAdd(procId: int32, flatArgs: ptr int64, argc: int32,
+    argTypes: ptr int32): int64 {.cdecl, exportc.} =
+  ## Fast bridge for `jsAdd` (dynamic `+`): inline int+int without boxing
+  ## (raw or tagged, overflow-checked exactly like the host), everything
+  ## else runs `jsPlusImpl` with FillTmpBuf-identical boxing. Results pack
+  ## exactly like the generic bridge (`tagAll`, since `jsAdd` is
+  ## `ttyString`-declared): ints travel tagged, never raw.
+  try:
+    if argc < 2:
+      return jitPackResult(initValue("undefined"), true)
+    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
+    let tys = cast[ptr UncheckedArray[int32]](argTypes)
+    let k0 = if argTypes == nil: tyAny.int32 else: tys[0]
+    let k1 = if argTypes == nil: tyAny.int32 else: tys[1]
+    # Resolve-first without boxing (mirrors `fastBridgeArg`, but stays
+    # allocation-free): tagged ints read out directly, raw slots count
+    # as int only for tyInt/tyAny (bool/float raw go slow, exactly like
+    # the host's `both tyInt` gate).
+    var ai, bi: int64
+    var okA, okB: bool
+    block resolveA:
+      let (rv, rok) = jitTryUnroot(arr[0])
+      if rok:
+        if rv != nil and rv.typeId == tyInt:
+          ai = rv.intVal
+          okA = true
+      elif k0 == tyInt.int32 or k0 == tyAny.int32:
+        ai = arr[0]
+        okA = true
+    block resolveB:
+      let (rv, rok) = jitTryUnroot(arr[1])
+      if rok:
+        if rv != nil and rv.typeId == tyInt:
+          bi = rv.intVal
+          okB = true
+      elif k1 == tyInt.int32 or k1 == tyAny.int32:
+        bi = arr[1]
+        okB = true
+    if okA and okB:
+      # Same overflow rule as the host: wrap-free int64 add stays int,
+      # overflow runs the host's float fallback (via the shared helper,
+      # so the exactness contract has a single source of truth).
+      if (bi > 0 and ai > high(int64) - bi) or
+          (bi < 0 and ai < low(int64) - bi):
+        return jitPackResult(
+          jsPlusImpl(fastBridgeArg(arr[0], k0),
+            fastBridgeArg(arr[1], k1)), true)
+      return jitPackResult(initValue(ai + bi), true)
+    return jitPackResult(jsPlusImpl(fastBridgeArg(arr[0], k0),
+      fastBridgeArg(arr[1], k1)), true)
+  except CatchableError:
+    return jitPackResult(initValue("undefined"), true)
+
 proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
   ## Installs the JS host surface. `argv` is captured per run (the full
   ## `["carne", script, ...]` vector) for `process.argv`.
@@ -733,6 +815,7 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
   for (nm, ar, fn) in [("arrCmp", 4, fastArrCmp), ("arrcmp", 4, fastArrCmp),
       ("optIdx", 2, fastOptIdx), ("optidx", 2, fastOptIdx),
       ("optSet", 3, fastOptSet), ("optset", 3, fastOptSet),
+      ("jsAdd", 2, fastAdd), ("jsadd", 2, fastAdd),
       ("jsLenOf", 1, fastLenOf), ("jslenof", 1, fastLenOf)]:
     registerJitForeignFast(nm, JitForeignFast(arity: ar,
       bridgeFn: cast[pointer](fn)))
@@ -814,29 +897,7 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
     try:
       if argc < 2:
         return initValue("undefined")
-      let a = args[0]
-      let b = args[1]
-      let aStr = a != nil and a.typeId == tyString
-      let bStr = b != nil and b.typeId == tyString
-      if aStr or bStr:
-        result = initValue(jsToDisplayString(a) & jsToDisplayString(b))
-      elif a != nil and b != nil and a.typeId == tyInt and
-          b.typeId == tyInt:
-        # JSC Int32-shape analog: pure-int adds stay ints so field/array
-        # fast paths keep hitting; overflow falls back to the float path
-        # (JS doubles lose precision, never wrap).
-        let ai = a.intVal
-        let bi = b.intVal
-        if (bi > 0 and ai > high(int64) - bi) or
-            (bi < 0 and ai < low(int64) - bi):
-          result = initValue(float(ai) + float(bi))
-        else:
-          result = initValue(ai + bi)
-      else:
-        # numeric add as float (declared ttyString, but this path only
-        # runs for dynamic/static-mixed operands; a float mistyped as
-        # string fails loudly downstream instead of silently)
-        result = initValue(jsToNum(a) + jsToNum(b))
+      result = jsPlusImpl(args[0], args[1])
     except CatchableError:
       result = initValue("undefined")
   for (ta, tb) in [(ttyString, ttyString), (ttyString, ttyInt),

@@ -517,6 +517,17 @@ test "native: dynamic numeric dispatch":
   check runCodeEx("function f(x) { return x + \"!\"; } f(2);",
     engine = ekNative).output == "2!"
 
+test "native: JIT add fast bridge (hot loops)":
+  # `fastAdd`: int+int inlines without boxing (raw or tagged, overflow-
+  # checked); strings/floats run the shared `jsPlusImpl` core. Hot-loop
+  # pins for the fast path, the string path, and the int64-safe edge.
+  check runCodeEx("let s = 0; for (let i = 0; i < 200; i++) { s = s + 2; } s;",
+    engine = ekNative).output == "400"
+  check runCodeEx("let h = \"s\"; for (let i = 0; i < 200; i++) { h = h + \"!\"; } h.length;",
+    engine = ekNative).output == "201"
+  check runCodeEx("function f(x) { return x + 1; } f(9007199254740991);",
+    engine = ekNative).output == "9007199254740992"
+
 test "native: JIT strict equality intrinsic":
   # `===`/`!==` on dynamic operands inline as an allocation-free native
   # op (JSC StrictEq fast path); exactness incl. int<->float bridge,
