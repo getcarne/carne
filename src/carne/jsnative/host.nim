@@ -586,15 +586,19 @@ proc fastArrCmp(procId: int32, flatArgs: ptr int64, argc: int32,
         tys[3] == tyInt.int32 and
         (arr[1].uint64 shr 32) == 0 and (arr[2].uint64 shr 32) == 0 and
         (arr[3].uint64 shr 32) == 0:
-      let f = a.objectVal.fields
+      # Direct indexing, no `let f` bind (see fastOptIdx: the bind
+      # duplicates the seq element-wise under ARC).
       let i = arr[1]
       let j = arr[2]
-      if i >= 0 and j >= 0 and i < f.len and j < f.len:
-        let ei = f[i].typeId
-        let ej = f[j].typeId
+      if i >= 0 and j >= 0 and i < a.objectVal.fields.len and
+          j < a.objectVal.fields.len:
+        let ei = a.objectVal.fields[i].typeId
+        let ej = a.objectVal.fields[j].typeId
         if ei in {tyInt, tyFloat} and ej in {tyInt, tyFloat}:
-          let fa = if ei == tyInt: float(f[i].intVal) else: f[i].floatVal
-          let fb = if ej == tyInt: float(f[j].intVal) else: f[j].floatVal
+          let fa = if ei == tyInt: float(a.objectVal.fields[i].intVal)
+            else: a.objectVal.fields[i].floatVal
+          let fb = if ej == tyInt: float(a.objectVal.fields[j].intVal)
+            else: a.objectVal.fields[j].floatVal
           let r = case arr[3]
             of 0: fa < fb
             of 1: fa <= fb
@@ -635,14 +639,19 @@ proc fastOptIdx(procId: int32, flatArgs: ptr int64, argc: int32,
         oav.objectVal != nil and not oav.objectVal.isForeign and
         argTypes != nil and tys[1] == tyInt.int32 and
         (arr[1].uint64 shr 32) == 0:
-      let f = oav.objectVal.fields
+      # JSC butterfly-style: index the live seq directly without binding
+      # it to a local. A `let f = ...fields` bind duplicates the whole
+      # seq element-wise under ARC (O(n) copy + setLen per call), which
+      # made large-array reads quadratic; direct header reloads are O(1).
       let n = arr[1]
-      if n >= 0 and n < f.len:
-        case f[n].typeId
+      if n >= 0 and n < oav.objectVal.fields.len:
+        case oav.objectVal.fields[n].typeId
         of tyInt:
-          return jitPackResult(initValue(f[n].intVal), true)
+          return jitPackResult(
+            initValue(oav.objectVal.fields[n].intVal), true)
         of tyFloat:
-          return jitPackResult(initValue(f[n].floatVal), true)
+          return jitPackResult(
+            initValue(oav.objectVal.fields[n].floatVal), true)
         of tyNil:
           return jitRootValue(nil)
         else:
