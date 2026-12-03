@@ -538,6 +538,18 @@ test "native: JIT add fast bridge (hot loops)":
   check runCodeEx("function f(x, y) { return x + y; } f(1.5, 2.5);",
     engine = ekNative).output == "4"
 
+test "native: JIT compare intrinsics (large ints)":
+  # 2^53+3 vs 2^53+4 pin the int-pair fast path: relational ops compare
+  # as doubles (host float coercion), strict equality stays exact-int.
+  # NOTE: real JS parses these literals as the same double (=== true);
+  # carne keeps int literals exact (=== false) — pre-existing gap.
+  check runCodeEx("let a = [9007199254740995]; let c = 0; for (let i = 0; i < 200; i++) { if (a[0] < 9007199254740996) c = c + 1; } c;",
+    engine = ekNative).output == "0"
+  check runCodeEx("let a = [9007199254740995]; let c = 0; for (let i = 0; i < 200; i++) { if (a[0] === 9007199254740996) c = c + 1; } c;",
+    engine = ekNative).output == "0"
+  check runCodeEx("let a = [3]; let c = 0; for (let i = 0; i < 200; i++) { if (a[0] < 5) c = c + 1; } c;",
+    engine = ekNative).output == "200"
+
 test "native: JIT strict equality intrinsic":
   # `===`/`!==` on dynamic operands inline as an allocation-free native
   # op (JSC StrictEq fast path); exactness incl. int<->float bridge,
