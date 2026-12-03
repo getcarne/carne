@@ -527,6 +527,16 @@ test "native: JIT add fast bridge (hot loops)":
     engine = ekNative).output == "201"
   check runCodeEx("function f(x) { return x + 1; } f(9007199254740991);",
     engine = ekNative).output == "9007199254740992"
+  # float path (no boxing, no string parsing): floats, bools, and NaN
+  # propagate exactly like the host; strings still concatenate below.
+  check runCodeEx("let t = 0.0; for (let i = 0; i < 200; i++) { t = t + 0.5; } t;",
+    engine = ekNative).output == "100"
+  check runCodeEx("function f(x, y) { return x + y; } f(true, 1);",
+    engine = ekNative).output == "2"
+  check runCodeEx("function f(x, y) { return x + y; } f(0/0, 1);",
+    engine = ekNative).output == "NaN"
+  check runCodeEx("function f(x, y) { return x + y; } f(1.5, 2.5);",
+    engine = ekNative).output == "4"
 
 test "native: JIT strict equality intrinsic":
   # `===`/`!==` on dynamic operands inline as an allocation-free native

@@ -753,11 +753,14 @@ proc fastOptSet(procId: int32, flatArgs: ptr int64, argc: int32,
 
 proc fastAdd(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
-  ## Fast bridge for `jsAdd` (dynamic `+`): inline int+int without boxing
-  ## (raw or tagged, overflow-checked exactly like the host), everything
-  ## else runs `jsPlusImpl` with FillTmpBuf-identical boxing. Results pack
-  ## exactly like the generic bridge (`tagAll`, since `jsAdd` is
-  ## `ttyString`-declared): ints travel tagged, never raw.
+  ## Fast bridge for `jsAdd` (dynamic `+`): two allocation-free inline
+  ## paths plus an exact slow fallback, all packing like the generic
+  ## bridge (`tagAll`, since `jsAdd` is `ttyString`-declared).
+  ## - int+int (raw with int-compatible kind, or tagged tyInt): exact
+  ##   int64 add; overflow computes the float fallback inline.
+  ## - any other non-string pair: numeric add via the host's ToNumber
+  ##   mapping (no boxing, no string parsing); strings concatenate via
+  ##   the shared `jsPlusImpl` core with FillTmpBuf-identical boxing.
   try:
     if argc < 2:
       return jitPackResult(initValue("undefined"), true)
@@ -791,14 +794,81 @@ proc fastAdd(procId: int32, flatArgs: ptr int64, argc: int32,
         okB = true
     if okA and okB:
       # Same overflow rule as the host: wrap-free int64 add stays int,
-      # overflow runs the host's float fallback (via the shared helper,
-      # so the exactness contract has a single source of truth).
+      # overflow computes the float fallback inline (identical bits).
       if (bi > 0 and ai > high(int64) - bi) or
           (bi < 0 and ai < low(int64) - bi):
-        return jitPackResult(
-          jsPlusImpl(fastBridgeArg(arr[0], k0),
-            fastBridgeArg(arr[1], k1)), true)
+        return jitPackResult(initValue(float(ai) + float(bi)), true)
       return jitPackResult(initValue(ai + bi), true)
+    # Numeric float path without boxing (strings excluded — they
+    # concatenate via the slow path, exactly like the host). Converts
+    # with the same ToNumber mapping (ints/bools convert, floats pass,
+    # nil and exotics are NaN); strings fall through to the host.
+    var fa, fb: float64
+    var flA, flB: bool
+    block floatA:
+      let (rv, rok) = jitTryUnroot(arr[0])
+      if rok:
+        if rv == nil:
+          fa = 0.0/0.0
+          flA = true
+        else:
+          case rv.typeId
+          of tyString:
+            discard  # slow: concat
+          of tyInt:
+            fa = float(rv.intVal)
+            flA = true
+          of tyFloat:
+            fa = rv.floatVal
+            flA = true
+          of tyBool:
+            fa = if rv.boolVal: 1.0 else: 0.0
+            flA = true
+          else:
+            fa = 0.0/0.0  # nil and exotics are NaN, like jsToNum
+            flA = true
+      elif k0 == tyInt.int32 or k0 == tyAny.int32:
+        fa = arr[0].float
+        flA = true
+      elif k0 == tyFloat.int32:
+        fa = cast[float64](arr[0])
+        flA = true
+      elif k0 == tyBool.int32:
+        fa = if arr[0] != 0: 1.0 else: 0.0
+        flA = true
+    block floatB:
+      let (rv, rok) = jitTryUnroot(arr[1])
+      if rok:
+        if rv == nil:
+          fb = 0.0/0.0
+          flB = true
+        else:
+          case rv.typeId
+          of tyString:
+            discard  # slow: concat
+          of tyInt:
+            fb = float(rv.intVal)
+            flB = true
+          of tyFloat:
+            fb = rv.floatVal
+            flB = true
+          of tyBool:
+            fb = if rv.boolVal: 1.0 else: 0.0
+            flB = true
+          else:
+            fb = 0.0/0.0  # nil and exotics are NaN, like jsToNum
+            flB = true
+      elif k1 == tyInt.int32 or k1 == tyAny.int32:
+        fb = arr[1].float
+        flB = true
+      elif k1 == tyFloat.int32:
+        fb = cast[float64](arr[1])
+        flB = true
+      elif k1 == tyBool.int32:
+        fb = if arr[1] != 0: 1.0 else: 0.0
+        flB = true
+    if flA and flB:
+      return jitPackResult(initValue(fa + fb), true)
     return jitPackResult(jsPlusImpl(fastBridgeArg(arr[0], k0),
       fastBridgeArg(arr[1], k1)), true)
   except CatchableError:
