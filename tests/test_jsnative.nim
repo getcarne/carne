@@ -685,6 +685,13 @@ test "native: JIT statement-diamond traces (if/else in hot loops)":
     engine = ekNative).output == "100"
   check runCodeEx("function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; } let c = 0; let d = 0; for (let i = 0; i < 200; i++) { if (isEven(i)) { c++; } else { d++; } } c * 1000 + d;",
     engine = ekNative).output == "100100"
+  # Divergent local writes across arms must NOT compile the diamond:
+  # the trace falls back to the interpreter instead of running one
+  # path under the other's types (fail-safe, exact output).
+  check runCodeEx("let c = 0; for (let i = 0; i < 200; i++) { let x = 1; if (i % 2 === 0) { x = 1.5; } c = c + x; } c;",
+    engine = ekNative).output == "250"
+  check runCodeEx("let c = 0; for (let i = 0; i < 200; i++) { let x = 1; if (i % 2 === 0) { x = 1.5; } else { x = 2; } c = c + x; } c;",
+    engine = ekNative).output == "350"
 
 test "native: JIT strict equality intrinsic":
   # `===`/`!==` on dynamic operands inline as an allocation-free native
