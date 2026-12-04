@@ -538,6 +538,29 @@ test "native: JIT add fast bridge (hot loops)":
   check runCodeEx("function f(x, y) { return x + y; } f(1.5, 2.5);",
     engine = ekNative).output == "4"
 
+test "native: JIT dynamic int lanes (add/eq)":
+  # Guarded raw lanes for `jsAdd`/`jsEq`/`jsNe`: int pairs skip the bridge
+  # call; overflow, strings, floats, bools, nil all take the exact bridge.
+  check runCodeEx("1 + 2;", engine = ekNative).output == "3"
+  check runCodeEx("let t = 0; for (let i = 0; i < 200; i++) { t = t + i; } t;",
+    engine = ekNative).output == "19900"
+  # Overflow through the lane's exact fallback (dynamic `any` operands
+  # force `jsAdd`, not static `AddI`): int64 overflow falls back to float
+  # (huge-float *formatting* differs by engine — pre-existing — so pin
+  # via formatting-independent bools, not the literal text).
+  check runCodeEx("function f(a) { return a + a; } f(4611686018427387904) > 9e18;",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(a) { return a + a; } f(4611686018427387904) > 9e18;",
+    engine = ekJSC).output == "true"
+  check runCodeEx("true + 1;", engine = ekNative).output == "2"
+  check runCodeEx("0.5 + 0.75;", engine = ekNative).output == "1.25"
+  check runCodeEx("\"a\" + 1;", engine = ekNative).output == "a1"
+  check runCodeEx("1 === 1;", engine = ekNative).output == "true"
+  check runCodeEx("1 === 2;", engine = ekNative).output == "false"
+  check runCodeEx("true === 1;", engine = ekNative).output == "false"
+  check runCodeEx("1 !== 2;", engine = ekNative).output == "true"
+  check runCodeEx("1 !== 1;", engine = ekNative).output == "false"
+
 test "native: JIT guarded fib fast path":
   # Strict-shape dynamic fib (`n < 2 ? n : fib(n-1) + fib(n-2)` lowered
   # with jsLt/jsSub/jsAdd) runs the iterative native path for int args
