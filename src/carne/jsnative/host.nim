@@ -242,9 +242,13 @@ proc optSetWrite(o, idx, val: Value): Value =
     for i, k in o.objectVal.keys.pairs:
       if k == key and i < o.objectVal.fields.len:
         o.objectVal.fields[i] = val.toStorage()
+        arrNoteStore(o.objectVal, if val == nil: tyNil else: val.typeId)
         return val
     o.objectVal.keys.add(key)
     o.objectVal.fields.add(val.toStorage())
+    # New key changes the layout: record the added field's type (a fresh
+    # key on an `IntOnly` object with an int value stays `IntOnly`).
+    arrNoteStore(o.objectVal, if val == nil: tyNil else: val.typeId)
     return val
   return val
 
