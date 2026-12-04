@@ -559,6 +559,54 @@ test "native: JIT float lanes (sub/mul/div/cmp)":
   check runCodeEx("true * 2;", engine = ekNative).output == runCodeEx("true * 2;",
     engine = ekJSC).output
 
+test "native: JIT float add lane":
+  # `jsAdd` with a statically-float side skips even the `fastAdd` bridge
+  # (int+int still takes the int lane and stays int; strings still
+  # concatenate through the exact fallback).
+  check runCodeEx("2 + 0.5;", engine = ekNative).output == "2.5"
+  check runCodeEx("0.5 + 2;", engine = ekNative).output == "2.5"
+  check runCodeEx("1.5 + 2.5;", engine = ekNative).output == "4"
+  check runCodeEx("let x = 1.0; for (let i = 0; i < 200; i++) { x = x + 0.5; } x;",
+    engine = ekNative).output == "101"
+  check runCodeEx("function f(a, b) { return a + b; } f(1.5, 2);",
+    engine = ekNative).output == "3.5"
+  check runCodeEx("function f(a, b) { return a + b; } f(2, 1.5);",
+    engine = ekNative).output == "3.5"
+  check runCodeEx("function f(a) { return a + 1; } f(\"s\");",
+    engine = ekNative).output == "s1"
+
+test "native: JIT floor lane":
+  # `Math.floor` lowers to `roundsd`/`frintm` (NaN/Inf/-0 exact in
+  # hardware); exotics fall back to the exact intrinsic.
+  check runCodeEx("Math.floor(3.7);", engine = ekNative).output == "3"
+  check runCodeEx("Math.floor(-0.5);", engine = ekNative).output == "-1"
+  check runCodeEx("Math.floor(5);", engine = ekNative).output == "5"
+  check runCodeEx("Math.floor(-3);", engine = ekNative).output == "-3"
+  check runCodeEx("Math.floor(0/0) !== Math.floor(0/0);",
+    engine = ekNative).output == "true"
+  check runCodeEx("Math.floor(1/0) > 1e308;", engine = ekNative).output == "true"
+  check runCodeEx("Math.floor(-1/0) < -1e308;", engine = ekNative).output == "true"
+  check runCodeEx("let t = 0.0; for (let i = 0; i < 200; i++) { t = t + Math.floor(i / 3); } t;",
+    engine = ekNative).output == runCodeEx("let t = 0.0; for (let i = 0; i < 200; i++) { t = t + Math.floor(i / 3); } t;",
+    engine = ekJSC).output
+  check runCodeEx("Math.floor(true);", engine = ekNative).output == runCodeEx("Math.floor(true);",
+    engine = ekJSC).output
+
+test "native: JIT strict equality float lane":
+  # Float-involved `===`/`!==` skip the intrinsic (NaN unordered_false/true
+  # directly); int pairs keep the exact int lane, exotics the bridge.
+  check runCodeEx("2.5 === 2.5;", engine = ekNative).output == "true"
+  check runCodeEx("1.5 !== 2.5;", engine = ekNative).output == "true"
+  check runCodeEx("0/0 === 0/0;", engine = ekNative).output == "false"
+  check runCodeEx("0/0 !== 0/0;", engine = ekNative).output == "true"
+  check runCodeEx("-0 === 0;", engine = ekNative).output == "true"
+  check runCodeEx("1 === 1.0;", engine = ekNative).output == "true"
+  check runCodeEx("2 === 2.5;", engine = ekNative).output == "false"
+  check runCodeEx("function f(a, b) { return a === b; } f(1.5, 1.5);",
+    engine = ekNative).output == "true"
+  check runCodeEx("function f(a, b) { return a !== b; } f(0/0, 0/0);",
+    engine = ekNative).output == "true"
+
 test "native: JIT dynamic int lanes (add/eq)":
   # Guarded raw lanes for `jsAdd`/`jsEq`/`jsNe`: int pairs skip the bridge
   # call; overflow, strings, floats, bools, nil all take the exact bridge.
