@@ -86,12 +86,16 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
   when defined(vancodeJitNim):
     if jitOn:
       installJit(vmInstance)
-  # dfkup parity: warm the opcode cache. (deliberately NOT calling
-  # detectRecursiveAndCompile: its detector matches any proc with
-  # 2 calls + add + sub and swaps in iterative-fib native code —
-  # unsound for non-fib shapes, and our dynamic dispatch hides the
-  # int opcodes from it anyway, so it can never fire usefully here.)
+  # dfkup parity: warm the opcode cache, then run the guarded
+  # dynamic-fib detector: strict syntactic shape plus a runtime
+  # int+range guard with an exact generic fallback, so behavior never
+  # diverges (unlike a bare shape match, which would be unsound for
+  # non-fib shapes). Our dynamic dispatch hides the static int opcodes,
+  # so only the guarded dynamic detector can fire usefully here.
   vmInstance.prewarmScriptOps(script)
+  when defined(vancodeJitNim):
+    if jitOn:
+      detectRecursiveAndCompile(vmInstance, true)
   try:
     let res = vmInstance.interpret(script, mainChunk)
     return (nativeCompletionText(res), 0)

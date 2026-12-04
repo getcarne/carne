@@ -538,8 +538,25 @@ test "native: JIT add fast bridge (hot loops)":
   check runCodeEx("function f(x, y) { return x + y; } f(1.5, 2.5);",
     engine = ekNative).output == "4"
 
-test "native: JIT compare intrinsics (large ints)":
-  # 2^53+3 vs 2^53+4 pin the int-pair fast path: relational ops compare
+test "native: JIT guarded fib fast path":
+  # Strict-shape dynamic fib (`n < 2 ? n : fib(n-1) + fib(n-2)` lowered
+  # with jsLt/jsSub/jsAdd) runs the iterative native path for int args
+  # below the overflow boundary; anything else (floats, strings, huge
+  # ints, non-fib shapes) runs the exact generic compile.
+  check runCodeEx("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(10);",
+    engine = ekNative).output == "55"
+  check runCodeEx("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(20);",
+    engine = ekNative).output == "6765"
+  check runCodeEx("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(0);",
+    engine = ekNative).output == "0"
+  check runCodeEx("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(-5);",
+    engine = ekNative).output == "-5"
+  check runCodeEx("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(2.5);",
+    engine = ekNative).output == "2"
+  check runCodeEx("function notfib(n) { return n < 2 ? 0 : notfib(n - 1) + notfib(n - 2) + 1; } notfib(10);",
+    engine = ekNative).output == "88"
+
+test "native: JIT compare intrinsics (large ints)":  # 2^53+3 vs 2^53+4 pin the int-pair fast path: relational ops compare
   # as doubles (host float coercion), strict equality stays exact-int.
   # NOTE: real JS parses these literals as the same double (=== true);
   # carne keeps int literals exact (=== false) — pre-existing gap.
