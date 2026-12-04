@@ -224,9 +224,16 @@ proc optSetWrite(o, idx, val: Value): Value =
     # index cannot OOM the process (loud error instead).
     if n > 4_000_000:
       raise newException(CatchableError, "array index too large")
+    # Growth holes are nils (numeric-compatible); record them before the
+    # value so an `IntOnly`/`Empty` array widened by a gap stays truthful
+    # (append with `n == len` leaves no persistent hole).
+    let oldLen = o.objectVal.fields.len
     while o.objectVal.fields.len <= n:
       o.objectVal.fields.add(ValueStorage(typeId: tyNil))
+    if n > oldLen:
+      arrNoteStore(o.objectVal, tyNil)
     o.objectVal.fields[n] = val.toStorage()
+    arrNoteStore(o.objectVal, if val == nil: tyNil else: val.typeId)
     return val
   if o.typeId == tyObjectStorage and o.objectVal != nil and idx != nil:
     let (ok, key) = idxToObjectKey(idx)
@@ -717,25 +724,34 @@ proc fastOptSet(procId: int32, flatArgs: ptr int64, argc: int32,
       if n >= 0 and n <= oav.objectVal.fields.len:
         if n > 4_000_000:
           return jitPackResult(fastBridgeArg(arr[2], k2), true)
+        # Nil-hole growth widens the kind before the value lands.
+        let oldFLen = oav.objectVal.fields.len
         while oav.objectVal.fields.len <= n:
           oav.objectVal.fields.add(ValueStorage(typeId: tyNil))
+        if n > oldFLen:
+          arrNoteStore(oav.objectVal, tyNil)
         let (vv, vok) = jitTryUnroot(arr[2])
         if vok:
           if vv == nil:
             oav.objectVal.fields[n] = ValueStorage(typeId: tyNil)
+            arrNoteStore(oav.objectVal, tyNil)
           else:
             oav.objectVal.fields[n] = vv.toStorage()
+            arrNoteStore(oav.objectVal, vv.typeId)
         else:
           case k2
           of tyBool:
             oav.objectVal.fields[n] = ValueStorage(typeId: tyBool,
               boolVal: arr[2] != 0)
+            arrNoteStore(oav.objectVal, tyBool)
           of tyFloat:
             oav.objectVal.fields[n] = ValueStorage(typeId: tyFloat,
               floatVal: cast[float64](arr[2]))
+            arrNoteStore(oav.objectVal, tyFloat)
           else:
             oav.objectVal.fields[n] = ValueStorage(typeId: tyInt,
               intVal: arr[2])
+            arrNoteStore(oav.objectVal, tyInt)
         return jitPackResult(fastBridgeArg(arr[2], k2), true)
     let o = fastBridgeArg(arr[0], k0)
     if o == nil:
@@ -933,6 +949,7 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
       result = initArray(argvCopy.len)
       for i, s in argvCopy:
         result.objectVal.fields[i] = initValue(s).toStorage()
+      arrKindRecompute(result.objectVal)
   )
 
   # `process.exit(code?)`: terminates the run via NativeExit.
@@ -1197,9 +1214,12 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
           return nil
         let o = args[0]
         if o.typeId == tyArrayObject and o.objectVal != nil:
-          o.objectVal.fields.add(
-            if args[1] == nil: ValueStorage(typeId: tyNil)
-            else: args[1].toStorage())
+          if args[1] == nil:
+            o.objectVal.fields.add(ValueStorage(typeId: tyNil))
+            arrNoteStore(o.objectVal, tyNil)
+          else:
+            o.objectVal.fields.add(args[1].toStorage())
+            arrNoteStore(o.objectVal, args[1].typeId)
           return initValue(o.objectVal.fields.len.int64)
         if o.typeId == tyJsonStorage and o.jsonVal != nil and
             o.jsonVal.kind == JArray:
@@ -1855,6 +1875,8 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         for f in args[0].objectVal.fields:
           items.add(f)
         args[0].objectVal.fields = items
+        # Arbitrary prepend: recompute the exact kind (cold path).
+        arrKindRecompute(args[0].objectVal)
         result = initValue(items.len.int64)
       except CatchableError:
         return nil
@@ -1891,6 +1913,11 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         let hi = if argGiven(args, argc, 3): clampRel(toJsInt(args[3]), n) else: n
         for i in lo ..< hi:
           args[0].objectVal.fields[i] = args[1].toStorage()
+        # Single widening note suffices (same value throughout; empty
+        # ranges write nothing and must not widen).
+        if hi > lo:
+          arrNoteStore(args[0].objectVal,
+            if args[1] == nil: tyNil else: args[1].typeId)
         result = args[0]
       except CatchableError:
         return nil
@@ -1926,6 +1953,10 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         fs[].setLen(at.int)
         for f in rest:
           fs[].add(f)
+        # Arbitrary removal + insertion: recompute the exact kind (cold
+        # path, one scan next to the O(n) splice itself).
+        arrKindRecompute(args[0].objectVal)
+        arrKindRecompute(result.objectVal)
       except CatchableError:
         return nil
   )
