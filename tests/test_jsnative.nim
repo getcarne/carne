@@ -670,6 +670,22 @@ test "native: JIT leaf inlining (hot user calls)":
   check runCodeEx("function sq(x) { return x * x; } let s = 0; for (let i = 0; i < 200; i++) { s = s + sq(i % 10); } s;",
     engine = ekNative).output == "5700"
 
+test "native: JIT statement-diamond traces (if/else in hot loops)":
+  # Loops whose body takes different statement paths per lap (one-sided
+  # or alternating branches) trace by statically completing the diamond:
+  # the skipped straight-line tail is compiled as if recorded, so both
+  # arms run natively with no side exit. Pins the shapes that used to
+  # fail with tfShape on every window (if without else, if/else, and a
+  # user-proc condition with inlining).
+  check runCodeEx("let c = 0; for (let i = 0; i < 200; i++) { if (i % 2 === 0) { c++; } } c;",
+    engine = ekNative).output == "100"
+  check runCodeEx("let c = 0; let d = 0; for (let i = 0; i < 200; i++) { if (i % 2 === 0) { c++; } else { d++; } } c + d;",
+    engine = ekNative).output == "200"
+  check runCodeEx("function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; } let c = 0; for (let i = 0; i < 200; i++) { if (isEven(i)) { c++; } } c;",
+    engine = ekNative).output == "100"
+  check runCodeEx("function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; } let c = 0; let d = 0; for (let i = 0; i < 200; i++) { if (isEven(i)) { c++; } else { d++; } } c * 1000 + d;",
+    engine = ekNative).output == "100100"
+
 test "native: JIT strict equality intrinsic":
   # `===`/`!==` on dynamic operands inline as an allocation-free native
   # op (JSC StrictEq fast path); exactness incl. int<->float bridge,
