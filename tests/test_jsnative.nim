@@ -538,6 +538,27 @@ test "native: JIT add fast bridge (hot loops)":
   check runCodeEx("function f(x, y) { return x + y; } f(1.5, 2.5);",
     engine = ekNative).output == "4"
 
+test "native: JIT float lanes (sub/mul/div/cmp)":
+  # Guarded raw float lanes: int/float pairs skip the intrinsic call;
+  # strings, bools, nil fall back to the exact bridge/intrinsic.
+  check runCodeEx("5.5 - 2.25;", engine = ekNative).output == "3.25"
+  check runCodeEx("3 * 2.5;", engine = ekNative).output == "7.5"
+  check runCodeEx("7 / 2;", engine = ekNative).output == "3.5"
+  check runCodeEx("1 / 0;", engine = ekNative).output == runCodeEx("1 / 0;",
+    engine = ekJSC).output
+  check runCodeEx("0 / 0;", engine = ekNative).output == runCodeEx("0 / 0;",
+    engine = ekJSC).output
+  check runCodeEx("let f = 0.1 + 0.2; f === 0.30000000000000004;",
+    engine = ekNative).output == "true"
+  check runCodeEx("2.5 > 2;", engine = ekNative).output == "true"
+  check runCodeEx("1 < 2.5;", engine = ekNative).output == "true"
+  check runCodeEx("0 / 0 > 1;", engine = ekNative).output == "false"
+  check runCodeEx("0 / 0 < 1;", engine = ekNative).output == "false"
+  check runCodeEx("\"a\" - 1;", engine = ekNative).output == runCodeEx("\"a\" - 1;",
+    engine = ekJSC).output
+  check runCodeEx("true * 2;", engine = ekNative).output == runCodeEx("true * 2;",
+    engine = ekJSC).output
+
 test "native: JIT dynamic int lanes (add/eq)":
   # Guarded raw lanes for `jsAdd`/`jsEq`/`jsNe`: int pairs skip the bridge
   # call; overflow, strings, floats, bools, nil all take the exact bridge.
