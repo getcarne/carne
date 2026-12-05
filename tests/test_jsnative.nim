@@ -785,6 +785,19 @@ test "native: trace side exit on mid-loop type flip":
   check runCodeEx("function t() { var x = 1; var s = 0; for (var i = 0; i < 2000; i++) { if (i === 1500) { x = 1.5; } s = s + x; } return s; } t();",
     engine = ekNative, jit = true).output == "2250"
 
+test "native: one-sided same-kind ternary in traced loop":
+  # Expression diamond whose taken arm was skipped during recording:
+  # static completion inserts the value-pushing arm and the phi check
+  # requires the taken end to equal the saved fall end exactly.
+  check runCodeEx("function t() { var s = 0; for (var i = 1; i <= 2000; i++) { s = s + (i < 200 ? 10 : 20); } return s; } t();",
+    engine = ekNative, jit = true).output == "38010"
+
+test "native: mixed-kind ternary stays exact via fail-open":
+  # Int vs float arms can never satisfy the exact phi equality, so the
+  # trace fails safe and the interpreter computes exactly.
+  check runCodeEx("function t() { var s = 0; for (var i = 1; i <= 2000; i++) { s = s + (i < 200 ? 10 : 1.5); } return s; } t();",
+    engine = ekNative, jit = true).output == "4691.5"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
