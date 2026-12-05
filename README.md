@@ -31,8 +31,14 @@ everyday work out of the box, starts in ~8 ms on the back of JavaScriptCore, and
 small enough to read in an afternoon. If you want the Node ecosystem, keep Node. If you want a
 script that just runs, take Carne.
 
+Carne also ships a built-in pure-Nim JavaScript engine (VanCode bytecode
+plus a dynasm JIT, experimental, sync subset) that runs without any system
+dependency: `carne run --native script.js`. JavaScriptCore remains the
+default engine.
+
 ## 😍 Key Features
 - JavaScript runtime powered by JavaScriptCore
+- Built-in pure-Nim JavaScript engine (experimental, sync subset) via `carne run --native`
 - Powerful Standard Library fully written in Nim lang
 - Cryptographic library via [pkg/nimcypher](https://github.com/nimbase/nimcypher)
 - HTTP/1.1, H/2, UDP, TCP and WebSockets library via [pkg/powpow](https://github.com/openpeeps/powpow)
@@ -391,6 +397,34 @@ A cold `hello.js` run costs carne ~8.5 ms, so everything near that floor is
 startup-dominated (JSC context + stdlib install), not compute. Node crashes
 `tail_recursive` (no proper tail calls: stack overflow at 10k frames);
 carne inherits JSC's tail-call support, like bun.
+
+### Pure-Nim engine (`--native`) vs JSC
+
+Same suite, `carne run --native` (built-in engine) against plain `carne run`
+(JSC), via `hyperfine --warmup 2 --min-runs 5` on macOS. Every benchmark
+prints byte-identical output on both engines:
+
+| Benchmark | --native | jsc (default) |
+|-----------|----------|---------------|
+| fib_recursive | 11.0 ms ± 0.4 ms | 46.9 ms ± 1.1 ms |
+| nested_loops | 16.5 ms ± 0.6 ms | 14.1 ms ± 0.5 ms |
+| prime_sieve | 20.8 ms ± 0.6 ms | 14.0 ms ± 0.5 ms |
+| string_concat | 22.4 ms ± 0.7 ms | 14.1 ms ± 0.7 ms |
+| tail_recursive | 19.2 ms ± 0.6 ms | 14.2 ms ± 0.4 ms |
+| range_sum | 42.8 ms ± 0.6 ms | 43.0 ms ± 0.5 ms |
+| collatz | 1.349 s ± 0.007 s | 55.8 ms ± 0.8 ms |
+| array_sum | 111.3 ms ± 2.8 ms | 19.2 ms ± 0.7 ms |
+| bubble_sort | 214.9 ms ± 2.3 ms | 16.8 ms ± 1.2 ms |
+| object_access | 66.6 ms ± 5.0 ms | 16.1 ms ± 0.4 ms |
+| float_math | 112.5 ms ± 1.7 ms | 17.8 ms ± 0.5 ms |
+| call_overhead | 47.1 ms ± 1.3 ms | 15.3 ms ± 0.6 ms |
+| fizzbuzz_count | 409.9 ms ± 5.7 ms | 48.3 ms ± 0.6 ms |
+
+`fib_recursive` wins on the native side via a guarded iterative fast path;
+the small loop/string benches sit within ~1.6x of JSC. The wider gaps
+(`collatz`, `array_sum`, `object_access`, `float_math`) are the current
+optimization backlog: expression value-merge for ternaries and richer
+indexing-type lanes. All outputs match JSC exactly.
 
 ### HTTP hello-world (`wrk`)
 
