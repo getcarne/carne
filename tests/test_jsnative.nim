@@ -810,6 +810,12 @@ test "native: float-to-int flip fails safe to the interpreter":
   check runCodeEx("function t() { var x = 1.5; var s = 0; for (var i = 0; i < 2000; i++) { if (i === 1500) { x = 1; } s = s + x; } return s; } t();",
     engine = ekNative, jit = true).output == "2750"
 
+test "native: large int64 accumulator stays exact":
+  # Loop-carried ints past 2^32 used to trip the back-edge kind guard
+  # every lap (high32 magnitude check); proven slots now skip it.
+  check runCodeEx("function t() { var t = 5000000000; for (var i = 0; i < 2000; i++) { t = t + i; } return t; } t();",
+    engine = ekNative, jit = true).output == "5001999000"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
