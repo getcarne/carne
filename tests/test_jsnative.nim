@@ -816,6 +816,28 @@ test "native: method &&/ternary chain falls back exact":
   check runCodeEx("function pred(a, b, c, d) { if (a && (b ? c : d)) return 1; else return 0; } var n = 0; for (var i = 0; i < 200; i++) { n += pred(i % 2 == 0, i % 3 == 0, i % 4 == 0, i % 5 == 0); } n;",
     engine = ekNative, jit = true).output == "30"
 
+test "native: 2^32 divisor stays exact under method JIT":
+  # Ring-tag collision guard: the raw const 4294967296 (high32 1,
+  # slot 0) used to resolve to slot 0's first root (a stale quotient),
+  # freezing the divisor and corrupting every lap (27917287436.8).
+  # Epochs now start at 1<<24 so small-high32 raw values can never
+  # collide with a live epoch.
+  check runCodeEx("function d2(x) { return x / 4294967296; } var a = 0; for (var i = 1; i <= 15; i++) { a += d2(i * 1000000000); } a;",
+    engine = ekNative, jit = true).output == "27.939677238464355"
+
+test "native: cached string length and ascii indexing stay exact":
+  # String Values cache rune length + ASCII-ness (one validation walk,
+  # then O(1)); concat combines caches arithmetically. Same rune
+  # semantics as before (multibyte `.length` still counts runes).
+  check runCodeEx("var s = ''; for (var i = 0; i < 5000; i++) s += 'abcdefghij'; s.length;",
+    engine = ekNative, jit = true).output == "50000"
+  check runCodeEx("'abc'.charCodeAt(1);",
+    engine = ekNative, jit = true).output == "98"
+  check runCodeEx("var s = 'abcdef'; s[4];",
+    engine = ekNative, jit = true).output == "e"
+  check runCodeEx("function r(t) { var n = 0; for (var i = 0; i < t.length; i++) { n += t.charCodeAt(i); } return n; } r('abcdefghijklmnopqrstuvwxyz0123456789');",
+    engine = ekNative, jit = true).output == "3372"
+
 test "native: float-to-int flip fails safe to the interpreter":
   # The reverse flip has no int back-edge guard (float slots are
   # unguarded), so the completed trace must reject the divergent local

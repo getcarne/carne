@@ -131,6 +131,11 @@ proc jsPlusImpl(a, b: Value): Value =
   let bStr = b != nil and b.typeId == tyString
   if aStr or bStr:
     result = initValue(jsToDisplayString(a) & jsToDisplayString(b))
+    # Propagate cached length/ascii when both sides are plain strings
+    # (display of a string is its buffer, so counts add and ASCII-ness
+    # conjoins); mixed/stringified operands stay lazy.
+    if aStr and bStr:
+      strCombineMeta(result, a, b)
   elif a != nil and b != nil and a.typeId == tyInt and
       b.typeId == tyInt:
     # JSC Int32-shape analog: pure-int adds stay ints so field/array
@@ -179,9 +184,16 @@ proc optIdxRead(o, idx: Value): Value =
       return o.objectVal.fields[n].toValue()
     return nil
   if o.typeId == tyString and o.stringVal != nil:
-    # JS string indexing (rune-based; OOB is nil, not an error)
+    # JS string indexing (rune-based; OOB is nil, not an error).
+    # ASCII strings index by byte (O(1) after one validation walk);
+    # anything else keeps the rune walk below.
     let (ok, n) = idxToArrayPos(idx)
     if not ok or n < 0:
+      return nil
+    let meta = strMeta(o)
+    if meta.ascii:
+      if n < o.stringVal[].len.int64:
+        return initValue($o.stringVal[][n.int])
       return nil
     var pos = 0'i64
     for r in o.stringVal[].runes():
@@ -595,8 +607,9 @@ proc fastLenOf(procId: int32, flatArgs: ptr int64, argc: int32,
     if v.typeId == tyArrayObject and v.objectVal != nil:
       return jitPackResult(initValue(v.objectVal.fields.len.int64), true)
     if v.typeId == tyString and v.stringVal != nil:
-      return jitPackResult(
-        initValue(unicode.runeLen(v.stringVal[]).int64), true)
+      # Cached rune count (computed once, then O(1)); same rune
+      # semantics as before, just no walk per call.
+      return jitPackResult(initValue(strRuneLen(v)), true)
     if v.typeId == tyJsonStorage and v.jsonVal != nil and
         v.jsonVal.kind == JArray:
       return jitPackResult(initValue(v.jsonVal.len.int64), true)
@@ -1695,7 +1708,7 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         if v.typeId == tyArrayObject and v.objectVal != nil:
           return initValue(v.objectVal.fields.len.int64)
         if v.typeId == tyString and v.stringVal != nil:
-          return initValue(unicode.runeLen(v.stringVal[]).int64)
+          return initValue(strRuneLen(v))
         if v.typeId == tyJsonStorage and v.jsonVal != nil and
             v.jsonVal.kind == JArray:
           return initValue(v.jsonVal.len.int64)
@@ -2002,6 +2015,13 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
     @[paramDef("s", ttyAny), paramDef("i", ttyAny)], ttyString,
     proc (args: StackView, argc: int): Value =
       try:
+        if argc >= 1 and args[0] != nil and
+            args[0].typeId == tyString and
+            args[0].stringVal != nil and strMeta(args[0]).ascii:
+          let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
+          if i < 0 or i >= args[0].stringVal[].len.int64:
+            return initValue("")
+          return initValue($args[0].stringVal[][i.int])
         let s = strRecv(args, argc)
         let rs = s.toRunes()
         let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
@@ -2016,6 +2036,13 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
     @[paramDef("s", ttyAny), paramDef("i", ttyAny)], ttyInt,
     proc (args: StackView, argc: int): Value =
       try:
+        if argc >= 1 and args[0] != nil and
+            args[0].typeId == tyString and
+            args[0].stringVal != nil and strMeta(args[0]).ascii:
+          let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
+          if i < 0 or i >= args[0].stringVal[].len.int64:
+            return initValue(0.0/0.0)
+          return initValue(args[0].stringVal[][i.int].ord.int64)
         let s = strRecv(args, argc)
         let rs = s.toRunes()
         let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
