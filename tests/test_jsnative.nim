@@ -808,6 +808,14 @@ test "native: chained && in a traced loop":
   check runCodeEx("function t(s) { var n = 0; for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); if (c >= 97 && c <= 122) { n += c; } else { n += 1; } } return n; } t('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');",
     engine = ekNative, jit = true).output == "19400"
 
+test "native: method &&/ternary chain falls back exact":
+  # A method-compiled callee with `if (a && (b ? c : d))` hits the same
+  # jump-to-jump chain shape; the method emitter pops, so it used to
+  # test an underflow slot and SIGSEGV. The method compiler now refuses
+  # the chain and interprets the proc instead (exact).
+  check runCodeEx("function pred(a, b, c, d) { if (a && (b ? c : d)) return 1; else return 0; } var n = 0; for (var i = 0; i < 200; i++) { n += pred(i % 2 == 0, i % 3 == 0, i % 4 == 0, i % 5 == 0); } n;",
+    engine = ekNative, jit = true).output == "30"
+
 test "native: float-to-int flip fails safe to the interpreter":
   # The reverse flip has no int back-edge guard (float slots are
   # unguarded), so the completed trace must reject the divergent local
