@@ -859,6 +859,20 @@ test "native: raw float bits stay fast and exact in a loop":
   check runCodeEx("function t() { var x = 1.5; var s = 0; for (var i = 0; i < 2000; i++) { x = x + 1.25; s = s + x; } return s; } t();",
     engine = ekNative, jit = true).output == "2504250"
 
+test "native: unboxed loop floats stay exact across int-first flips":
+  # Loop-carried floats compile unboxed (raw bits, no per-lap root).
+  # The int first lap converts exactly through float-kind readers; later
+  # laps move bits directly. Fail-open: any int/bool/ref flip of the slot
+  # or unknown-kind generic consumer retries with today's boxing.
+  check runCodeEx("function f(n) { var x = n; for (var i = 0; i < 10; i++) { x = x / 2 + 0.5; } return x; } f(7);",
+    engine = ekNative, jit = true).output == "1.005859375"
+  check runCodeEx("function g(n) { var x = n; for (var i = 0; i < 5; i++) { x = x * 3 + 1; } return x; } g(2);",
+    engine = ekNative, jit = true).output == "607"
+  check runCodeEx("function h(n) { var x = n; var s = 0; for (var i = 0; i < 100; i++) { if (x < 0) return s; x = x - 0.5; s++; } return s; } h(10);",
+    engine = ekNative, jit = true).output == "21"
+  check runCodeEx("var t = 0; for (var k = 1; k <= 1000; k++) { t += k; } t;",
+    engine = ekNative, jit = true).output == "500500"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
