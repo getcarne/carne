@@ -776,6 +776,15 @@ test "native: method JIT any-boundary bools":
   check runCodeEx("function g(n) { if (n) { return 1; } return 0; } function t() { var n = 0; n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); return n; } t();",
     engine = ekNative, jit = true).output == "0"
 
+test "native: trace side exit on mid-loop type flip":
+  # Loop-carried int flipped to float mid-trace: the back-edge kind
+  # guard exits to the interpreter instead of running the remaining
+  # laps under stale types, and the spill resumes exactly (the float
+  # lane converts raw ints even under float kinds, so pre-flip laps
+  # stay exact too).
+  check runCodeEx("function t() { var x = 1; var s = 0; for (var i = 0; i < 2000; i++) { if (i === 1500) { x = 1.5; } s = s + x; } return s; } t();",
+    engine = ekNative, jit = true).output == "2250"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
