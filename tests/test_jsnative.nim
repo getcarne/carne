@@ -793,10 +793,22 @@ test "native: one-sided same-kind ternary in traced loop":
     engine = ekNative, jit = true).output == "38010"
 
 test "native: mixed-kind ternary stays exact via fail-open":
-  # Int vs float arms can never satisfy the exact phi equality, so the
-  # trace fails safe and the interpreter computes exactly.
+  # Int vs float arms join as float (every downstream float-kind reader
+  # converts raw ints, so both arms stay exact); negative-int arms
+  # convert the same way.
   check runCodeEx("function t() { var s = 0; for (var i = 1; i <= 2000; i++) { s = s + (i < 200 ? 10 : 1.5); } return s; } t();",
     engine = ekNative, jit = true).output == "4691.5"
+  check runCodeEx("function t() { var s = 0; for (var i = 1; i <= 2000; i++) { s = s + (i < 200 ? -5 : 1.5); } return s; } t();",
+    engine = ekNative, jit = true).output == "1706.5"
+
+test "native: float-to-int flip fails safe to the interpreter":
+  # The reverse flip has no int back-edge guard (float slots are
+  # unguarded), so the completed trace must reject the divergent local
+  # instead of running post-flip laps under a stale float kind (which
+  # boxed float bits as int and diverged). Exact via fail-open; a
+  # post-flip window recompiles once kinds stabilize.
+  check runCodeEx("function t() { var x = 1.5; var s = 0; for (var i = 0; i < 2000; i++) { if (i === 1500) { x = 1; } s = s + x; } return s; } t();",
+    engine = ekNative, jit = true).output == "2750"
 
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
