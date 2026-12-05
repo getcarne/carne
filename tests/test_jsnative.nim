@@ -801,6 +801,13 @@ test "native: mixed-kind ternary stays exact via fail-open":
   check runCodeEx("function t() { var s = 0; for (var i = 1; i <= 2000; i++) { s = s + (i < 200 ? -5 : 1.5); } return s; } t();",
     engine = ekNative, jit = true).output == "1706.5"
 
+test "native: chained && in a traced loop":
+  # `&&` compiles to a jump-to-jump chain (the taken path re-tests the
+  # stale condition, peek semantics). The native peek matches it
+  # instead of popping into an underflow read that corrupts the stack.
+  check runCodeEx("function t(s) { var n = 0; for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); if (c >= 97 && c <= 122) { n += c; } else { n += 1; } } return n; } t('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');",
+    engine = ekNative, jit = true).output == "19400"
+
 test "native: float-to-int flip fails safe to the interpreter":
   # The reverse flip has no int back-edge guard (float slots are
   # unguarded), so the completed trace must reject the divergent local
