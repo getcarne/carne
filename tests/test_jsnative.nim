@@ -816,6 +816,12 @@ test "native: large int64 accumulator stays exact":
   check runCodeEx("function t() { var t = 5000000000; for (var i = 0; i < 2000; i++) { t = t + i; } return t; } t();",
     engine = ekNative, jit = true).output == "5001999000"
 
+test "native: raw float bits stay fast and exact in a loop":
+  # Loop-carried floats travel raw; lanes move nonzero-exponent bits
+  # directly instead of bridging (same value, no call per op).
+  check runCodeEx("function t() { var x = 1.5; var s = 0; for (var i = 0; i < 2000; i++) { x = x + 1.25; s = s + x; } return s; } t();",
+    engine = ekNative, jit = true).output == "2504250"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
