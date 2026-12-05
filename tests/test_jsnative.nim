@@ -873,6 +873,38 @@ test "native: unboxed loop floats stay exact across int-first flips":
   check runCodeEx("var t = 0; for (var k = 1; k <= 1000; k++) { t += k; } t;",
     engine = ekNative, jit = true).output == "500500"
 
+test "native: mixed calls stay exact after monomorphic warmup":
+  # Calling with ints first and a string/float/undefined later must stay
+  # exactly dynamic: the int path never bakes in assumptions the later
+  # call can violate (fail-open bridges keep every shape exact).
+  # (Explicit `undefined` rather than a missing arg: the interpreter
+  # rejects missing args outright, a separate pre-existing gap.)
+  check runCodeEx("function id2(x) { return x + 1; } var s = ''; for (var i = 1; i <= 30; i++) { s += id2(i) + ','; } s;",
+    engine = ekNative, jit = true).output == "2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,"
+  check runCodeEx("function id2(x) { return x + 1; } for (var i = 0; i < 30; i++) { id2(i); } id2('s');",
+    engine = ekNative, jit = true).output == "s1"
+  check runCodeEx("function id2(x) { return x + 1; } for (var i = 0; i < 30; i++) { id2(i); } id2(1.5);",
+    engine = ekNative, jit = true).output == "2.5"
+  check runCodeEx("function id2(x) { return x + 1; } for (var i = 0; i < 30; i++) { id2(i); } id2(undefined);",
+    engine = ekNative, jit = true).output == "NaN"
+  # Polymorphic from the start: the generic bridges stay exact.
+  check runCodeEx("function alt(x) { return x + 1; } var t = ''; for (var i = 0; i < 20; i++) { t += alt(i % 2 == 0 ? i : 's' + i) + ','; } t;",
+    engine = ekNative, jit = true).output == "1,s11,3,s31,5,s51,7,s71,9,s91,11,s111,13,s131,15,s151,17,s171,19,s191,"
+
+test "native: float lanes stay exact on exotic doubles":
+  # NaN/-0.0/Infinity behave exactly like the intrinsics:
+  # unordered Eq pushes false (Ne pushes true), Lt/Gt push false.
+  # (Written with `y = x + 1; x = y` instead of `x = x + 1`: the
+  # parser's typeless `x = x +/- 1` IncL peephole is a pre-existing
+  # front-end gap on non-int locals, unrelated to the lanes.)
+  check runCodeEx("function eqz() { var x = 0.0; var y = -0.0; var r = 0; for (var i = 0; i < 100; i++) { if (x === y) r++; x += 0.0; } return r; } eqz();",
+    engine = ekNative, jit = true).output == "100"
+  check runCodeEx("function nanl() { var x = 0/0; var y = 0.0; var c = 0; for (var i = 0; i < 50; i++) { if (x != x) c = c + 1; y = x + 1; x = y; } return c; } nanl();",
+    engine = ekNative, jit = true).output == "50"
+  check runCodeEx("1/0;", engine = ekNative, jit = true).output == "Infinity"
+  check runCodeEx("-1/0;", engine = ekNative, jit = true).output == "-Infinity"
+  check runCodeEx("0/0;", engine = ekNative, jit = true).output == "NaN"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
