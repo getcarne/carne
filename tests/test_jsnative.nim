@@ -752,6 +752,30 @@ test "native: jit tagged bool condition":
   check runCodeEx("function pred(x) { return x < 60; } let i = 0; while (pred(i)) i++; i;",
     engine = ekNative, jit = true).output == "60"
 
+test "native: method JIT any-boundary bools":
+  # Raw 0/1 under an unknown-kind slot is indistinguishable from a raw
+  # int, so every native producer must tag bools there (params, globals,
+  # fields, any-returns). Straight-line repeats push each callee past
+  # the method threshold with no loop involved: before the fix the
+  # method-compiled calls read raw bool params back as int 0 (h gave 0,
+  # id(true) === true gave false).
+  check runCodeEx("function h(c) { var x = 0; if (c) { x = 5; } return x; } function t() { var n = 0; n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); n = n + h(true); return n; } t();",
+    engine = ekNative, jit = true).output == "60"
+  check runCodeEx("function b(c) { if (c) { return 5; } return 0; } function t() { var n = 0; n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); n = n + b(true); return n; } t();",
+    engine = ekNative, jit = true).output == "60"
+  check runCodeEx("function id(x) { return x; } function t() { var n = 0; if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } if (id(true) === true) { n = n + 1; } return n; } t();",
+    engine = ekNative, jit = true).output == "12"
+  check runCodeEx("var gg = true; function r() { if (gg) { return 1; } return 0; } function t() { var n = 0; n = n + r(); n = n + r(); n = n + r(); n = n + r(); n = n + r(); n = n + r(); n = n + r(); n = n + r(); n = n + r(); n = n + r(); n = n + r(); n = n + r(); return n; } t();",
+    engine = ekNative, jit = true).output == "12"
+  check runCodeEx("var o = {b: true}; function w() { if (o.b) { return 1; } return 0; } function t() { var n = 0; n = n + w(); n = n + w(); n = n + w(); n = n + w(); n = n + w(); n = n + w(); n = n + w(); n = n + w(); n = n + w(); n = n + w(); n = n + w(); n = n + w(); return n; } t();",
+    engine = ekNative, jit = true).output == "12"
+  check runCodeEx("function id(x) { return x; } function u(c) { if (id(c)) { return 1; } return 0; } function t() { var n = 0; n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); n = n + u(true); return n; } t();",
+    engine = ekNative, jit = true).output == "12"
+  # Ints stay falsy under the JIT exactly like the interpreter (strict
+  # bool truthiness is the language semantics; only tyBool is true).
+  check runCodeEx("function g(n) { if (n) { return 1; } return 0; } function t() { var n = 0; n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); n = n + g(5); return n; } t();",
+    engine = ekNative, jit = true).output == "0"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
