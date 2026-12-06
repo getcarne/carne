@@ -905,6 +905,41 @@ test "native: float lanes stay exact on exotic doubles":
   check runCodeEx("-1/0;", engine = ekNative, jit = true).output == "-Infinity"
   check runCodeEx("0/0;", engine = ekNative, jit = true).output == "NaN"
 
+test "native: hoisted loop globals stay exact":
+  # Script-level loop-carried globals compile to hidden native frame
+  # slots (no per-lap table traffic) with entry-kind guards and a
+  # fail-open retry to plain bridged globals on any flavor change.
+  # Float accumulator with a division per lap (leibniz shape).
+  check runCodeEx("var s = 0; var sign = 1; for (var i = 0; i < 1000; i++) { s += sign / (2 * i + 1); sign = -sign; } s * 4;",
+    engine = ekNative, jit = true).output == "3.140592653839794"
+  # Int accumulator with a math call per lap (calls no longer block
+  # hoisting; only user calls do).
+  check runCodeEx("var t = 0; for (var i = 1; i <= 200; i++) { t += Math.floor(i / 3); } t;",
+    engine = ekNative, jit = true).output == "6633"
+  # A user call in the loop disables hoisting (fail-open retry to
+  # exact bridged globals), so this stays correct either way.
+  check runCodeEx("var g = 0; function inc(x) { return x + 1; } for (var i = 0; i < 100; i++) { g = inc(g); } g;",
+    engine = ekNative, jit = true).output == "100"
+
+test "native: jsNeg stays exact":
+  # ToNumber unary minus through the allocation-free intrinsic (exact
+  # like the host on every operand kind, float result always).
+  check runCodeEx("function f(x) { return -x; } f(5);",
+    engine = ekNative, jit = true).output == "-5"
+  check runCodeEx("function f(x) { return -x; } f(true);",
+    engine = ekNative, jit = true).output == "-1"
+  check runCodeEx("function f(x) { return -x; } f(2.5);",
+    engine = ekNative, jit = true).output == "-2.5"
+  check runCodeEx("function f(x) { return -x; } f(\"5\");",
+    engine = ekNative, jit = true).output == "-5"
+  check runCodeEx("function f(x) { return -x; } f(\"abc\");",
+    engine = ekNative, jit = true).output == "NaN"
+  # `null` negates to NaN here, matching the host bridge (whose
+  # jsToNum maps nil to NaN); node says -0, a pre-existing host gap
+  # unrelated to the intrinsic, which stays bit-identical to the bridge.
+  check runCodeEx("function f(x) { return -x; } f(null);",
+    engine = ekNative, jit = true).output == "NaN"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
