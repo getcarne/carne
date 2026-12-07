@@ -279,6 +279,36 @@ proc optSetWrite(o, idx, val: Value): Value =
     return val
   return val
 
+proc classField(o: Value, key: string): Value =
+  ## nil-safe own-field read for class metadata and instances (key
+  ## scan; metadata objects are tiny). Missing keys yield nil.
+  if o == nil or o.typeId != tyObjectStorage or o.objectVal == nil:
+    return nil
+  for i, k in o.objectVal.keys.pairs:
+    if k == key and i < o.objectVal.fields.len:
+      return o.objectVal.fields[i].toValue()
+  nil
+
+proc isClassMeta(v: Value): bool =
+  ## Metadata shape: an object carrying a numeric `cid`. Duck-typed
+  ## on purpose (user objects never carry one; the parser mints them).
+  if v == nil or v.typeId != tyObjectStorage or v.objectVal == nil:
+    return false
+  let c = classField(v, "cid")
+  c != nil and c.typeId == tyInt
+
+proc classChainHas(obj, meta: Value): bool =
+  ## Brand check: the object's `__class` chain contains `meta`'s cid.
+  if not isClassMeta(meta):
+    return false
+  let cid = classField(meta, "cid").intVal
+  var m = classField(obj, "__class")
+  while isClassMeta(m):
+    if classField(m, "cid").intVal == cid:
+      return true
+    m = classField(m, "base")
+  false
+
 proc toUint32(v: Value): uint32 =
   ## JS ToUint32 (modulo 2^32, unsigned).
   let n = jsToNum(v)
@@ -2976,20 +3006,160 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         return initObject(tyObjectStorage, 0)
   )
 
-  script.addProc(module, "jsInstanceof",
-    @[paramDef("v", ttyAny), paramDef("c", ttyString)], ttyBool,
+  script.addProc(module, "jsAllocClass", @[paramDef("m", ttyAny)], ttyAny,
     proc (args: StackView, argc: int): Value =
-      ## `x instanceof Name` for builtin constructors (the parser passes
-      ## the RHS constructor name; custom constructors stay a parse
-      ## error — no prototype model). No boxed values exist, so
-      ## String/Number/Boolean are always false. `Error` matches the
-      ## whole family (subclass constructors extend it, like JS).
+      ## `new C(...)` allocation target: a fresh instance carrying its
+      ## class metadata under `__class`. Field initializers and the
+      ## constructor body run as ordinary VanCode procs afterwards
+      ## (see the parser's `C_new` desugar). Total except for the throw.
       try:
-        if argc < 2 or args[1] == nil or
-            args[1].typeId != tyString or args[1].stringVal == nil:
+        if argc < 1 or not isClassMeta(args[0]):
+          raise newException(CatchableError,
+            "value is not a constructor")
+        result = initObject(tyObjectStorage, 1)
+        result.objectVal.keys = @["__class"]
+        result.objectVal.fields = @[args[0].toStorage()]
+      except CatchableError as e:
+        raise e
+  )
+
+  script.addProc(module, "jsGetMethod", @[paramDef("o", ttyAny),
+      paramDef("n", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## Dynamic method lookup for `obj.m(...)` (the `nkJsCallInd`
+      ## wire): own proc-valued fields first (object-literal methods),
+      ## then the `__class` metadata chain. Anything else throws, like
+      ## JS. Total except for the throw.
+      try:
+        let o = if argc >= 1: args[0] else: nil
+        let nv = if argc >= 2: args[1] else: nil
+        if o == nil or nv == nil or nv.typeId != tyString or
+            nv.stringVal == nil:
+          raise newException(CatchableError,
+            "cannot read method of null or undefined")
+        let nm = nv.stringVal[]
+        let own = classField(o, nm)
+        if own != nil:
+          if own.typeId == tyProc:
+            return own
+          raise newException(CatchableError, nm & " is not a function")
+        # Static method call `C.m()`: the receiver is the class object
+        # itself; statics live in its `statics` map (inherited through
+        # `base`).
+        if isClassMeta(o):
+          var sm = o
+          while isClassMeta(sm):
+            let f = classField(classField(sm, "statics"), nm)
+            if f != nil:
+              if f.typeId == tyProc:
+                return f
+              raise newException(CatchableError, nm & " is not a function")
+            sm = classField(sm, "base")
+          raise newException(CatchableError, nm & " is not a function")
+        var m = classField(o, "__class")
+        while isClassMeta(m):
+          let f = classField(classField(m, "methods"), nm)
+          if f != nil:
+            if f.typeId == tyProc:
+              return f
+            raise newException(CatchableError, nm & " is not a function")
+          m = classField(m, "base")
+        raise newException(CatchableError, nm & " is not a function")
+      except CatchableError as e:
+        raise e
+  )
+
+  script.addProc(module, "jsGetStatic", @[paramDef("m", ttyAny),
+      paramDef("n", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## Static member read `C.s`: walk the metadata `base` chain.
+      ## Missing members yield nil (undefined); a non-class receiver
+      ## throws, like JS. Total except for the throw.
+      try:
+        if argc < 2 or args[1] == nil or args[1].typeId != tyString or
+            args[1].stringVal == nil:
+          raise newException(CatchableError,
+            "cannot read static of null or undefined")
+        if argc < 1 or not isClassMeta(args[0]):
+          raise newException(CatchableError, "not a class")
+        let nm = args[1].stringVal[]
+        var m = args[0]
+        while isClassMeta(m):
+          let f = classField(classField(m, "statics"), nm)
+          if f != nil:
+            return f
+          m = classField(m, "base")
+        return nil
+      except CatchableError as e:
+        raise e
+  )
+
+  script.addProc(module, "jsPrivGet", @[paramDef("o", ttyAny),
+      paramDef("m", ttyAny), paramDef("k", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## `this.#x` read with brand check: the receiver's class chain
+      ## must contain the declaring metadata, else a TypeError, like
+      ## JS. The key arrives raw; the runtime `cid` mangles it, so the
+      ## parser never deals in mangled names. Uninitialized fields read
+      ## nil (documented v1 gap).
+      try:
+        if argc < 3 or not isClassMeta(args[1]) or args[2] == nil or
+            args[2].typeId != tyString or args[2].stringVal == nil:
+          raise newException(CatchableError, "bad private access")
+        if args[0] == nil:
+          raise newException(CatchableError,
+            "cannot read private member of null or undefined")
+        if not classChainHas(args[0], args[1]):
+          raise newException(CatchableError,
+            "cannot read private member from an object whose class did not declare it")
+        let key = "__priv" & $classField(args[1], "cid").intVal &
+          "_" & args[2].stringVal[]
+        result = classField(args[0], key)
+      except CatchableError as e:
+        raise e
+  )
+
+  script.addProc(module, "jsPrivSet", @[paramDef("o", ttyAny),
+      paramDef("m", ttyAny), paramDef("k", ttyAny),
+      paramDef("v", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## `this.#x = v` with the same brand check; yields the value.
+      try:
+        if argc < 4 or not isClassMeta(args[1]) or args[2] == nil or
+            args[2].typeId != tyString or args[2].stringVal == nil:
+          raise newException(CatchableError, "bad private access")
+        if args[0] == nil:
+          raise newException(CatchableError,
+            "cannot write private member of null or undefined")
+        if not classChainHas(args[0], args[1]):
+          raise newException(CatchableError,
+            "cannot write private member from an object whose class did not declare it")
+        let key = "__priv" & $classField(args[1], "cid").intVal &
+          "_" & args[2].stringVal[]
+        discard optSetWrite(args[0], initValue(key), args[3])
+        result = args[3]
+      except CatchableError as e:
+        raise e
+  )
+
+  script.addProc(module, "jsInstanceof",
+    @[paramDef("v", ttyAny), paramDef("c", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      ## `x instanceof B`: builtins take the constructor name (parser
+      ## passes a string; custom constructors stay a parse error), user
+      ## classes pass their metadata object (chain walk by cid). No
+      ## boxed values exist, so String/Number/Boolean are always false.
+      ## `Error` matches the whole family (subclass constructors extend
+      ## it, like JS).
+      try:
+        if argc < 2 or args[1] == nil:
+          return initValue(false)
+        let v = if argc >= 1: args[0] else: nil
+        if args[1].typeId != tyString and isClassMeta(args[1]):
+          return initValue(classChainHas(v, args[1]))
+        if args[1].typeId != tyString or args[1].stringVal == nil:
           return initValue(false)
         let name = args[1].stringVal[]
-        let v = if argc >= 1: args[0] else: nil
         const errFamily = ["Error", "TypeError", "RangeError", "SyntaxError",
           "ReferenceError", "URIError", "EvalError"]
         if name == "Array":

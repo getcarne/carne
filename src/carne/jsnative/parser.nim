@@ -28,10 +28,9 @@
 #   `let f = function ...` become named procs
 # - template literals `` `a${b}c` `` (nested supported, no tagged templates)
 # - `cond ? a : b`, `a ?? b`, `a instanceof B` (builtin constructors
-#   only: Array, Object, Function, String/Number/Boolean (always false,
-#   no boxed values), Error-family with subclass matching under
-#   `Error`; custom constructors stay a clear error — no prototype
-#   model), `a?.b` / `a?.[i]` / `f?.(args)`
+#   plus user classes, whose prototype chain `jsInstanceof` walks;
+#   String/Number/Boolean stay false, no boxed values; `Error` matches
+#   the whole family), `a?.b` / `a?.[i]` / `f?.(args)`
 # - expressions: full JS precedence (`=`, `?:`, `||`, `??`, `&&`, `|`,
 #   `^`, `&`, `== != === !==`, `< <= > >=`, `<< >> >>>`, `+ -`, `* / %`,
 #   `**`), assignment/compound forms, unary `- + ! ~ typeof`,
@@ -90,14 +89,22 @@
 #   ASI hazards like `)\\n(` split into two statements instead of
 #   continuing the call — standard style unaffected)
 #
+# - `class C [extends B] { constructor/methods/statics/fields/#priv }`
+#   with `new C(...)`, `this`, `super(...)`/`super.m(...)`, field
+#   initializers (base-first), constructor object returns, static
+#   inheritance, and brand-checked private fields (missing members
+#   throw catchable TypeErrors; accessors, private methods, static
+#   blocks, computed/generator members, and class expressions stay
+#   loud errors). Unknown `.m(...)` calls dispatch dynamically through
+#   the runtime method lookup (same for object-literal methods, which
+#   are now callable)
 # Explicitly rejected with a clear error (JSC fallback: drop `--native`):
-# classes, `import/export`, `this`/`super`, generators/`yield`, `await`,
-# custom-constructor `instanceof`, getters/setters, generator methods,
-# unknown `.m()` method calls (no dynamic dispatch yet),
+# `import/export`, generators/`yield`, `await`,
+# getters/setters, generator methods,
 # tagged templates, regex literals (a `/` starts division).
-# First-class proc values (callbacks as arguments, methods, `a?.b()`
-# optional method calls) are unsupported: indirect calls do not
-# round-trip through the VM yet.
+# First-class proc values (callbacks as arguments, `a?.b()`
+# optional method calls, unbound method extraction) are unsupported:
+# extracted method values do not round-trip through the VM yet.
 # Known desugar caveats (documented in plans/js-native-vancode.md):
 # arrows do not close over locals, `??`/`?.`/dynamic-key-rest evaluate
 # a side-effectful LHS twice, member compound assignment evaluates the
@@ -107,7 +114,11 @@
 # (JS: the right-hand value), bare patterns only assign to existing
 # bindings (undeclared names stay block-local, like all bare
 # block-level assignments), `for await` desugars to sync, regex
-# literals lex as division.
+# literals lex as division. Method calls (builtin or dynamic) and
+# `super` evaluate a side-effectful receiver twice (documented caveat,
+# same class as `??`); `new` on an undeclared name degrades silently
+# (gradual `any`, like any undeclared call); extracted method values
+# do not round-trip (call them on the receiver).
 
 import std/[strutils, tables, unicode]
 import ./wires
@@ -612,6 +623,7 @@ proc parsePostfix(p: var Parser, base: Node): Node
 proc parseBlock(p: var Parser): Node
 proc parseVarDecl(p: var Parser, kind: NodeKind): Node
 proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil): Node
+proc parseClassDecl(p: var Parser): Node
 proc parseArrow(p: var Parser, nameOpt: Node): Node
 proc parseArrowValue(p: var Parser): Node
 proc isArrowAhead(p: var Parser): bool
@@ -1014,17 +1026,19 @@ const instanceofBuiltins = ["Array", "Object", "Function", "String",
   "ReferenceError", "URIError", "EvalError"]
 
 proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
-  ## `a instanceof B` for builtin constructors: the RHS must be a plain
-  ## constructor name (no prototype model for custom constructors or
-  ## member expressions). Desugars to `jsInstanceof(a, "B")`; relational
-  ## precedence (binds like `<`), left-associative via the caller loop.
-  if rhs.kind != nkIdent or rhs.ident notin instanceofBuiltins:
-    raise err(t, "only `instanceof` with a builtin constructor " &
-      "(Array, Object, Function, Error, ...) is supported in the native " &
-      "engine (custom constructors need a prototype model; run " &
-      "without --native to use JavaScriptCore)")
-  ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
-    ast.newStringLit(rhs.ident))
+  ## `a instanceof B`. Builtin constructors pass their name (runtime
+  ## checks the value kind); anything else passes the RHS value itself
+  ## (user classes evaluate to their runtime class object, whose
+  ## prototype chain `jsInstanceof` walks). Relational precedence
+  ## (binds like `<`), left-associative via the caller loop.
+  if rhs.kind != nkIdent:
+    raise err(t, "only `instanceof` with a plain constructor name is " &
+      "supported in the native engine (run without --native to use " &
+      "JavaScriptCore)")
+  if rhs.ident in instanceofBuiltins:
+    return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
+      ast.newStringLit(rhs.ident))
+  ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs, rhs)
 
 proc desugarOptCall(callee: Node, args: seq[Node]): Node =
   ## `f?.(args)` with ident callee -> `if (f == nil) nil else f(args)`.
@@ -1066,15 +1080,38 @@ proc sameTree(a, b: Node): bool =
         return false
     return true
 
+const builtinProtoMethods = ["push", "pop", "slice", "concat",
+  "join", "indexOf", "lastIndexOf", "includes", "reverse", "shift",
+  "unshift", "at", "fill", "splice", "sort", "charAt", "charCodeAt",
+  "substring", "substr", "split", "toUpperCase", "toLowerCase", "trim",
+  "trimStart", "trimLeft", "trimEnd", "trimRight", "startsWith",
+  "endsWith", "repeat", "padStart", "padEnd", "replace", "toString",
+  "map", "filter", "forEach", "find", "findIndex", "every", "some",
+  "reduce", "reduceRight", "flatMap"]
+  ## Prototype methods with builtin desugars in `desugarCall` (kept in
+  ## sync with its case list). Everything else dispatches dynamically
+  ## through the runtime method lookup.
+
 proc assignDesugar(target, rhs: Node): Node =
-  ## Assignment with dynamic-subscript support: `a[i] = v` / `o[k] = v`
-  ## parse to `optIdx` calls, which cannot be assigned to directly, so
-  ## rewrite them to `optSet` host calls here. Everything else stays a
-  ## plain `nkInfix(=)`.
-  if target.kind == nkCall and target[0].kind == nkIdent and
-      target[0].ident == "optIdx" and target.len == 3:
-    return ast.newTree(nkCall, ast.newIdent("optSet"),
-      target[1], target[2], rhs)
+  ## Assignment with dynamic-member support: `a[i] = v`, `o.k = v`, and
+  ## `this.#x = v` parse to host read calls, which cannot be assigned
+  ## to directly, so rewrite them to `optSet` / `jsPrivSet` here.
+  ## Everything else stays a plain `nkInfix(=)`.
+  if target.kind == nkCall and target[0].kind == nkIdent:
+    case target[0].ident
+    of "optIdx":
+      if target.len == 3:
+        return ast.newTree(nkCall, ast.newIdent("optSet"),
+          target[1], target[2], rhs)
+    of "optGet":
+      if target.len == 3:
+        return ast.newTree(nkCall, ast.newIdent("optSet"),
+          target[1], target[2], rhs)
+    of "jsPrivGet":
+      if target.len == 4:
+        return ast.newTree(nkCall, ast.newIdent("jsPrivSet"),
+          target[1], target[2], target[3], rhs)
+    else: discard
   ast.newTree(nkInfix, ast.newIdent("="), target, rhs)
 
 proc recordTy(p: var Parser, name: string, ty: JsTy) =
@@ -1122,6 +1159,8 @@ proc isPureHostCall(name: string): bool =
       "jslenof", "seq2", "optget", "optidx", "optset", "sysgetfield",
       "objput", "arrspread", "arrtail", "objrest", "jsinstanceof",
       "patroot", "patrootarr", "objhasown", "objfromentries",
+      "jsgetmethod", "jsallocclass", "jsgetstatic", "jsprivget",
+      "jsprivset",
       "+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=",
       ">", ">=", "and", "or":
     true
@@ -1653,9 +1692,10 @@ proc parsePrimary(p: var Parser): Node =
       # a nil hole, length unchanged); `delete x` on a plain name is
       # false; anything else evaluates once and yields true.
       let target = p.parseExpr(13)
-      if target.kind == nkDot and target[1].kind == nkIdent:
-        return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[0],
-          ast.newStringLit(target[1].ident))
+      if target.kind == nkCall and target[0].kind == nkIdent and
+          target[0].ident == "optGet" and target.len == 3:
+        return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[1],
+          target[2])
       if target.kind == nkCall and target[0].kind == nkIdent and
           target[0].ident == "optIdx" and target.len == 3:
         return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[1],
@@ -1675,31 +1715,67 @@ proc parsePrimary(p: var Parser): Node =
     # so desugar to the runtime `jsTypeof` dispatch instead.
     result = ast.newTree(nkCall, ast.newIdent("jsTypeof"), p.parseExpr(13))
   of tkNew:
-    # `new F(...)` / `new F` constructs by plain call: carne has no
-    # `this`/prototypes, so constructors only make sense as factories.
-    # Dotted targets stay unsupported (method construction would call
-    # the wrong thing through dynamic dispatch).
+    # `new F(...)`: declaration AST only. Codegen resolves user classes
+    # to their lowered constructor (`__cls<cid>_new`); anything else
+    # keeps the factory-call semantics.
     discard p.next()
     let nt = p.next()
     if nt.kind != tkIdent:
       raise err(nt, "only `new F()` on plain names is supported in " &
         "the native engine (run without --native to use JavaScriptCore)")
-    let callee = ast.newIdent(nt.s, nt.ln, nt.col)
+    var args: seq[Node] = @[]
     if p.atPunct("("):
       discard p.next()
-      var nargs: seq[Node] = @[]
       if not p.atPunct(")"):
         while true:
-          nargs.add(p.parseExpr())
+          args.add(p.parseExpr())
           if p.atPunct(","):
             discard p.next()
           else: break
       p.expectPunct(")")
-      return desugarCall(callee, nargs)
-    return desugarCall(callee, @[])
-  of tkThis, tkSuper:
-    raise err(t, "'" & t.s & "' is not yet supported in the native engine " &
-      "(run without --native to use JavaScriptCore)")
+    result = ast.newTree(nkJsNew, ast.newIdent(nt.s, nt.ln, nt.col))
+    for a in args: result.add(a)
+  of tkThis:
+    discard p.next()
+    # `this` is the special const declared by the class lowering; the
+    # parser only emits the identifier, normal scoping resolves it.
+    result = ast.newIdent("this", t.ln, t.col)
+  of tkSuper:
+    # Context-free placeholders: the class-body post-pass
+    # (`fillClassRefs`) fills the base and validates positions; outside
+    # any class the empty base reaches codegen, which rejects it loudly.
+    discard p.next()
+    if p.atPunct("("):
+      discard p.next()
+      var args: seq[Node] = @[]
+      if not p.atPunct(")"):
+        while true:
+          args.add(p.parseExpr())
+          if p.atPunct(","):
+            discard p.next()
+          else: break
+      p.expectPunct(")")
+      result = ast.newTree(nkJsSuperCtor, ast.newEmpty())
+      for a in args: result.add(a)
+    elif p.atPunct("."):
+      discard p.next()
+      let mt = p.next()
+      if mt.kind != tkIdent:
+        raise err(mt, "expected method name after 'super.'")
+      p.expectPunct("(")
+      var args: seq[Node] = @[]
+      if not p.atPunct(")"):
+        while true:
+          args.add(p.parseExpr())
+          if p.atPunct(","):
+            discard p.next()
+          else: break
+      p.expectPunct(")")
+      result = ast.newTree(nkJsSuperMethod, ast.newEmpty(),
+        ast.newIdent(mt.s, mt.ln, mt.col))
+      for a in args: result.add(a)
+    else:
+      raise err(t, "expected `(` or `.method` after 'super'")
   of tkInstanceof:
     raise err(t, "'instanceof' needs a left-hand value " &
       "(like `x instanceof Array`) in the native engine (run without " &
@@ -2086,14 +2162,16 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
         "engine (callbacks cannot round-trip yet; use loops or run " &
         "without --native to use JavaScriptCore)")
     else:
-      # Unknown `x.m(...)`: no dynamic method model exists (gradual
-      # mode would silently degrade to `any`, stranding the stack for
-      # the next call). Fail loudly with the method name instead.
-      let at = callee[1]
-      raise err(Tok(kind: tkIdent, s: m, ln: at.ln, col: at.col),
-        "`." & m & "` method calls are not yet supported in the native " &
-        "engine (custom methods need indirect calls; run without " &
-        "--native to use JavaScriptCore)")
+      # Dynamic method dispatch: `obj.m(args)` -> indirect call through
+      # the runtime method lookup (own proc-valued fields first, then
+      # the class metadata chain, then class statics). Receiver is
+      # evaluated twice (documented caveat, same class as `??`).
+      result = ast.newTree(nkJsCallInd,
+        ast.newTree(nkCall, ast.newIdent("jsGetMethod"), callee[0],
+          ast.newStringLit(m)))
+      result.add(callee[0])
+      for a in args: result.add(a)
+      return result
   else:
     result = ast.newTree(nkCall, callee)
     for a in args: result.add(a)
@@ -2152,6 +2230,22 @@ proc parsePostfix(p: var Parser, base: Node): Node =
     elif t.kind == tkPunct and t.s == ".":
       discard p.next()
       let f = p.next()
+      if f.kind == tkOp and f.s == "#":
+        # Private member (v1: fields only, on any receiver position).
+        # The class-body post-pass fills the class binding and
+        # validates the `this` receiver; the host mangles the key with
+        # the runtime `cid`, so the raw name travels here.
+        let pf = p.next()
+        if pf.kind != tkIdent:
+          raise err(pf, "expected private name after '#'")
+        if p.atPunct("("):
+          raise err(pf, "private methods are not yet supported in the " &
+            "native engine (private fields only; run without --native " &
+            "to use JavaScriptCore)")
+        result = ast.newTree(nkCall, ast.newIdent("jsPrivGet"),
+          result, ast.newEmpty(), ast.newStringLit(pf.s))
+        dyn = true
+        continue
       if f.kind != tkIdent:
         raise err(f, "expected field name after '.'")
       if dyn:
@@ -2218,7 +2312,12 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         # `length` fields are shadowed by this desugar (documented).
         result = ast.newTree(nkCall, ast.newIdent("jsLenOf"), result)
       else:
-        result = ast.newTree(nkDot, result, ast.newIdent(f.s, f.ln, f.col))
+        # JS property semantics: dynamic read by name. Works uniformly
+        # for object literals, class instances, and class statics (the
+        # runtime class object), nil-safe to undefined. Only `?.`
+        # (and its continuations) count as optional chains (`dyn`).
+        result = ast.newTree(nkCall, ast.newIdent("optGet"), result,
+          ast.newStringLit(f.s))
     elif t.kind == tkPunct and t.s == "[":
       discard p.next()
       let idx = p.parseExpr()
@@ -2227,8 +2326,8 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       # the static nkBracket path miscompiles object shapes (vancode
       # drops the wrong stack slot for const string keys) and crashes on
       # strings/out-of-range. Internal desugars (for-of) keep building
-      # nkBracket directly for the typed fast path.
-      dyn = true
+      # nkBracket directly for the typed fast path. Only `?.` counts as
+      # an optional chain (`dyn`); plain `[]` calls dispatch dynamically.
       result = ast.newTree(nkCall, ast.newIdent("optIdx"), result, idx)
     elif t.kind == tkPunct and t.s == "(":
       discard p.next()
@@ -2245,13 +2344,43 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           "functions can be called in the native engine)")
       if result.kind == nkCall and result[0].kind == nkIdent and
           result[0].ident in ["optGet", "optIdx"]:
-        raise err(t, "cannot call an optional-chain result in the native " &
-          "engine (run without --native to use JavaScriptCore)")
-      # an immediately-called arrow is legal; anything else carrying a
-      # bare-arrow mark is rejected at statement level (drainStmt)
-      if result.kind == nkIdent and p.bareArrows.hasKey(result.ident):
-        p.bareArrows.del(result.ident)
-      result = desugarCall(result, args)
+        if dyn:
+          raise err(t, "cannot call an optional-chain result in the native " &
+            "engine (run without --native to use JavaScriptCore)")
+        # Method call on a dynamic read: builtins keep their desugars
+        # (rebuilt as a dotted call so `desugarCall` handles arities
+        # and callback rejections); everything else dispatches through
+        # the runtime method lookup (own proc-valued fields, class
+        # chain, class statics). Receiver evaluates twice (documented
+        # caveat, same class as `??`).
+        let recv = result[1]
+        var name: Node
+        if result[0].ident == "optGet" and result.len == 3:
+          name = result[2]
+        else:
+          name = toStrCall(result[2])
+        if recv.kind == nkIdent and recv.ident == "console" and
+            name.kind == nkString:
+          # `console.log/...` keeps its echo desugar (never evaluated
+          # as a value).
+          var dot = ast.newTree(nkDot, recv,
+            ast.newIdent(name.stringVal, t.ln, t.col))
+          result = desugarCall(dot, args)
+        elif name.kind == nkString and name.stringVal in builtinProtoMethods:
+          var dot = ast.newTree(nkDot, recv,
+            ast.newIdent(name.stringVal, t.ln, t.col))
+          result = desugarCall(dot, args)
+        else:
+          result = ast.newTree(nkJsCallInd,
+            ast.newTree(nkCall, ast.newIdent("jsGetMethod"), recv, name))
+          result.add(recv)
+          for a in args: result.add(a)
+      else:
+        # an immediately-called arrow is legal; anything else carrying a
+        # bare-arrow mark is rejected at statement level (drainStmt)
+        if result.kind == nkIdent and p.bareArrows.hasKey(result.ident):
+          p.bareArrows.del(result.ident)
+        result = desugarCall(result, args)
     elif t.kind == tkOp and t.s in ["++", "--"]:
       # postfix inc/dec desugars to assignment (`x = x + 1`): vancode's
       # native `nkPostfix` only handles int *locals* and assignment is
@@ -3113,6 +3242,145 @@ proc tryParsePatAssign(p: var Parser): Node =
   except JsParseError:
     return fail()
 
+proc parseClassMethodParams(p: var Parser): tuple[formal: Node,
+    names: seq[string]] =
+  ## Idents-only parameter list shared by constructors and methods.
+  var formal = ast.newTree(nkFormalParams, ast.newIdent("any"))
+  var names: seq[string] = @[]
+  if not p.atPunct(")"):
+    while true:
+      let pt = p.next()
+      if pt.kind != tkIdent:
+        raise err(pt, "expected parameter name in class member " &
+          "(destructuring and rest parameters are not yet supported)")
+      names.add(pt.s)
+      formal.add(ast.newTree(nkIdentDefs,
+        ast.newIdent(pt.s, pt.ln, pt.col), ast.newIdent("any"),
+        ast.newEmpty()))
+      if p.atPunct(","):
+        discard p.next()
+      else: break
+  p.expectPunct(")")
+  (formal, names)
+
+proc parseClassMethodBody(p: var Parser, params: seq[string]): Node =
+  ## Member bodies are function bodies (loop/label state resets) but
+  ## keep the class context: `this` and `super` stay in scope.
+  let savedDepth = p.loopDepth
+  let savedLabels = p.labels
+  let savedDefer = p.tryDefer
+  let savedEnv = p.tyEnv
+  p.loopDepth = 0
+  p.labels = @[]
+  p.tryDefer = 0
+  for prm in params:
+    p.tyEnv[prm] = jtUnknown
+  let b = p.parseBlock()
+  p.loopDepth = savedDepth
+  p.labels = savedLabels
+  p.tryDefer = savedDefer
+  p.tyEnv = savedEnv
+  b
+
+proc parseClassMember(p: var Parser): Node =
+  ## One class body member: constructor, (static) method, or (static,
+  ## optional private) field. Accessors, generators, computed names,
+  ## private methods and static blocks are rejected with clear errors.
+  var isStatic = false
+  if p.peek().kind == tkIdent and p.peek().s == "static":
+    let nx = p.peekAt(1)
+    if nx.kind in {tkIdent, tkString} or
+        (nx.kind == tkOp and nx.s == "#") or
+        (nx.kind == tkPunct and nx.s == "["):
+      discard p.next()
+      isStatic = true
+    elif nx.kind == tkPunct and nx.s == "{":
+      raise err(nx, "static initialization blocks are not yet supported " &
+        "in the native engine (run without --native to use JavaScriptCore)")
+  let nt = p.next()
+  if nt.kind == tkPunct and nt.s == "[":
+    raise err(nt, "computed class member names are not yet supported in " &
+      "the native engine (run without --native to use JavaScriptCore)")
+  if nt.kind == tkOp and nt.s == "*":
+    raise err(nt, "generator methods are not yet supported in the native " &
+      "engine (run without --native to use JavaScriptCore)")
+  var isPriv = false
+  var nameTok: Tok
+  if nt.kind == tkOp and nt.s == "#":
+    let pt = p.next()
+    if pt.kind != tkIdent:
+      raise err(pt, "expected private member name after '#'")
+    isPriv = true
+    nameTok = pt
+  elif nt.kind == tkIdent:
+    nameTok = nt
+  else:
+    raise err(nt, "expected class member name")
+  if not isPriv and nameTok.s in ["get", "set"] and
+      p.peek().kind == tkIdent and p.peekAt(1).kind == tkPunct and
+      p.peekAt(1).s == "(":
+    raise err(nameTok, "getters/setters are not yet supported in the " &
+      "native engine (run without --native to use JavaScriptCore)")
+  if p.peek().kind == tkPunct and p.peek().s == "(":
+    if isPriv:
+      raise err(nameTok, "private methods are not yet supported in the " &
+        "native engine (private fields only; run without --native to " &
+        "use JavaScriptCore)")
+    discard p.next()
+    let (formal, names) = p.parseClassMethodParams()
+    if not p.atPunct("{"):
+      raise err(p.peek(), "expected '{' for class method body")
+    if not isStatic and nameTok.s == "constructor":
+      let body = p.parseClassMethodBody(names)
+      return ast.newTree(nkClassCtor, formal, body)
+    let body = p.parseClassMethodBody(names)
+    return ast.newTree(nkClassMethod,
+      ast.newIdent(nameTok.s, nameTok.ln, nameTok.col),
+      ast.newBoolLit(isStatic), formal, body)
+  # field (with optional initializer; `x;` means undefined)
+  var initN = ast.newEmpty()
+  if p.peek().kind == tkOp and p.peek().s == "=":
+    discard p.next()
+    initN = p.parseExpr()
+  elif not (p.atPunct(";") or p.atPunct("}")):
+    raise err(p.peek(), "expected '=', ';', or '}' after class field")
+  p.optSemi()
+  ast.newTree(nkClassField,
+    ast.newIdent(nameTok.s, nameTok.ln, nameTok.col),
+    ast.newBoolLit(isStatic), ast.newBoolLit(isPriv), initN)
+
+proc parseClassDecl(p: var Parser): Node =
+  ## `class Name [extends Base] { ... }` as a declaration node: the
+  ## whole class body is AST (`nkClassCtor`/`nkClassMethod`/
+  ## `nkClassField`); codegen lowers it to bytecode. The brand position
+  ## (class-name line/col) travels in the node, so member proc names
+  ## are unique without parser state. A post-pass (`fillClassRefs`)
+  ## fills `super`/private placeholders and validates positions, using
+  ## only locals — the Parser object carries no class state.
+  discard p.next() # class
+  let nt = p.next()
+  if nt.kind != tkIdent:
+    raise err(nt, "expected class name")
+  var baseName = ""
+  if p.peek().kind == tkExtends:
+    discard p.next()
+    let bt = p.next()
+    if bt.kind != tkIdent:
+      raise err(bt, "expected base class name")
+    baseName = bt.s
+  if not p.atPunct("{"):
+    raise err(p.peek(), "expected '{' in class declaration")
+  discard p.next()
+  result = ast.newTree(nkClassDef, ast.newIdent(nt.s, nt.ln, nt.col),
+    (if baseName.len > 0: ast.newIdent(baseName) else: ast.newEmpty()),
+    ast.newIntLit(nt.ln.int64), ast.newIntLit(nt.col.int64))
+  while not p.atPunct("}"):
+    if p.peek().kind == tkEof:
+      raise err(p.peek(), "unexpected end of input in class")
+    result.add(p.parseClassMember())
+  p.expectPunct("}")
+  p.optSemi()
+
 proc parseStmt(p: var Parser): Node =
   # `async function` desugars to sync (no suspension yet)
   if p.peek().kind == tkIdent and p.peek().s == "async" and
@@ -3134,6 +3402,8 @@ proc parseStmt(p: var Parser): Node =
     return p.applyLabel(lt, stmt, isLoopish)
   let t = p.peek()
   case t.kind
+  of tkClass:
+    return p.parseClassDecl()
   of tkLet:
     discard p.next()
     return p.parseVarDecl(nkLet)
@@ -3591,7 +3861,7 @@ proc parseStmt(p: var Parser): Node =
     let kt = p.next()
     raise err(kt, "'" & kt.s & "' without 'try' is not supported in " &
       "the native engine (run without --native to use JavaScriptCore)")
-  of tkCase, tkDefault, tkClass,
+  of tkCase, tkDefault,
       tkExtends, tkImport, tkExport, tkDebugger, tkWith:
     let kt = p.next()
     if t.kind in {tkCase, tkDefault}:

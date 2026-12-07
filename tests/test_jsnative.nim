@@ -218,20 +218,17 @@ test "native: comma sequences in parens":
 
 test "native: unsupported constructs raise CarneError":
   # NOTE: `switch`, `for-in`, `try/catch/finally` + `throw`, object/array
-  # spread, computed keys, methods, `instanceof` (builtins), and
-  # destructured catch params used to be in this list; they are
-  # implemented now (see their dedicated tests below).
-  for src in ["class A {}",
-      "import x from \"m\";",
+  # spread, computed keys, methods, `instanceof`, destructured catch
+  # params, classes, and dynamic method calls used to be in this list;
+  # they are implemented now (see their dedicated tests below).
+  for src in ["import x from \"m\";",
       "export const x = 1;",
-      "let t = this;",
       "let o = {get x() { return 1; }};",
       "let o = {set x(v) {}};",
       "let o = {*gen() {}};",
       "let o = {async *m() {}};",
       "foo(() => 1);",
       "foo`bar`;",
-      "let r = x instanceof Foo;",
       "let r = x instanceof ns.Foo;",
       "let n = 5n;",
       "function f(cb) { return 1; } f(() => 2);",
@@ -246,7 +243,11 @@ test "native: unsupported constructs raise CarneError":
       "try { throw 1; } catch ({...r, x}) {}",
       "try { throw 1; } catch ([...r, x]) {}",
       "try { throw 1; } catch ({a} = {}) {}",
-      "let m = {f() { return 1; }}; m.f();",
+      "let {a};",
+      "const [a] = [1]; let [a] = [2];",
+      "foo(...[1]);",
+      "let {a: o.x} = {};",
+      "let [o.x] = [];",
       "unknown.receiver(1);",
       "throw;",
       "throw\n1;"]:
@@ -443,9 +444,177 @@ test "native: object methods":
   # method bodies see the enclosing scope
   check runCodeEx("let base = 40; let m = {add(x) { return base + x; }}; typeof m.add;",
     engine = ekNative).output == "function"
-  # calling a method needs indirect calls: loud error, not silent undef
+  # dynamic dispatch: object-literal methods call through the runtime
+  # method lookup (own proc-valued fields first)
+  check runCodeEx("let m = {f() { return 1; }}; m.f();", engine = ekNative).output == "1"
+  check runCodeEx("let m = {add(x, y) { return x + y; }}; m.add(3, 4);",
+    engine = ekNative).output == "7"
+  check runCodeEx("let v = 7; let m = {get() { return v; }}; m.get();",
+    engine = ekNative).output == "7"
+  # missing methods throw a TypeError at runtime, like JS
   expect CarneError:
-    discard runCodeEx("let m = {f() { return 1; }}; m.f();", engine = ekNative)
+    discard runCodeEx("let m = {f() { return 1; }}; m.nope();", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("[1, 2].nope();", engine = ekNative)
+
+test "native: destructured declarations":
+  check runCodeEx("let {a, b} = {a: 1, b: 2}; a + b;", engine = ekNative).output == "3"
+  check runCodeEx("const [x, y = 9] = [1]; x + y;", engine = ekNative).output == "10"
+  check runCodeEx("var {m, ...rest} = {m: 1, n: 2}; m + rest.n;", engine = ekNative).output == "3"
+  check runCodeEx("let [h, ...t] = [1, 2, 3]; h + t.length;", engine = ekNative).output == "3"
+  check runCodeEx("let {p: {q}, r = 5} = {p: {q: 7}}; q + r;", engine = ekNative).output == "12"
+  check runCodeEx("let {a, b} = {a: 1, b: 2}, c = a + b; c;", engine = ekNative).output == "3"
+  check runCodeEx("let [e1, , e3] = [1, 2, 3]; e1 + e3;", engine = ekNative).output == "4"
+  check runCodeEx("let {} = {a: 1}; 1;", engine = ekNative).output == "1"
+  # mixed declarator order is preserved
+  check runCodeEx("let x = 1, {a} = {a: 2}, y = a + x; y;", engine = ekNative).output == "3"
+  check runCodeEx("let {a} = {a: 1}, b = a + 1; b;", engine = ekNative).output == "2"
+  # destructuring null/undefined throws, like JS
+  expect CarneError:
+    discard runCodeEx("let {a} = undefined;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let [a] = 5;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let [a] = null;", engine = ekNative)
+  # const bindings keep const semantics
+  expect CarneError:
+    discard runCodeEx("const {a} = {a: 1}; a = 2;", engine = ekNative)
+
+test "native: destructured for-of/for-in targets":
+  check runCodeEx("let s = \"\"; for (const [k, v] of [[\"a\", 1], [\"b\", 2]]) { s = s + k + v; } s;",
+    engine = ekNative).output == "a1b2"
+  check runCodeEx("let s = \"\"; for (const {a} of [{a: 1}, {a: 2}]) { s = s + a; } s;",
+    engine = ekNative).output == "12"
+  check runCodeEx("let s = 0; for (let {a = 10} of [{}, {a: 1}]) { s = s + a; } s;",
+    engine = ekNative).output == "11"
+  check runCodeEx("let s = \"\"; for (var [h, ...t] of [[1, 2]]) { s = h + t.length; } s;",
+    engine = ekNative).output == "2"
+  check runCodeEx("let u = \"\"; for (const [k, v] of Object.entries({p: 1, q: 2})) { u = u + k + v; } u;",
+    engine = ekNative).output == "p1q2"
+  # bare targets assign to existing bindings
+  check runCodeEx("let z = 0; for ([z] of [[5], [6]]) { } z;", engine = ekNative).output == "6"
+  check runCodeEx("let k = \"\"; for ([k] in {p: 1}) { } k;", engine = ekNative).output == "p"
+  # loop bindings stay in the loop (outer same-name var untouched)
+  check runCodeEx("let i = 0; for (const [i] of [[5]]) { } i;", engine = ekNative).output == "0"
+  # destructuring null/undefined elements throws
+  expect CarneError:
+    discard runCodeEx("for (const {a} of [undefined]) { }", engine = ekNative)
+  # jit parity for the per-iteration binding path
+  check runCodeEx("let s = 0; for (const [a, b] of [[1, 2], [3, 4]]) { s = s + a + b; } s;",
+    engine = ekNative, jit = true).output == "10"
+
+test "native: assignment destructuring":
+  # swap idiom evaluates the right side once
+  check runCodeEx("let a = 1, b = 2; [a, b] = [b, a]; a + \",\" + b;",
+    engine = ekNative).output == "2,1"
+  check runCodeEx("let o = {x: 1}; let q = 0; ({x: q} = o); q;",
+    engine = ekNative).output == "1"
+  check runCodeEx("let t = 0; for ([t] = [9]; t < 10; t = t + 1) { } t;",
+    engine = ekNative).output == "10"
+  check runCodeEx("let a = 0, b = 0; [a, b = 5] = [1]; a + b;",
+    engine = ekNative).output == "6"
+  check runCodeEx("let x = 0; [x, x] = [1, 2]; x;", engine = ekNative).output == "2"
+  # bare targets need existing bindings (undeclared names stay
+  # block-local, like all bare block-level assignments here)
+  check runCodeEx("let q9 = 0, w9 = 0; [q9, w9] = [1, 2]; q9 + w9;",
+    engine = ekNative).output == "3"
+  # non-iterable sources throw
+  expect CarneError:
+    discard runCodeEx("let a = 0; [a] = 5;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let a = 0; ({a} = undefined);", engine = ekNative)
+
+test "native: Object.hasOwn/fromEntries":
+  check runCodeEx("Object.hasOwn({a: 1}, \"a\");", engine = ekNative).output == "true"
+  check runCodeEx("Object.hasOwn({a: 1}, \"b\");", engine = ekNative).output == "false"
+  check runCodeEx("Object.hasOwn([1], \"0\");", engine = ekNative).output == "true"
+  check runCodeEx("Object.hasOwn([1], \"length\");", engine = ekNative).output == "true"
+  check runCodeEx("Object.hasOwn(\"ab\", \"1\");", engine = ekNative).output == "true"
+  check runCodeEx("Object.hasOwn(null, \"a\");", engine = ekNative).output == "false"
+  check runCodeEx("JSON.stringify(Object.fromEntries([[\"a\", 1], [\"b\", 2]]));",
+    engine = ekNative).output == "{\"a\":1,\"b\":2}"
+  check runCodeEx("JSON.stringify(Object.fromEntries([]));", engine = ekNative).output == "{}"
+  check runCodeEx("JSON.stringify(Object.fromEntries([[\"a\"]]));", engine = ekNative).output == "{\"a\":null}"
+  expect CarneError:
+    discard runCodeEx("Object.fromEntries([1]);", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("Object.fromEntries(null);", engine = ekNative)
+
+test "native: destructured declarations":
+  check runCodeEx("let {a, b} = {a: 1, b: 2}; a + b;", engine = ekNative).output == "3"
+  check runCodeEx("const [x, y = 9] = [1]; x + y;", engine = ekNative).output == "10"
+  check runCodeEx("var {m, ...rest} = {m: 1, n: 2}; m + rest.n;", engine = ekNative).output == "3"
+  check runCodeEx("let [h, ...t] = [1, 2, 3]; h + t.length;", engine = ekNative).output == "3"
+  check runCodeEx("let {p: {q}, r = 5} = {p: {q: 7}}; q + r;", engine = ekNative).output == "12"
+  check runCodeEx("let [a, , c] = [1, 2, 3]; a + c;", engine = ekNative).output == "4"
+  check runCodeEx("let {} = {a: 1}; 1;", engine = ekNative).output == "1"
+  check runCodeEx("let o = {zz: 1}; let {zz} = o; zz;", engine = ekNative).output == "1"
+  # mixed declarators share one statement, in order
+  check runCodeEx("let x = 1, {a} = {a: 2}, y = a + x; y;", engine = ekNative).output == "3"
+  check runCodeEx("let {a} = {a: 1}, b = a + 1; b;", engine = ekNative).output == "2"
+  # destructuring null/undefined throws, like JS
+  expect CarneError:
+    discard runCodeEx("let {a} = undefined;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let [a] = 5;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let [a] = null;", engine = ekNative)
+  # const bindings keep const semantics
+  expect CarneError:
+    discard runCodeEx("const {a} = {a: 1}; a = 2;", engine = ekNative)
+
+test "native: destructured for-of/for-in targets":
+  check runCodeEx("let s = \"\"; for (const [k, v] of [[\"a\", 1], [\"b\", 2]]) { s = s + k + v; } s;",
+    engine = ekNative).output == "a1b2"
+  check runCodeEx("let s = \"\"; for (const {a} of [{a: 1}, {a: 2}]) { s = s + a; } s;",
+    engine = ekNative).output == "12"
+  check runCodeEx("let s = 0; for (let {a = 10} of [{}, {a: 1}]) { s = s + a; } s;",
+    engine = ekNative).output == "11"
+  check runCodeEx("let s = \"\"; for (var [h, ...t] of [[1, 2]]) { s = h + t.length; } s;",
+    engine = ekNative).output == "2"
+  check runCodeEx("let u = \"\"; for (const [k, v] of Object.entries({p: 1, q: 2})) { u = u + k + v; } u;",
+    engine = ekNative).output == "p1q2"
+  # bare targets assign (sloppy-mode globals for new names)
+  check runCodeEx("let z = 0; for ([z] of [[5], [6]]) { } z;", engine = ekNative).output == "6"
+  check runCodeEx("let k = \"\"; for ([k] in {p: 1}) { } k;", engine = ekNative).output == "p"
+  # loop bindings stay in the loop (outer same-name var untouched)
+  check runCodeEx("let i = 0; for (const [i] of [[5]]) { } i;", engine = ekNative).output == "0"
+  # destructuring null/undefined elements throws
+  expect CarneError:
+    discard runCodeEx("for (const {a} of [undefined]) { }", engine = ekNative)
+  # jit parity for the per-iteration binding path
+  check runCodeEx("let s = 0; for (const [a, b] of [[1, 2], [3, 4]]) { s = s + a + b; } s;",
+    engine = ekNative, jit = true).output == "10"
+
+test "native: assignment destructuring":
+  check runCodeEx("let a = 1, b = 2; [a, b] = [b, a]; a + \",\" + b;",
+    engine = ekNative).output == "2,1"
+  check runCodeEx("let o = {x: 1}; let q = 0; ({x: q} = o); q;",
+    engine = ekNative).output == "1"
+  check runCodeEx("let t = 0; for ([t] = [9]; t < 10; t = t + 1) { } t;",
+    engine = ekNative).output == "10"
+  check runCodeEx("let a = 0, b = 0; [a, b = 5] = [1]; a + b;",
+    engine = ekNative).output == "6"
+  check runCodeEx("let x = 0; [x, x] = [1, 2]; x;", engine = ekNative).output == "2"
+  # bare targets assign to existing bindings (undeclared names stay
+  # block-local, like all bare block-level assignments in this engine)
+  check runCodeEx("let q9 = 0, w9 = 0; [q9, w9] = [1, 2]; q9 + w9;", engine = ekNative).output == "3"
+  # non-iterable sources throw
+  expect CarneError:
+    discard runCodeEx("let a = 0; [a] = 5;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let a = 0; ({a} = undefined);", engine = ekNative)
+
+test "native: Object.hasOwn/fromEntries":
+  check runCodeEx("Object.hasOwn({a: 1}, \"a\");", engine = ekNative).output == "true"
+  check runCodeEx("Object.hasOwn({a: 1}, \"b\");", engine = ekNative).output == "false"
+  check runCodeEx("Object.hasOwn([1], \"0\");", engine = ekNative).output == "true"
+  check runCodeEx("Object.hasOwn([1], \"length\");", engine = ekNative).output == "true"
+  check runCodeEx("Object.hasOwn(\"ab\", \"1\");", engine = ekNative).output == "true"
+  check runCodeEx("Object.hasOwn(null, \"a\");", engine = ekNative).output == "false"
+  check runCodeEx("JSON.stringify(Object.fromEntries([[\"a\", 1], [\"b\", 2]]));",
+    engine = ekNative).output == "{\"a\":1,\"b\":2}"
+  check runCodeEx("JSON.stringify(Object.fromEntries([]));", engine = ekNative).output == "{}"
 
 test "native: Error objects":
   check runCodeEx("let e = new Error(\"bad\"); e[\"message\"];\n",
