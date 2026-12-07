@@ -18,6 +18,7 @@
 #   the flag (then re-enable for true JS `Foo` vs `foo` semantics).
 
 import std/options
+import ./wires
 import pkg/vancode/interpreter/[ast, codegen, chunk, sym, value, vm]
 when defined(vancodeJitNim):
   import pkg/vancode/interpreter/jit/jit

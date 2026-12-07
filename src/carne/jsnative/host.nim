@@ -39,6 +39,7 @@
 # in vancode; meanwhile prefer union-typed or literal-shaped values.
 
 import std/[math, strutils, tables, unicode, random, os, sequtils, algorithm]
+import ./wires
 import pkg/vancode/interpreter/[ast, chunk, codegen, sym, value, vm]
 import pkg/vancode/interpreter/stdlib/[syslib, utils]
 import pkg/vancode/interpreter/jit/[jit_values, compiler_bridge]
@@ -1430,6 +1431,45 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         return nil
   )
 
+  # `patRoot(v)`: destructuring source check for object patterns
+  # (declarations and for-targets): nil throws, like JS. Anything else
+  # passes through. Total except for the throw.
+  script.addProc(module, "patRoot",
+    @[paramDef("v", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId == tyNil:
+          raise newException(CatchableError,
+            "cannot destructure null or undefined")
+        result = args[0]
+      except CatchableError as e:
+        raise e
+  )
+
+  # `patRootArr(v)`: destructuring source check for array patterns:
+  # nil throws, and so does anything but arrays, strings (which
+  # iterate by rune), and parsed JSON arrays. Total except for the
+  # throw (mirrors the catch-pattern guard).
+  script.addProc(module, "patRootArr",
+    @[paramDef("v", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      try:
+        if argc < 1 or args[0] == nil or args[0].typeId == tyNil:
+          raise newException(CatchableError,
+            "cannot destructure null or undefined")
+        let v = args[0]
+        if v.typeId == tyArrayObject and v.objectVal != nil:
+          return v
+        if v.typeId == tyString and v.stringVal != nil:
+          return v
+        if v.typeId == tyJsonStorage and v.jsonVal != nil and
+            v.jsonVal.kind == JArray:
+          return v
+        raise newException(CatchableError, "array pattern is not iterable")
+      except CatchableError as e:
+        raise e
+  )
+
   # `arrCmp(a, i, j, op)`: compare-idiom desugar target (`a[i] <op>
   # `a[j]` in one call; op is 0=`<`, 1=`<=`, 2=`>`, 3=`>=`). Reads use
   # optIdx semantics; the comparison is `cmpValues` (strings
@@ -1597,6 +1637,91 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
             typeId: tyArrayObject, refVal: entry)
       except CatchableError:
         result = initArray(0)
+  )
+
+  script.addProc(module, "objHasOwn",
+    @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      ## `Object.hasOwn(o, k)`: own-key presence. Arrays and strings
+      ## count indices (and `length`, a real own property); anything
+      ## else (including nil) is false.
+      try:
+        if argc < 2 or args[0] == nil or args[1] == nil:
+          return initValue(false)
+        let o = args[0]
+        let (ok, key) = idxToObjectKey(args[1])
+        if not ok:
+          return initValue(false)
+        if o.typeId == tyObjectStorage and o.objectVal != nil:
+          for i, k in o.objectVal.keys.pairs:
+            if k == key and i < o.objectVal.fields.len:
+              return initValue(true)
+          return initValue(false)
+        if o.typeId == tyArrayObject and o.objectVal != nil:
+          if key == "length":
+            return initValue(true)
+          let (okN, n) = idxToArrayPos(args[1])
+          return initValue(okN and n >= 0 and
+            n < o.objectVal.fields.len.int64)
+        if o.typeId == tyString and o.stringVal != nil:
+          if key == "length":
+            return initValue(true)
+          let (okN, n) = idxToArrayPos(args[1])
+          return initValue(okN and n >= 0 and
+            n < o.stringVal[].runeLen().int64)
+        if o.typeId == tyJsonStorage and o.jsonVal != nil:
+          if key == "length" and o.jsonVal.kind == JArray:
+            return initValue(true)
+          for (k, _) in jsonEntries(o.jsonVal):
+            if k == key:
+              return initValue(true)
+          return initValue(false)
+        return initValue(false)
+      except CatchableError:
+        return initValue(false)
+  )
+
+  script.addProc(module, "objFromEntries",
+    @[paramDef("a", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## `Object.fromEntries([[k, v], ...])`: fresh object from pair
+      ## entries (arrays and strings by rune; anything else throws,
+      ## like JS). Missing values bind nil (`[k]` -> `k: undefined`).
+      try:
+        result = initObject(tyObjectStorage, 0)
+        if argc < 1 or args[0] == nil:
+          raise newException(CatchableError,
+            "Object.fromEntries of nil is not iterable")
+        let src = args[0]
+        if src.typeId != tyArrayObject or src.objectVal == nil:
+          raise newException(CatchableError,
+            "Object.fromEntries needs an array of pairs")
+        for f in src.objectVal.fields:
+          let e = f.toValue()
+          var kk, vv: Value
+          if e != nil and e.typeId == tyArrayObject and
+              e.objectVal != nil:
+            kk = if e.objectVal.fields.len > 0:
+              e.objectVal.fields[0].toValue() else: nil
+            vv = if e.objectVal.fields.len > 1:
+              e.objectVal.fields[1].toValue() else: nil
+          elif e != nil and e.typeId == tyString and
+              e.stringVal != nil:
+            let rs = e.stringVal[].toRunes()
+            kk = if rs.len > 0: initValue($rs[0]) else: nil
+            vv = if rs.len > 1: initValue($rs[1]) else: nil
+          else:
+            raise newException(CatchableError,
+              "Object.fromEntries entry is not iterable")
+          let (ok, key) = if kk == nil: (false, "")
+            else: idxToObjectKey(kk)
+          let keyNode =
+            if ok: kk
+            else: initValue(jsToDisplayString(kk))
+          discard optSetWrite(result, keyNode, vv)
+        return result
+      except CatchableError as e:
+        raise e
   )
 
   # --- JSON.parse / JSON.stringify ---

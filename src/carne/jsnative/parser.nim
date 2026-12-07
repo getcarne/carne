@@ -12,10 +12,17 @@
 # Supported (sync only, no modules):
 # - `let|const|var x = expr [, ...]`, `function f(a, b) { ... }`,
 #   `return expr?;`, `break`, `continue`, `do s while (c);`
+#   destructuring declarations `let|const|var {a, ...} = init` /
+#   `let|const|var [a, ...] = init` (initializer required; patterns
+#   share the catch-pattern machinery, defaults/nesting/rest included)
+#   and assignment destructuring `([a, b] = rhs)` / `({a} = rhs)`
+#   (statement and C-init position; completes undefined, unlike JS)
 # - `if (c) s [else s]`, `while (c) s`, `for (init; cond; upd) s`,
-#   `for (x of arr)` / `for await (x of arr)`, `for (k in obj)`,
-#   `switch (d)` (fallthrough, stacked cases, mid-switch default),
-#   `{ stmts }`
+#   `for (x of arr)` / `for await (x of arr)` / `for (k in obj)`,
+#   with `var`/`let`/`const` plain or destructured targets
+#   (`for (const [k, v] of ...)` works, incl. `Object.entries` loops;
+#   bare targets assign), `switch (d)` (fallthrough, stacked cases,
+#   mid-switch default), `{ stmts }`
 # - arrows: `x => e`, `(a, b) => e`, `(a, b) => { ... }`, IIFE
 #   `(() => e)()`; statement `let f = (...) => ...` and
 #   `let f = function ...` become named procs
@@ -44,8 +51,9 @@
 #   (all rune-based, matching `s[i]` indexing). `slice` / `indexOf` /
 #   `lastIndexOf` / `includes` / `at` / `concat` dispatch on the
 #   runtime receiver type, so they work on arrays and strings alike.
-# - `Object.assign` (string sources spread indices, like JS), `void e`
-#   (yields undefined), `delete o.k` / `delete o[k]` (nil holes for
+# - `Object.assign` (string sources spread indices, like JS),
+#   `Object.hasOwn`, `Object.fromEntries`, `Object.keys/values/entries`,
+#   `void e` (yields undefined), `delete o.k` / `delete o[k]` (nil holes for
 #   arrays), `new F(...)` as a plain call, `{...a, b}` object spread
 #   (via `objAssign`, nil-safe) and `{[k]: v}` computed keys (via
 #   `objPut`), both folding left in evaluation order; methods
@@ -95,10 +103,14 @@
 # a side-effectful LHS twice, member compound assignment evaluates the
 # receiver twice, `??` may not mix with `&&`/`||` in real JS (accepted
 # here), destructuring defaults apply to null as well as undefined
-# (nil conflation), `for await` desugars to sync, regex literals lex
-# as division.
+# (nil conflation), bare assignment destructuring completes undefined
+# (JS: the right-hand value), bare patterns only assign to existing
+# bindings (undeclared names stay block-local, like all bare
+# block-level assignments), `for await` desugars to sync, regex
+# literals lex as division.
 
 import std/[strutils, tables, unicode]
+import ./wires
 import pkg/vancode/interpreter/ast
 
 type
@@ -698,6 +710,34 @@ proc letDecl(name, val: Node): Node =
   ast.newTree(nkLet, ast.newTree(nkBlock,
     ast.newTree(nkIdentDefs, name, ast.newEmpty(), val)))
 
+type PatBind = enum
+  pbLet, pbConst, pbVar, pbAssign
+  ## How pattern-bound names materialize: a declaration of the given
+  ## kind, or a plain assignment in assign mode (bare for-targets and
+  ## assignment patterns reuse the enclosing scope; nested temps are
+  ## still declared).
+
+proc bindNode(mode: PatBind, name, val: Node): Node =
+  ## One bound name as a statement: declaration or assignment.
+  if mode == pbAssign:
+    return ast.newTree(nkInfix, ast.newIdent("="), name, val)
+  let kind = case mode
+    of pbConst: nkConst
+    of pbVar: nkVar
+    else: nkLet
+  ast.newTree(kind, ast.newTree(nkBlock,
+    ast.newTree(nkIdentDefs, name, ast.newEmpty(), val)))
+
+# forward decls (patterns are parsed by for/var/assign sites above
+# the definitions below)
+proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
+  pos: Tok, mode: PatBind)
+proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
+  pos: Tok, mode: PatBind)
+proc patNilGuard(src: Node, pos: Tok): Node
+proc patArrGuard(src: Node, pos: Tok): Node
+proc recordPatNames(p: var Parser, stmts: seq[Node])
+
 proc fixSwitchStmt(n: Node, doneIdent: Node, inLoop: bool): Node =
   ## Rewrite switch-body `break` to `done = true` (the switch's own
   ## break). With an enclosing loop, `continue` becomes
@@ -1081,6 +1121,7 @@ proc isPureHostCall(name: string): bool =
       "number", "boolean", "isnan", "isfinite", "jsisarray",
       "jslenof", "seq2", "optget", "optidx", "optset", "sysgetfield",
       "objput", "arrspread", "arrtail", "objrest", "jsinstanceof",
+      "patroot", "patrootarr", "objhasown", "objfromentries",
       "+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=",
       ">", ">=", "and", "or":
     true
@@ -2156,11 +2197,16 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         raise err(f, "only `Array.isArray` is supported in the native " &
           "engine (run without --native to use JavaScriptCore)")
       elif result.kind == nkIdent and result.ident == "Object" and
-          f.s in ["keys", "values", "entries", "assign"]:
+          f.s in ["keys", "values", "entries", "assign", "hasOwn"]:
         result = ast.newIdent("obj" & f.s.capitalizeAscii())
+      elif result.kind == nkIdent and result.ident == "Object" and
+          f.s == "fromEntries":
+        # `capitalizeAscii` would give `objFromentries`
+        result = ast.newIdent("objFromEntries")
       elif result.kind == nkIdent and result.ident == "Object":
-        raise err(f, "only `Object.keys/values/entries/assign` are " &
-          "supported in the native engine (run without --native to use JavaScriptCore)")
+        raise err(f, "only `Object.keys/values/entries/assign/hasOwn/" &
+          "fromEntries` are supported in the native engine " &
+          "(run without --native to use JavaScriptCore)")
       elif result.kind == nkIdent and result.ident == "JSON" and
           f.s in ["parse", "stringify"]:
         result = ast.newIdent("json" & f.s.capitalizeAscii())
@@ -2429,14 +2475,13 @@ proc forHeaderKind(p: var Parser): char =
   p.ahead = saveAhead
   r
 
-proc desugarForOf(p: var Parser, targetKind: NodeKind, target: Node,
-    iterable, body: Node): Node =
-  ## `for ([var|let|const] x of arr) body` (and bare `for (x of arr)`)
-  ## desugared to an indexed `while` over `len(arr)`. Arrays only;
-  ## `for-in` and destructuring targets are rejected by the caller.
-  let arrTmp = p.freshTmp("arr")
-  let idxTmp = p.freshTmp("i")
-  let idxAccess = ast.newTree(nkBracket, arrTmp, idxTmp)
+proc forOfLoop(p: var Parser, arrTmp, idxTmp, iterable: Node,
+    prefix: seq[Node], body: Node): Node =
+  ## Shared for-of/for-in loop shell: `let arrTmp = iterable`,
+  ## `let idxTmp = 0`, `while (idxTmp < len(arrTmp)) { prefix; body;
+  ## idxTmp++ }` with `continue` running the increment first (else the
+  ## loop hangs). `prefix` runs per iteration before the body: the
+  ## target store for plain idents, pattern bindings for patterns.
   let idxInc = ast.newTree(nkInfix, ast.newIdent("="), idxTmp,
     ast.newTree(nkInfix, ast.newIdent("+"), idxTmp, ast.newIntLit(1)))
   # `continue` runs the index increment first (else the loop hangs).
@@ -2444,13 +2489,8 @@ proc desugarForOf(p: var Parser, targetKind: NodeKind, target: Node,
   contRepl.add(idxInc)
   contRepl.add(ast.newTree(nkContinue))
   var loopBody = ast.newTree(nkBlock)
-  if targetKind == nkEmpty:
-    # bare identifier: assignment (undeclared names implicitly declare
-    # an `any` variable in gradual mode, matching sloppy JS)
-    loopBody.add(ast.newTree(nkInfix, ast.newIdent("="), target, idxAccess))
-  else:
-    loopBody.add(ast.newTree(targetKind, ast.newTree(nkBlock,
-      ast.newTree(nkIdentDefs, target, ast.newEmpty(), idxAccess))))
+  for s in prefix:
+    loopBody.add(s)
   for s in body:
     loopBody.add(fixContinues(s, contRepl))
   loopBody.add(idxInc)
@@ -2465,6 +2505,62 @@ proc desugarForOf(p: var Parser, targetKind: NodeKind, target: Node,
   result.add(ast.newTree(nkLet, ast.newTree(nkBlock,
     ast.newTree(nkIdentDefs, idxTmp, ast.newEmpty(), ast.newIntLit(0)))))
   result.add(whileN)
+
+proc desugarForOf(p: var Parser, targetKind: NodeKind, target: Node,
+    iterable, body: Node): Node =
+  ## `for ([var|let|const] x of arr) body` (and bare `for (x of arr)`)
+  ## desugared to an indexed `while` over `len(arr)`. Arrays only;
+  ## patterns go through `forOfLoop` with a binding prefix instead
+  ## (see the for-statement cases below).
+  let arrTmp = p.freshTmp("arr")
+  let idxTmp = p.freshTmp("i")
+  let idxAccess = ast.newTree(nkBracket, arrTmp, idxTmp)
+  var prefix: seq[Node] = @[]
+  if targetKind == nkEmpty:
+    # bare identifier: assignment (undeclared names implicitly declare
+    # an `any` variable in gradual mode, matching sloppy JS)
+    prefix.add(ast.newTree(nkInfix, ast.newIdent("="), target, idxAccess))
+  else:
+    prefix.add(ast.newTree(targetKind, ast.newTree(nkBlock,
+      ast.newTree(nkIdentDefs, target, ast.newEmpty(), idxAccess))))
+  p.forOfLoop(arrTmp, idxTmp, iterable, prefix, body)
+
+proc forPatPrefix(p: var Parser, declKind: NodeKind):
+    tuple[arrTmp, idxTmp: Node, prefix: seq[Node]] =
+  ## Parse a destructuring for-target (`{..}`/`[..]` after the optional
+  ## declaration keyword; opener not yet consumed) into per-iteration
+  ## binding statements over the current element. The declaration kind
+  ## selects the binding mode (bare targets assign); the element check
+  ## (`patRoot`/`patRootArr`) throws on null/undefined (and
+  ## non-iterables for arrays), like JS. Callers then parse the
+  ## `of`/`in` keyword, the iterable, and the body.
+  let isObj = p.atPunct("{")
+  let popen = p.next()
+  let arrTmp = p.freshTmp("arr")
+  let idxTmp = p.freshTmp("i")
+  let src = ast.newTree(nkBracket, arrTmp, idxTmp)
+  var bindings: seq[Node] = @[]
+  let mode = case declKind
+    of nkConst: pbConst
+    of nkVar: pbVar
+    of nkEmpty: pbAssign
+    else: pbLet
+  if isObj:
+    p.parseObjPat(src, bindings, popen, mode)
+    p.expectPunct("}")
+  else:
+    p.parseArrPat(src, bindings, popen, mode)
+    p.expectPunct("]")
+  var prefix: seq[Node] = @[]
+  let elemTmp = p.freshTmp("elt")
+  let elemId = ast.newIdent(elemTmp.ident, popen.ln, popen.col)
+  let check = if isObj: "patRoot" else: "patRootArr"
+  prefix.add(bindNode(pbLet, elemId,
+    ast.newTree(nkCall, ast.newIdent(check), src)))
+  for b in bindings: prefix.add(b)
+  if declKind != nkEmpty:
+    p.recordPatNames(prefix)
+  (arrTmp, idxTmp, prefix)
 
 proc fixContinues(n: Node, repl: Node): Node =
   ## Replace loop-targeting `continue` nodes with `repl`. Used by the
@@ -2638,8 +2734,27 @@ proc parseBlock(p: var Parser): Node =
     p.drainStmt(result, p.parseStmt())
   p.expectPunct("}")
 
+proc recordPatNames(p: var Parser, stmts: seq[Node]) =
+  ## Mark pattern-bound names statically-unknown (safe direction:
+  ## forces host dispatch instead of borrowing a stale precise type).
+  ## Covers declarations (IdentDefs) and assignments (bare `=`); guard
+  ## `if`s hold no bindings and are skipped.
+  for s in stmts:
+    if s.kind in {nkLet, nkConst, nkVar} and s.len > 0 and
+        s[0].kind == nkBlock:
+      for d in s[0]:
+        if d.kind == nkIdentDefs and d.len > 0 and
+            d[0].kind == nkIdent:
+          p.recordTy(d[0].ident, jtUnknown)
+    elif s.kind == nkInfix and s.len >= 3 and
+        s[0].kind == nkIdent and s[0].ident == "=" and
+        s[1].kind == nkIdent:
+      p.recordTy(s[1].ident, jtUnknown)
+
 proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
-  ## `let|const|var a [= init] [, ...]`. An arrow or `function`
+  ## `let|const|var a [= init] [, ...]`, destructuring
+  ## `let|const|var {a, ...} = init` / `let|const|var [a, ...] = init`
+  ## (initializer required, like JS), or a mix. An arrow or `function`
   ## initializer makes the name a proc declaration instead of a variable
   ## (`let f = () => ...` becomes `function f() ...`; the name cannot be
   ## reassigned afterwards).
@@ -2651,34 +2766,70 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
       outStmts.add(ast.newTree(kind, letBlk))
       letBlk = ast.newTree(nkBlock)
       hasLet = false
+  let mode = case kind
+    of nkConst: pbConst
+    of nkVar: pbVar
+    else: pbLet
   while true:
-    let t = p.next()
-    if t.kind != tkIdent:
-      raise err(t, "expected identifier in variable declaration")
-    let nameNode = ast.newIdent(t.s, t.ln, t.col)
-    if p.peek().kind == tkOp and p.peek().s == "=":
-      discard p.next()
-      if p.peek().kind == tkFunction:
-        # `let f = function...` names the proc directly (same shape as
-        # the arrow path; the name cannot be reassigned afterwards)
-        discard p.next()
-        flushLet()
-        outStmts.add(p.parseFunctionDecl(nameNode))
-      elif p.isArrowAhead():
-        flushLet()
-        outStmts.add(p.parseArrow(nameNode))
+    if p.atPunct("{") or p.atPunct("["):
+      # destructuring declaration: bind the init value to a temp
+      # (checked by patRoot/patRootArr, which throw on
+      # null/undefined like JS), then unwrap the pattern bindings
+      # into this declarator list. Everything merges into one
+      # `let|const|var` statement, so bound names stay visible in
+      # the enclosing scope (no wrapper block to hide them).
+      let isObj = p.atPunct("{")
+      let popen = p.next()
+      let tmp = p.freshTmp("dst")
+      let tmpId = ast.newIdent(tmp.ident, popen.ln, popen.col)
+      var bindings: seq[Node] = @[]
+      if isObj:
+        p.parseObjPat(tmpId, bindings, popen, mode)
+        p.expectPunct("}")
       else:
-        let init = p.parseExpr()
-        p.recordTy(t.s, p.inferTy(init))
-        letBlk.add(ast.newTree(nkIdentDefs, nameNode, ast.newEmpty(),
-          init))
-        hasLet = true
-    else:
-      # bare `let x;` is `any` (JS undefined) in gradual mode.
-      p.recordTy(t.s, jtUnknown)
-      letBlk.add(ast.newTree(nkIdentDefs, nameNode, ast.newEmpty(),
-        ast.newEmpty()))
+        p.parseArrPat(tmpId, bindings, popen, mode)
+        p.expectPunct("]")
+      if p.peek().kind != tkOp or p.peek().s != "=":
+        raise err(p.peek(), "expected '=' after destructuring pattern " &
+          "(patterns need an initializer in the native engine)")
+      discard p.next()
+      let init = p.parseExpr()
+      let check = if isObj: "patRoot" else: "patRootArr"
+      letBlk.add(ast.newTree(nkIdentDefs, tmpId, ast.newEmpty(),
+        ast.newTree(nkCall, ast.newIdent(check), init)))
+      p.recordPatNames(bindings)
+      for b in bindings:
+        for d in b[0]:
+          letBlk.add(d)
       hasLet = true
+    else:
+      let t = p.next()
+      if t.kind != tkIdent:
+        raise err(t, "expected identifier in variable declaration")
+      let nameNode = ast.newIdent(t.s, t.ln, t.col)
+      if p.peek().kind == tkOp and p.peek().s == "=":
+        discard p.next()
+        if p.peek().kind == tkFunction:
+          # `let f = function...` names the proc directly (same shape as
+          # the arrow path; the name cannot be reassigned afterwards)
+          discard p.next()
+          flushLet()
+          outStmts.add(p.parseFunctionDecl(nameNode))
+        elif p.isArrowAhead():
+          flushLet()
+          outStmts.add(p.parseArrow(nameNode))
+        else:
+          let init = p.parseExpr()
+          p.recordTy(t.s, p.inferTy(init))
+          letBlk.add(ast.newTree(nkIdentDefs, nameNode, ast.newEmpty(),
+            init))
+          hasLet = true
+      else:
+        # bare `let x;` is `any` (JS undefined) in gradual mode.
+        p.recordTy(t.s, jtUnknown)
+        letBlk.add(ast.newTree(nkIdentDefs, nameNode, ast.newEmpty(),
+          ast.newEmpty()))
+        hasLet = true
     if p.peek().kind == tkPunct and p.peek().s == ",":
       discard p.next()
     else: break
@@ -2689,13 +2840,13 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
   result = ast.newTree(nkBlock)
   for s in outStmts: result.add(s)
 
-proc catchRead(src, key: Node): Node =
+proc patRead(src, key: Node): Node =
   ## Dynamic property read for catch bindings (`optIdx`: nil-safe and
   ## correct for any shape — plain dots see stale slots when the static
   ## shape was declared without the key).
   ast.newTree(nkCall, ast.newIdent("optIdx"), src, key)
 
-proc catchThrow(msg: string, pos: Tok): Node =
+proc patThrow(msg: string, pos: Tok): Node =
   ## `throw new TypeError(msg)` statement for binding guards.
   let te = ast.newTree(nkThrow, ast.newTree(nkCall,
     ast.newIdent("TypeError"), ast.newStringLit(msg)))
@@ -2703,14 +2854,17 @@ proc catchThrow(msg: string, pos: Tok): Node =
   te.col = pos.col
   te
 
-proc catchNilGuard(src: Node, pos: Tok): Node =
+proc patNilGuard(src: Node, pos: Tok): Node =
   ## `if (src == nil) throw`: destructuring null/undefined throws, like JS.
+  ## `jsEq` host dispatch, like the parser's own `dynOp` emits for
+  ## statically-unknown operands (raw `==` risks the int-family
+  ## substitution gap).
   ast.newTree(nkIf,
-    ast.newTree(nkInfix, ast.newIdent("=="), src, ast.newNil()),
-    ast.newTree(nkBlock, catchThrow(
+    ast.newTree(nkCall, ast.newIdent("jsEq"), src, ast.newNil()),
+    ast.newTree(nkBlock, patThrow(
       "cannot destructure null or undefined", pos)))
 
-proc catchArrGuard(src: Node, pos: Tok): Node =
+proc patArrGuard(src: Node, pos: Tok): Node =
   ## Array patterns only bind arrays and strings (strings iterate by
   ## rune); anything else throws, like JS. `or` over two total calls.
   ast.newTree(nkIf,
@@ -2720,10 +2874,10 @@ proc catchArrGuard(src: Node, pos: Tok): Node =
         ast.newTree(nkCall, ast.newIdent("jsTypeof"), src),
         ast.newStringLit("string"))),
     ast.newTree(nkBlock),
-    ast.newTree(nkBlock, catchThrow(
+    ast.newTree(nkBlock, patThrow(
       "array pattern is not iterable", pos)))
 
-proc catchDefault(p: var Parser): Node =
+proc patDefault(p: var Parser): Node =
   ## Optional `= expr` default after a pattern element (exact `=`;
   ## `==`/`+=` belong to the enclosing expression).
   if p.peek().kind == tkOp and p.peek().s == "=":
@@ -2731,22 +2885,20 @@ proc catchDefault(p: var Parser): Node =
     return p.parseExpr()
   nil
 
-proc catchBindName(p: var Parser, stmts: var seq[Node], name: Tok,
-    read, dflt: Node) =
-  ## `let name = read` (or `read ?? dflt`). Reads are pure `optIdx`
-  ## calls, so the coalesce double-evaluation is safe.
+proc patBindName(p: var Parser, mode: PatBind, stmts: var seq[Node],
+    name: Tok, read, dflt: Node) =
+  ## `let name = read` (or `read ?? dflt`; assignment in assign mode).
+  ## Reads are pure `optIdx` calls, so the coalesce double-evaluation
+  ## is safe.
   let nm = ast.newIdent(name.s, name.ln, name.col)
   if dflt == nil:
-    stmts.add(letDecl(nm, read))
+    stmts.add(bindNode(mode, nm, read))
   else:
-    stmts.add(letDecl(nm, desugarCoalesce(read, dflt)))
+    stmts.add(bindNode(mode, nm, desugarCoalesce(read, dflt)))
 
-proc parseCatchArrPat(p: var Parser, src: Node, stmts: var seq[Node],
-  pos: Tok)
-
-proc parseCatchObjPat(p: var Parser, src: Node, stmts: var seq[Node],
-    pos: Tok) =
-  ## `{...}` catch-pattern body (opener consumed): `a`, `b: c`,
+proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
+    pos: Tok, mode: PatBind) =
+  ## `{...}` pattern body (opener consumed): `a`, `b: c`,
   ## `b: <nested>`, `"s": v`, `[k]: v`, `= dflt` defaults, and one
   ## trailing `...rest`. Dynamic key exprs evaluate twice when rest is
   ## present (read + skip list; documented caveat, same class as `??`).
@@ -2756,15 +2908,15 @@ proc parseCatchObjPat(p: var Parser, src: Node, stmts: var seq[Node],
     if p.atPunct("}"):
       break
     if restSeen:
-      raise err(p.peek(), "rest element must be last in a catch pattern")
+      raise err(p.peek(), "rest element must be last in a pattern")
     if p.peek().kind == tkOp and p.peek().s == "...":
       discard p.next()
       let rt = p.next()
       if rt.kind != tkIdent:
-        raise err(rt, "expected identifier after '...' in catch pattern")
+        raise err(rt, "expected identifier after '...' in pattern")
       let kl = ast.newTree(nkArray)
       for k in keys: kl.add(k)
-      stmts.add(letDecl(ast.newIdent(rt.s, rt.ln, rt.col),
+      stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col),
         ast.newTree(nkCall, ast.newIdent("objRest"), src, kl)))
       restSeen = true
       if p.atPunct(","):
@@ -2782,7 +2934,7 @@ proc parseCatchObjPat(p: var Parser, src: Node, stmts: var seq[Node],
       keyNode = p.parseExpr()
       p.expectPunct("]")
     else:
-      raise err(kt, "expected property name in catch pattern")
+      raise err(kt, "expected property name in pattern")
     keys.add(keyNode)
     if p.atPunct(":"):
       discard p.next()
@@ -2791,51 +2943,51 @@ proc parseCatchObjPat(p: var Parser, src: Node, stmts: var seq[Node],
         let nt = p.freshTmp("dst")
         let ntId = ast.newIdent(nt.ident, kt.ln, kt.col)
         var sub: seq[Node] = @[]
-        p.parseCatchObjPat(ntId, sub, kt)
+        p.parseObjPat(ntId, sub, kt, mode)
         p.expectPunct("}")
-        let dflt = p.catchDefault()
-        let bound = catchRead(src, keyNode)
+        let dflt = p.patDefault()
+        let bound = patRead(src, keyNode)
         if dflt == nil:
-          stmts.add(letDecl(ntId, bound))
+          stmts.add(bindNode(pbLet, ntId, bound))
         else:
-          stmts.add(letDecl(ntId, desugarCoalesce(bound, dflt)))
+          stmts.add(bindNode(pbLet, ntId, desugarCoalesce(bound, dflt)))
         for s in sub: stmts.add(s)
       elif p.atPunct("["):
         discard p.next()
         let nt = p.freshTmp("dst")
         let ntId = ast.newIdent(nt.ident, kt.ln, kt.col)
         var sub: seq[Node] = @[]
-        p.parseCatchArrPat(ntId, sub, kt)
+        p.parseArrPat(ntId, sub, kt, mode)
         p.expectPunct("]")
-        let dflt = p.catchDefault()
-        let bound = catchRead(src, keyNode)
+        let dflt = p.patDefault()
+        let bound = patRead(src, keyNode)
         if dflt == nil:
-          stmts.add(letDecl(ntId, bound))
+          stmts.add(bindNode(pbLet, ntId, bound))
         else:
-          stmts.add(letDecl(ntId, desugarCoalesce(bound, dflt)))
+          stmts.add(bindNode(pbLet, ntId, desugarCoalesce(bound, dflt)))
         for s in sub: stmts.add(s)
       else:
         let vt = p.next()
         if vt.kind != tkIdent:
           raise err(vt, "expected identifier or pattern after ':' " &
-            "in catch pattern")
-        p.catchBindName(stmts, vt, catchRead(src, keyNode),
-          p.catchDefault())
+            "in pattern")
+        p.patBindName(mode, stmts, vt, patRead(src, keyNode),
+          p.patDefault())
     else:
       # shorthand `{a}` or `{a = dflt}` (idents only, like JS)
       if kt.kind != tkIdent:
         raise err(kt, "shorthand properties must be identifiers " &
-          "in catch patterns")
-      p.catchBindName(stmts, kt, catchRead(src, keyNode),
-        p.catchDefault())
+          "in patterns")
+      p.patBindName(mode, stmts, kt, patRead(src, keyNode),
+        p.patDefault())
     if p.atPunct(","):
       discard p.next()
       continue
     break
 
-proc parseCatchArrPat(p: var Parser, src: Node, stmts: var seq[Node],
-    pos: Tok) =
-  ## `[...]` catch-pattern body (opener consumed): idents, nested
+proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
+    pos: Tok, mode: PatBind) =
+  ## `[...]` pattern body (opener consumed): idents, nested
   ## patterns, defaults, elisions, and one trailing `...rest`.
   var idx = 0
   var restSeen = false
@@ -2843,7 +2995,7 @@ proc parseCatchArrPat(p: var Parser, src: Node, stmts: var seq[Node],
     if p.atPunct("]"):
       break
     if restSeen:
-      raise err(p.peek(), "rest element must be last in a catch pattern")
+      raise err(p.peek(), "rest element must be last in a pattern")
     if p.atPunct(","):
       # elision: skip one slot
       discard p.next()
@@ -2853,52 +3005,113 @@ proc parseCatchArrPat(p: var Parser, src: Node, stmts: var seq[Node],
       discard p.next()
       let rt = p.next()
       if rt.kind != tkIdent:
-        raise err(rt, "expected identifier after '...' in catch pattern")
-      stmts.add(letDecl(ast.newIdent(rt.s, rt.ln, rt.col),
+        raise err(rt, "expected identifier after '...' in pattern")
+      stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col),
         ast.newTree(nkCall, ast.newIdent("arrTail"), src,
           ast.newIntLit(idx.int64))))
       restSeen = true
       if p.atPunct(","):
         discard p.next()
       continue
-    let read = catchRead(src, ast.newIntLit(idx.int64))
+    let read = patRead(src, ast.newIntLit(idx.int64))
     if p.atPunct("{"):
       discard p.next()
       let nt = p.freshTmp("dst")
       let ntId = ast.newIdent(nt.ident, pos.ln, pos.col)
       var sub: seq[Node] = @[]
-      p.parseCatchObjPat(ntId, sub, pos)
+      p.parseObjPat(ntId, sub, pos, mode)
       p.expectPunct("}")
-      let dflt = p.catchDefault()
+      let dflt = p.patDefault()
       if dflt == nil:
-        stmts.add(letDecl(ntId, read))
+        stmts.add(bindNode(pbLet, ntId, read))
       else:
-        stmts.add(letDecl(ntId, desugarCoalesce(read, dflt)))
+        stmts.add(bindNode(pbLet, ntId, desugarCoalesce(read, dflt)))
       for s in sub: stmts.add(s)
     elif p.atPunct("["):
       discard p.next()
       let nt = p.freshTmp("dst")
       let ntId = ast.newIdent(nt.ident, pos.ln, pos.col)
       var sub: seq[Node] = @[]
-      p.parseCatchArrPat(ntId, sub, pos)
+      p.parseArrPat(ntId, sub, pos, mode)
       p.expectPunct("]")
-      let dflt = p.catchDefault()
+      let dflt = p.patDefault()
       if dflt == nil:
-        stmts.add(letDecl(ntId, read))
+        stmts.add(bindNode(pbLet, ntId, read))
       else:
-        stmts.add(letDecl(ntId, desugarCoalesce(read, dflt)))
+        stmts.add(bindNode(pbLet, ntId, desugarCoalesce(read, dflt)))
       for s in sub: stmts.add(s)
     else:
       let et = p.next()
       if et.kind != tkIdent:
-        raise err(et, "expected identifier or pattern in catch " &
-          "array pattern")
-      p.catchBindName(stmts, et, read, p.catchDefault())
+        raise err(et, "expected identifier or pattern in array pattern")
+      p.patBindName(mode, stmts, et, read, p.patDefault())
     inc idx
     if p.atPunct(","):
       discard p.next()
       continue
     break
+
+proc tryParsePatAssign(p: var Parser): Node =
+  ## Attempt `PATTERN = rhs` (optionally paren-wrapped) as an assignment
+  ## destructuring statement. Returns nil with the parser state restored
+  ## when the input is not a pattern assignment, so statement position
+  ## keeps literal readings (`([a, b])` stays an array). The assigned
+  ## value is the (checked) rhs, like JS.
+  let savePos = p.pos
+  let saveLn = p.ln
+  let saveCol = p.col
+  let saveAhead = @(p.ahead)
+  let saveTy = p.tyEnv
+  let saveTmp = p.tmpSeq
+  let saveHoists = p.hoists
+  let saveArrows = p.bareArrows
+  template fail(): Node =
+    p.pos = savePos
+    p.ln = saveLn
+    p.col = saveCol
+    p.ahead = saveAhead
+    p.tyEnv = saveTy
+    p.tmpSeq = saveTmp
+    p.hoists = saveHoists
+    p.bareArrows = saveArrows
+    nil
+  try:
+    var paren = false
+    if p.atPunct("("):
+      paren = true
+      discard p.next()
+    if not (p.atPunct("{") or p.atPunct("[")):
+      return fail()
+    let isObj = p.atPunct("{")
+    let popen = p.next()
+    let tmp = p.freshTmp("dst")
+    let tmpId = proc(ln, col: int): Node = ast.newIdent(tmp.ident, ln, col)
+    var bindings: seq[Node] = @[]
+    if isObj:
+      p.parseObjPat(tmpId(popen.ln, popen.col), bindings, popen, pbAssign)
+    else:
+      p.parseArrPat(tmpId(popen.ln, popen.col), bindings, popen, pbAssign)
+    p.expectPunct(if isObj: "}" else: "]")
+    if p.peek().kind != tkOp or p.peek().s != "=":
+      return fail()
+    discard p.next()
+    let rhs = p.parseExpr()
+    if paren:
+      p.expectPunct(")")
+    p.recordPatNames(bindings)
+    var blk = ast.newTree(nkBlock)
+    let check = if isObj: "patRoot" else: "patRootArr"
+    blk.add(bindNode(pbLet, tmpId(popen.ln, popen.col),
+      ast.newTree(nkCall, ast.newIdent(check), rhs)))
+    for b in bindings: blk.add(b)
+    # NOTE: no trailing tmp read — a trailing ident read of a
+    # call-initialized temp skips the file-mode discard upstream
+    # (pre-existing quirk, verified with hand-written equivalents),
+    # leaking the value as the run's completion. The block completes
+    # with the last binding instead.
+    return blk
+  except JsParseError:
+    return fail()
 
 proc parseStmt(p: var Parser): Node =
   # `async function` desugars to sync (no suspension yet)
@@ -3038,10 +3251,23 @@ proc parseStmt(p: var Parser): Node =
           of tkLet: nkLet
           of tkConst: nkConst
           else: nkVar
+      if p.atPunct("{") or p.atPunct("["):
+        # destructuring target: bind the pattern per element
+        let (arrTmp, idxTmp, prefix) = p.forPatPrefix(declKind)
+        let oft = p.next()
+        if oft.kind != tkOf:
+          raise err(oft, "expected 'of' in for-of loop")
+        let iter = p.parseExpr()
+        p.expectPunct(")")
+        inc p.loopDepth
+        let body =
+          if p.atPunct("{"): p.parseBlock()
+          else: ast.newTree(nkBlock, p.parseStmt())
+        dec p.loopDepth
+        return p.forOfLoop(arrTmp, idxTmp, iter, prefix, body)
       let tt = p.next()
       if tt.kind != tkIdent:
-        raise err(tt, "for-of loop variables must be plain identifiers " &
-          "(destructuring is not yet supported in the native engine)")
+        raise err(tt, "for-of loop variables must be plain identifiers")
       let oft = p.next()
       if oft.kind != tkOf:
         raise err(oft, "expected 'of' in for-of loop")
@@ -3067,10 +3293,27 @@ proc parseStmt(p: var Parser): Node =
           of tkLet: nkLet
           of tkConst: nkConst
           else: nkVar
+      if p.atPunct("{") or p.atPunct("["):
+        # destructuring target: bind the pattern per key
+        let (arrTmp, idxTmp, prefix) = p.forPatPrefix(declKind)
+        let intok = p.next()
+        if intok.kind != tkIn:
+          raise err(intok, "expected 'in' in for-in loop")
+        if isAwait:
+          raise err(t, "'for await' is only valid with 'of' in the native engine")
+        let recv = p.parseExpr()
+        p.expectPunct(")")
+        inc p.loopDepth
+        let ibody =
+          if p.atPunct("{"): p.parseBlock()
+          else: ast.newTree(nkBlock, p.parseStmt())
+        dec p.loopDepth
+        return p.forOfLoop(arrTmp, idxTmp,
+          ast.newTree(nkCall, ast.newIdent("objKeys"), recv), prefix,
+          ibody)
       let tt = p.next()
       if tt.kind != tkIdent:
-        raise err(tt, "for-in loop variables must be plain identifiers " &
-          "(destructuring is not yet supported in the native engine)")
+        raise err(tt, "for-in loop variables must be plain identifiers")
       let intok = p.next()
       if intok.kind != tkIn:
         raise err(intok, "expected 'in' in for-in loop")
@@ -3107,7 +3350,8 @@ proc parseStmt(p: var Parser): Node =
           # parseVarDecl's optSemi eats the header `;`, so continue
           # directly to the condition.
         else:
-          let e = p.parseExpr()
+          let pa = p.tryParsePatAssign()
+          let e = if pa != nil: pa else: p.parseExpr()
           # bare `for (;;)` has empty init: handled above via atPunct(";")
           initN = e
           p.expectPunct(";")
@@ -3169,6 +3413,10 @@ proc parseStmt(p: var Parser): Node =
       discard p.next()
       return ast.newTree(nkDiscard, ast.newEmpty())
     else:
+      let pa = p.tryParsePatAssign()
+      if pa != nil:
+        p.optSemi()
+        return pa
       let e = p.parseExpr()
       p.optSemi()
       return e
@@ -3288,10 +3536,10 @@ proc parseStmt(p: var Parser): Node =
           param = tmpId
           var bindings: seq[Node] = @[]
           if isObj:
-            p.parseCatchObjPat(tmpId, bindings, tk)
+            p.parseObjPat(tmpId, bindings, tk, pbLet)
             p.expectPunct("}")
           else:
-            p.parseCatchArrPat(tmpId, bindings, tk)
+            p.parseArrPat(tmpId, bindings, tk, pbLet)
             p.expectPunct("]")
           p.expectPunct(")")
           if not p.atPunct("{"):
@@ -3304,9 +3552,9 @@ proc parseStmt(p: var Parser): Node =
               "(assign it to a name with `let f = ... => ...` or call it immediately)")
           p.bareArrows.clear()
           for h in p.flushHoists(): newBody.add(h)
-          newBody.add(catchNilGuard(tmpId, tk))
+          newBody.add(patNilGuard(tmpId, tk))
           if not isObj:
-            newBody.add(catchArrGuard(tmpId, tk))
+            newBody.add(patArrGuard(tmpId, tk))
           for b in bindings: newBody.add(b)
           for s in catchBody: newBody.add(s)
           catchBody = newBody
@@ -3351,6 +3599,10 @@ proc parseStmt(p: var Parser): Node =
         "(switch statements are not yet supported in the native engine)")
     raise err(kt, unsupportedMsg("'" & kt.s & "'"))
   else:
+    let pa = p.tryParsePatAssign()
+    if pa != nil:
+      p.optSemi()
+      return pa
     let e = p.parseExpr()
     p.optSemi()
     return e
