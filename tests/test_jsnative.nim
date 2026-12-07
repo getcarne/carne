@@ -940,6 +940,27 @@ test "native: jsNeg stays exact":
   check runCodeEx("function f(x) { return -x; } f(null);",
     engine = ekNative, jit = true).output == "NaN"
 
+test "native: unguarded lanes fail open on tagged operands":
+  # A global read (unkisted) yields a *tagged* Value for floats, so an
+  # unguarded lane would read a ring index as float bits. The walk's
+  # backward scan must refuse it and recompile the trace guarded —
+  # this is the exact soundness probe for D2b unguarded lanes.
+  # (The user call blocks hoisting, keeping `s` table-backed.)
+  check runCodeEx("var s = 0; function bump(v) { return v; } for (var i = 0; i < 500; i++) { s = s + bump(0.5); } s;",
+    engine = ekNative, jit = true).output == "250"
+  # Chained float adds with a tagged-capable middle term: the add lane
+  # is transparent to the scan, so its operands get validated too.
+  check runCodeEx("var s = 10; function id(v) { return v; } for (var i = 0; i < 100; i++) { s = s + id(0.25) + 0.5; } s;",
+    engine = ekNative, jit = true).output == "85"
+  # Mixed int/float loop-carried local (session-2's hazard shape): the
+  # guard or the scan must keep this exact. Compared against a float
+  # literal on purpose — an INT-literal comparison bakes a typed int op
+  # at parse time and then reads `intVal` on the flipped float (a
+  # pre-existing front-end gap, same family as the `x = x ± 1` IncL
+  # peephole; unrelated to the JIT paths under test here).
+  check runCodeEx("var t = 0; for (var i = 1; i <= 200; i++) { var x = i; var k = 0; while (x > 1.5) { x = x / 2; k++; } t += k; } t;",
+    engine = ekNative, jit = true).output == "1218"
+
 test "native: Object helpers":
   check runCodeEx("""Object.keys({a: 1, b: 2})[0];""", engine = ekNative).output == "a"
   check runCodeEx("""Object.keys({a: 1, b: 2}).length;""", engine = ekNative).output == "2"
