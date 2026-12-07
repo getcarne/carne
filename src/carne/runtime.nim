@@ -234,7 +234,8 @@ var loopCreatedLastRun* = false
   ## loop. Pure-sync scripts must leave it false (lazy loop contract).
 
 proc runCodeEx*(code: string; sourceURL = "script.js";
-    argv: seq[string] = @[]; baseDir = ""; engine = ekJsc; jit = false): tuple[output: string, code: int] =
+    argv: seq[string] = @[]; baseDir = ""; engine = ekJsc; jit = false;
+    stackTrace = false): tuple[output: string, code: int] =
   ## Evaluates `code`, drains async work, returns the completion value
   ## ("" for undefined) and the process exit code. Raises CarneError on
   ## JS exceptions (eval-time or uncaught async). The event loop is
@@ -243,10 +244,12 @@ proc runCodeEx*(code: string; sourceURL = "script.js";
   ## `engine=ekNative` routes to the pure-Nim VanCode pipeline
   ## (experimental, sync subset, no require/std/timers); `jit` gates
   ## its dynasm JIT (the CLI always enables it; tests keep the
-  ## interpreter default and opt in per-case).
+  ## interpreter default and opt in per-case). `stackTrace` opts the
+  ## native engine into VM call-stack capture (uncaught errors carry
+  ## JS-style `at` frames).
   if engine == ekNative:
     return nativeRuntime.runNativeCodeEx(code, sourceURL, argv, baseDir,
-      allowExprResult = true, jit = jit)
+      allowExprResult = true, jit = jit, stackTrace = stackTrace)
   let rt = Runtime(ctx: nil, argv: argv, loop: nil, pending: 0,
     exitRequested: false, exitCode: 0, uncaught: "",
     instances: initTable[string, JSObjectRef](), moduleStack: @[],
@@ -348,11 +351,13 @@ proc runCode*(code: string; sourceURL = "script.js";
   runCodeEx(code, sourceURL, argv).output
 
 proc runFileEx*(path: string;
-    extraArgs: seq[string] = @[]; engine = ekJsc; jit = false): tuple[output: string, code: int] =
+    extraArgs: seq[string] = @[]; engine = ekJsc; jit = false;
+    stackTrace = false): tuple[output: string, code: int] =
   ## Reads `path` and evaluates it. process.argv is
   ## ["carne", path, extraArgs...]. Raises CarneError / IOError.
   if engine == ekNative:
-    return nativeRuntime.runNativeFileEx(path, extraArgs, jit = jit)
+    return nativeRuntime.runNativeFileEx(path, extraArgs, jit = jit,
+      stackTrace = stackTrace)
   let code = readFile(path)
   let argv = @["carne", path] & extraArgs
   runCodeEx(code, sourceURL = path, argv = argv,

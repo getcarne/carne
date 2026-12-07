@@ -45,10 +45,24 @@ import pkg/vancode/interpreter/jit/[jit_values, compiler_bridge]
 import pkg/openparser/json as ojson
 
 type
-  NativeExit* = object of CatchableError
+  NativeExit* = object of VmControlError
     ## Raised by `process.exit(code)`; translated to a process exit code
     ## by runNativeCodeEx (no VM teardown needed: each run owns its VM).
+    ## Inherits the control-flow marker so guarded `try` regions never
+    ## convert it to a handler value (it must keep terminating the run).
     code*: int
+
+proc jsErrorValue*(nm, msg: string): Value =
+  ## `{message, name}` Error object (message first: dot reads without
+  ## the dynGetField flag see field 0). Total: falls back to nil only
+  ## on allocation failure.
+  try:
+    result = initObject(tyObjectStorage, 2)
+    result.objectVal.keys = @["message", "name"]
+    result.objectVal.fields[0] = initValue(msg).toStorage()
+    result.objectVal.fields[1] = initValue(nm).toStorage()
+  except CatchableError:
+    return nil
 
 proc jsToDisplayString*(v: Value): string =
   if v == nil:
@@ -1570,6 +1584,30 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
       result = initValue(ojson.toJson(jsValueToJson(v)))
   )
 
+  # --- Error constructors (thrown values; `throw` is an opcode) ---
+  # `new Error(msg?)` (or plain `Error(msg?)`) builds
+  # `{message, name}` (message first: without the dynGetField flag dot
+  # reads see field 0, so `e.message` works everywhere). Missing/nil
+  # messages default to `""`, like JS (`String(undefined)` would say
+  # "undefined", but `Error(undefined).message` is `""`).
+  # `jsErrorValue` doubles as the engine's defect hook (see
+  # `runNativeCodeEx`): converted engine defects arrive as Error objects
+  # too, named by the engine's suggestion ("Error", "TypeError").
+  let makeJsError = proc (nm: string): ForeignProc =
+    result = proc (args: StackView, argc: int): Value =
+      try:
+        var msg = ""
+        if argc >= 1 and args[0] != nil and args[0].typeId != tyNil:
+          msg = jsToDisplayString(args[0])
+        result = jsErrorValue(nm, msg)
+      except CatchableError:
+        return nil
+  for nm in ["Error", "TypeError", "RangeError", "SyntaxError",
+      "ReferenceError", "URIError", "EvalError"]:
+    script.addProc(module, nm, @[], ttyAny, impl = makeJsError(nm))
+    script.addProc(module, nm, @[paramDef("msg", ttyAny)], ttyAny,
+      impl = makeJsError(nm))
+
   # --- global coercions and predicates (plain calls, no desugar needed) ---
   # `parseInt(s, radix?)`: JS prefix parsing (trailing junk ignored,
   # `0x` auto-detect, explicit radix strips a `0x` prefix like JS).
@@ -2624,10 +2662,212 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
             elif s.typeId == tyArrayObject and s.objectVal != nil:
               for i, f in s.objectVal.fields:
                 discard optSetWrite(t, initValue(i.int64), f.toValue())
+            elif s.typeId == tyString and s.stringVal != nil:
+              # `Object.assign({}, "ab")` copies indices, like JS (also
+              # serving `{..."ab"}` spread, which shares this path).
+              var si = 0'i64
+              for r in s.stringVal[].runes():
+                discard optSetWrite(t, initValue(si), initValue($r))
+                inc si
             elif s.typeId == tyJsonStorage:
               for (key, v) in jsonEntries(s.jsonVal):
                 discard optSetWrite(t, initValue(key), v)
         result = t
       except CatchableError as e:
         raise e
+  )
+
+  script.addProc(module, "objPut",
+    @[paramDef("o", ttyAny), paramDef("k", ttyAny), paramDef("v", ttyAny)],
+    ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## Single-key store returning the receiver: chaining block for
+      ## computed-key (`{[k]: v}`) and multi-step literal desugars
+      ## (`objPut(objPut({}, "a", 1), k, v)` keeps evaluation order).
+      ## Non-stringifiable keys (objects, exotic) fall back to the
+      ## display string, matching JS ToPropertyKey loosely; nil reads
+      ## as "undefined" (null/undefined conflate to one nil here).
+      try:
+        if argc < 3 or args[0] == nil:
+          raise newException(CatchableError, "objPut of nil target")
+        let o = args[0]
+        if o.typeId != tyObjectStorage or o.objectVal == nil:
+          raise newException(CatchableError, "objPut target must be an object")
+        let idx = args[1]
+        let (ok, key) = idxToObjectKey(idx)
+        let kk = if ok: idx else: initValue(jsToDisplayString(idx))
+        discard optSetWrite(o, kk, args[2])
+        result = o
+      except CatchableError as e:
+        raise e
+  )
+
+  script.addProc(module, "arrSpread",
+    @[paramDef("x", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## Array-spread element source (`[...x]` joints): arrays pass
+      ## through (the `jsConcat` fold spreads one level), strings become
+      ## rune arrays, anything else raises (JS: not iterable).
+      try:
+        if argc < 1 or args[0] == nil:
+          raise newException(CatchableError,
+            "array spread of nil is not iterable")
+        let x = args[0]
+        if x.typeId == tyArrayObject and x.objectVal != nil:
+          return x
+        if x.typeId == tyJsonStorage and x.jsonVal != nil and
+            x.jsonVal.kind == JArray:
+          # parsed JSON arrays spread like arrays (copy into one so
+          # the immutable JSON stays untouched by later stores).
+          result = initArray(x.jsonVal.len)
+          for i in 0 ..< x.jsonVal.len:
+            result.objectVal.fields[i] = initValue(x.jsonVal[i]).toStorage()
+          return result
+        if x.typeId == tyString and x.stringVal != nil:
+          let rs = x.stringVal[].toRunes()
+          result = initArray(rs.len)
+          for i, r in rs:
+            result.objectVal.fields[i] = initValue($r).toStorage()
+          arrNoteStore(result.objectVal, tyString)
+          return result
+        raise newException(CatchableError, "array spread is not iterable")
+      except CatchableError as e:
+        raise e
+  )
+
+  script.addProc(module, "arrTail",
+    @[paramDef("a", ttyAny), paramDef("n", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## Array-pattern rest (`let [h, ...t] = v`): copy from element `n`.
+      ## Strings yield rune arrays; anything else yields nil (lenient:
+      ## binding position, not iteration).
+      try:
+        if argc < 2 or args[0] == nil:
+          return nil
+        let a = args[0]
+        let n = max(toJsInt(args[1]), 0'i64)
+        if a.typeId == tyJsonStorage and a.jsonVal != nil and
+            a.jsonVal.kind == JArray:
+          # parsed JSON arrays rest like arrays (copy; JSON is immutable).
+          if n >= a.jsonVal.len.int64:
+            return initArray(0)
+          result = initArray(a.jsonVal.len - n.int)
+          for i in n ..< a.jsonVal.len.int64:
+            result.objectVal.fields[i - n] =
+              initValue(a.jsonVal[i.int]).toStorage()
+          return result
+        if a.typeId == tyArrayObject and a.objectVal != nil:
+          let f = a.objectVal.fields
+          if n >= f.len.int64:
+            return initArray(0)
+          result = initArray(f.len - n.int)
+          for i in n ..< f.len.int64:
+            result.objectVal.fields[i - n] = f[i]
+          return result
+        if a.typeId == tyString and a.stringVal != nil:
+          let rs = a.stringVal[].toRunes()
+          if n >= rs.len.int64:
+            return initArray(0)
+          result = initArray(rs.len - n.int)
+          for i in n ..< rs.len.int64:
+            result.objectVal.fields[i - n] = initValue($rs[i]).toStorage()
+          arrNoteStore(result.objectVal, tyString)
+          return result
+        return nil
+      except CatchableError:
+        return nil
+  )
+
+  script.addProc(module, "objRest",
+    @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyAny,
+    proc (args: StackView, argc: int): Value =
+      ## Object-pattern rest (`let {a, ...r} = v`): fresh object with own
+      ## keys of `v` minus the `k` string list. Arrays contribute index
+      ## keys, JSON stringifies via entries; non-objects yield `{}`.
+      try:
+        var skip: seq[string] = @[]
+        if argc >= 2 and args[1] != nil and
+            args[1].typeId == tyArrayObject and args[1].objectVal != nil:
+          for f in args[1].objectVal.fields:
+            let fv = f.toValue()
+            if fv != nil and fv.typeId == tyString and fv.stringVal != nil:
+              skip.add(fv.stringVal[])
+        result = initObject(tyObjectStorage, 0)
+        if argc < 1 or args[0] == nil:
+          return result
+        let o = args[0]
+        template keep(key: string, val: Value) =
+          if key notin skip:
+            discard optSetWrite(result, initValue(key), val)
+        if o.typeId == tyObjectStorage and o.objectVal != nil:
+          for i, key in o.objectVal.keys.pairs:
+            if i < o.objectVal.fields.len:
+              keep(key, o.objectVal.fields[i].toValue())
+        elif o.typeId == tyArrayObject and o.objectVal != nil:
+          for i, f in o.objectVal.fields:
+            keep($i, f.toValue())
+        elif o.typeId == tyJsonStorage:
+          for (key, v) in jsonEntries(o.jsonVal):
+            keep(key, v)
+        return result
+      except CatchableError:
+        return initObject(tyObjectStorage, 0)
+  )
+
+  script.addProc(module, "jsInstanceof",
+    @[paramDef("v", ttyAny), paramDef("c", ttyString)], ttyBool,
+    proc (args: StackView, argc: int): Value =
+      ## `x instanceof Name` for builtin constructors (the parser passes
+      ## the RHS constructor name; custom constructors stay a parse
+      ## error — no prototype model). No boxed values exist, so
+      ## String/Number/Boolean are always false. `Error` matches the
+      ## whole family (subclass constructors extend it, like JS).
+      try:
+        if argc < 2 or args[1] == nil or
+            args[1].typeId != tyString or args[1].stringVal == nil:
+          return initValue(false)
+        let name = args[1].stringVal[]
+        let v = if argc >= 1: args[0] else: nil
+        const errFamily = ["Error", "TypeError", "RangeError", "SyntaxError",
+          "ReferenceError", "URIError", "EvalError"]
+        if name == "Array":
+          return initValue(v != nil and
+            ((v.typeId == tyArrayObject and v.objectVal != nil) or
+             (v.typeId == tyJsonStorage and v.jsonVal.kind == JArray)))
+        elif name == "Object":
+          if v == nil:
+            return initValue(false)
+          return initValue(
+            (v.typeId == tyObjectStorage and v.objectVal != nil) or
+            (v.typeId == tyArrayObject and v.objectVal != nil) or
+            (v.typeId == tyJsonStorage and v.jsonVal.kind in
+              {JObject, JArray}) or
+            v.typeId == tyProc)
+        elif name == "Function":
+          return initValue(v != nil and v.typeId == tyProc)
+        elif name in ["String", "Number", "Boolean"]:
+          return initValue(false)
+        elif name in errFamily:
+          if v == nil or v.typeId != tyObjectStorage or v.objectVal == nil:
+            return initValue(false)
+          var hasMsg = false
+          var nm = ""
+          for i, key in v.objectVal.keys.pairs:
+            if i < v.objectVal.fields.len:
+              if key == "message":
+                hasMsg = true
+              elif key == "name":
+                let nv = v.objectVal.fields[i].toValue()
+                if nv != nil and nv.typeId == tyString and
+                    nv.stringVal != nil:
+                  nm = nv.stringVal[]
+          if not hasMsg or nm.len == 0:
+            return initValue(false)
+          if name == "Error":
+            return initValue(nm in errFamily)
+          return initValue(nm == name)
+        else:
+          return initValue(false)
+      except CatchableError:
+        return initValue(false)
   )

@@ -82,3 +82,7 @@ test "splitTailFlags honors run flags anywhere, keeps script args":
   check splitTailFlags(@["--", "--native"]) ==
     (@["--", "--native"], @[])
   check splitTailFlags(@[]) == (@[], @[])
+  check splitTailFlags(@["foo", "--stack-trace", "bar"]) ==
+    (@["foo", "bar"], @["--stack-trace"])
+  check splitTailFlags(@["--stack-trace=false"]) ==
+    (@[], @["--stack-trace=false"])

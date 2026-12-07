@@ -24,9 +24,6 @@ when defined(vancodeJitNim):
 import ../bridge
 import ./parser
 import ./host
-import ./wires
-
-export wires
 
 proc nativeCompletionText*(v: Value): string =
   ## JS-style completion text: "" for nil (matches the JSC engine, whose
@@ -37,7 +34,8 @@ proc nativeCompletionText*(v: Value): string =
 
 proc runNativeCodeEx*(code: string, sourceURL = "script.js",
     argv: seq[string] = @[], baseDir = "",
-    allowExprResult = true, jit = false): tuple[output: string, code: int] =
+    allowExprResult = true, jit = false,
+    stackTrace = false): tuple[output: string, code: int] =
   var program: Ast
   try:
     program = parseJsToVanCode(code, sourceURL)
@@ -82,7 +80,15 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
       jit and not unsafeShapes
     else: false
   var vmInstance = newVirtualMachine(VMPreferences(
-    enableHotCodeDetection: jitOn))
+    enableHotCodeDetection: jitOn, captureStackTraces: stackTrace))
+  # Converted engine defects arrive as `{message, name}` Error objects
+  # (named by the engine's suggestion), so `catch (e)` sees JS-shaped
+  # values for host and shape defects alike. Total: string fallback.
+  vmInstance.onDefectValue = proc (name, msg: string): Value =
+    try:
+      jsErrorValue(if name.len > 0: name else: "Error", msg)
+    except CatchableError:
+      initValue(msg)
   when defined(vancodeJitNim):
     if jitOn:
       installJit(vmInstance)
@@ -109,7 +115,8 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
     raise newException(CarneError, "runtime error: " & e.msg)
 
 proc runNativeFileEx*(path: string,
-    extraArgs: seq[string] = @[], jit = false): tuple[output: string, code: int] =
+    extraArgs: seq[string] = @[], jit = false,
+    stackTrace = false): tuple[output: string, code: int] =
   let code =
     try:
       readFile(path)
@@ -119,4 +126,5 @@ proc runNativeFileEx*(path: string,
   # File runs discard completions (dfkup `runFile` parity + JSC parity:
   # `carne run` only prints console output, never the trailing value).
   runNativeCodeEx(code, sourceURL = path, argv = argv,
-    baseDir = path, allowExprResult = false, jit = jit)
+    baseDir = path, allowExprResult = false, jit = jit,
+    stackTrace = stackTrace)

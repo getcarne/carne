@@ -1,3 +1,4 @@
+import std/strutils
 import unittest
 import carne/runtime
 
@@ -216,32 +217,225 @@ test "native: comma sequences in parens":
   check runCodeEx("let x = (1, 2); x;", engine = ekNative).output == "2"
 
 test "native: unsupported constructs raise CarneError":
-  # NOTE: `switch` and `for-in` used to be in this list; they are
+  # NOTE: `switch`, `for-in`, `try/catch/finally` + `throw`, object/array
+  # spread, computed keys, methods, `instanceof` (builtins), and
+  # destructured catch params used to be in this list; they are
   # implemented now (see their dedicated tests below).
   for src in ["class A {}",
-      "try { x(); } catch (e) {}",
-      "throw 1;",
       "import x from \"m\";",
       "export const x = 1;",
       "let t = this;",
-      "let o = {...a};",
-      "let o = {m() {}};",
+      "let o = {get x() { return 1; }};",
+      "let o = {set x(v) {}};",
+      "let o = {*gen() {}};",
+      "let o = {async *m() {}};",
       "foo(() => 1);",
       "foo`bar`;",
       "let r = x instanceof Foo;",
+      "let r = x instanceof ns.Foo;",
       "let n = 5n;",
-      "let o = {[...k]: 1};",
-      "let o = {a, ...b};",
       "function f(cb) { return 1; } f(() => 2);",
-      "let a = [1, ...b];",
       "[1, 2].sort((a, b) => a - b);",
       "[1, 2].map((x) => x);",
       "outer: { break outer; };",
       "outer: switch (x) { default: break outer; };",
       "break nowhere;",
-      "while (true) { continue missing; }"]:
+      "while (true) { continue missing; }",
+      "try { x(); }",
+      "catch (e) {}",
+      "try { throw 1; } catch ({...r, x}) {}",
+      "try { throw 1; } catch ([...r, x]) {}",
+      "try { throw 1; } catch ({a} = {}) {}",
+      "let m = {f() { return 1; }}; m.f();",
+      "unknown.receiver(1);",
+      "throw;",
+      "throw\n1;"]:
     expect CarneError:
       discard runCodeEx(src, engine = ekNative)
+
+test "native: try/catch/finally":
+  check runCodeEx("let r = \"t\"; try { r += \"1\"; } catch (e) { r += \"c\"; } r;",
+    engine = ekNative).output == "t1"
+  check runCodeEx("let r = \"\"; try { throw \"boom\"; } catch (e) { r = e; } r;",
+    engine = ekNative).output == "boom"
+  check runCodeEx("let r = \"\"; try { throw 42; } catch (e) { r = e + 1; } r;",
+    engine = ekNative).output == "43"
+  check runCodeEx("let r = \"\"; try { r += \"a\"; throw 1; r += \"b\"; } catch (e) { r += \"c\"; } finally { r += \"f\"; } r;",
+    engine = ekNative).output == "acf"
+  check runCodeEx("let r = \"\"; try { r += \"a\"; } finally { r += \"f\"; } r;",
+    engine = ekNative).output == "af"
+  check runCodeEx("let r = \"\"; try { throw 1; } catch { r = \"bare\"; } r;",
+    engine = ekNative).output == "bare"
+  check runCodeEx("let r = \"\"; try { try { throw \"in\"; } finally { r += \"f\"; } } catch (e) { r += e; } r;",
+    engine = ekNative).output == "fin"
+  # throw across function calls unwinds to the handler
+  check runCodeEx("function f() { throw \"deep\"; } let r = \"\"; try { f(); r = \"no\"; } catch (e) { r = e; } r;",
+    engine = ekNative).output == "deep"
+  # return inside try runs the finally, then returns
+  check runCodeEx("function f() { try { return 42; } finally { console.log(\"fin\"); } } f();",
+    engine = ekNative).output == "42"
+  # break/continue inside try run the finally copy
+  check runCodeEx("let r = \"\"; for (let i = 0; i < 4; i++) { try { if (i == 2) { continue; } r += i; } finally { r += \".\"; } } r;",
+    engine = ekNative).output == "0.1..3."
+  check runCodeEx("let s = \"\"; switch (1) { case 1: try { s += \"t\"; break; } finally { s += \"f\"; } s += \"x\"; break; default: s += \"d\"; } s;",
+    engine = ekNative).output == "tfx"
+  check runCodeEx("outer: for (let i = 0; i < 3; i++) { try { break outer; } finally { i; } } \"out\";",
+    engine = ekNative).output == "out"
+  # return value evaluates before cleanups (handlers still active, so a
+  # throw inside the value expression still lands here)
+  check runCodeEx("let s = \"\"; function f() { s += \"F\"; return 1; } function g() { try { return f(); } finally { s += \"G\"; } } let v = g(); s = s + v; s;",
+    engine = ekNative).output == "FG1"
+  check runCodeEx("function f() { throw \"x\"; } function g() { try { return f(); } catch (e) { return \"caught-\" + e; } } g();",
+    engine = ekNative).output == "caught-x"
+  # return in a catch body still runs the finally
+  check runCodeEx("let s = \"\"; function k() { try { throw 1; } catch (e) { s += \"c\"; return \"caught\"; } finally { s += \"f\"; } } let v = k(); s = s + v; s;",
+    engine = ekNative).output == "cfcaught"
+  # nested cleanups run innermost-first
+  check runCodeEx("let s = \"\"; function f() { try { return 1; } finally { s += \"2\"; } } function g() { try { return f(); } finally { s += \"1\"; } } let v = g(); s = s + v; s;",
+    engine = ekNative).output == "211"
+  # no-finally return pops the handler (no stale catch later)
+  check runCodeEx("function f() { try { return \"a\"; } catch (e) { return \"b\"; } } function h() { try { throw 1; } catch (e) { return \"c\"; } } f() + h();",
+    engine = ekNative).output == "ac"
+  # engine defects convert to handler values (host errors as Error objects)
+  check runCodeEx("let r = \"\"; try { JSON.parse(\"xx\"); } catch (e) { let m = e[\"message\"]; r = e[\"name\"] + \":\" + m.slice(0, 4); } r;",
+    engine = ekNative).output == "Error:JSON"
+  check runCodeEx("let r = \"\"; try { len(1); } catch (e) { r = e[\"message\"]; } r;",
+    engine = ekNative).output == "len() expects an array"
+  # control flow is never converted: process.exit keeps terminating
+  check runCodeEx("try { process.exit(7); } catch (e) { 1; } 2;",
+    engine = ekNative).code == 7
+  # opt-in stack traces ride on uncaught errors
+  block:
+    var msg = ""
+    try:
+      discard runCodeEx("function a() { throw 9; } function b() { a(); } b();",
+        engine = ekNative, stackTrace = true)
+    except CarneError as e:
+      msg = e.msg
+    check "at a" in msg
+    check "at b" in msg
+    check "at main" in msg
+  # uncaught throws surface as errors
+  expect CarneError:
+    discard runCodeEx("throw \"nope\";", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("function f() { throw 1; } f();", engine = ekNative)
+
+test "native: destructured catch params":
+  check runCodeEx("let r = \"\"; try { throw {message: \"m\", name: \"T\"}; } catch ({message, name}) { r = message + \"/\" + name; } r;",
+    engine = ekNative).output == "m/T"
+  check runCodeEx("let r = \"\"; try { throw [1, 2, 3]; } catch ([a, , c]) { r = a + \"+\" + c; } r;",
+    engine = ekNative).output == "1+3"
+  check runCodeEx("let r = 0; try { throw {}; } catch ({a = 5}) { r = a; } r;",
+    engine = ekNative).output == "5"
+  check runCodeEx("let r = 0; try { throw [1]; } catch ([a, b = 9]) { r = a + b; } r;",
+    engine = ekNative).output == "10"
+  check runCodeEx("let r = \"\"; try { throw {a: 1, b: 2, c: 3}; } catch ({a, ...rest}) { r = a + \":\" + rest[\"b\"]; } r;",
+    engine = ekNative).output == "1:2"
+  check runCodeEx("let r = 0; try { throw [1, 2, 3, 4]; } catch ([h, ...t]) { r = h + t.length; } r;",
+    engine = ekNative).output == "4"
+  check runCodeEx("let r = 0; try { throw {p: {q: 9}}; } catch ({p: {q}}) { r = q; } r;",
+    engine = ekNative).output == "9"
+  check runCodeEx("let r = 0; try { throw [1, [2, 3]]; } catch ([a, [b, c]]) { r = a + b + c; } r;",
+    engine = ekNative).output == "6"
+  check runCodeEx("let r = \"\"; try { throw {b: 2}; } catch ({a: x = 1, b: y = 1}) { r = x + \",\" + y; } r;",
+    engine = ekNative).output == "1,2"
+  # destructuring null/undefined throws (like JS); conversions still work
+  expect CarneError:
+    discard runCodeEx("try { throw undefined; } catch ({a}) {}", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("try { throw 5; } catch ([a]) {}", engine = ekNative)
+  check runCodeEx("let r = \"\"; try { JSON.parse(\"xx\"); } catch ({message}) { r = message.slice(0, 4); } r;",
+    engine = ekNative).output == "JSON"
+  check runCodeEx("let r = \"\"; try { throw {a: 1}; } catch ({a = (() => 7)()}) { r = a; } r;",
+    engine = ekNative).output == "1"
+  check runCodeEx("let r = \"\"; try { throw [1, 2]; } catch ([a, ...t]) { r = a + t.length; } r;",
+    engine = ekNative, jit = true).output == "2"
+
+test "native: instanceof":
+  check runCodeEx("[1] instanceof Array;", engine = ekNative).output == "true"
+  check runCodeEx("({} instanceof Array);", engine = ekNative).output == "false"
+  check runCodeEx("let o = {}; o instanceof Object;", engine = ekNative).output == "true"
+  check runCodeEx("[1] instanceof Object;", engine = ekNative).output == "true"
+  check runCodeEx("1 instanceof Object;", engine = ekNative).output == "false"
+  check runCodeEx("new Error(\"x\") instanceof Error;", engine = ekNative).output == "true"
+  check runCodeEx("new TypeError(\"x\") instanceof Error;", engine = ekNative).output == "true"
+  check runCodeEx("new TypeError(\"x\") instanceof TypeError;", engine = ekNative).output == "true"
+  check runCodeEx("new Error(\"x\") instanceof TypeError;", engine = ekNative).output == "false"
+  check runCodeEx("({} instanceof Error);", engine = ekNative).output == "false"
+  check runCodeEx("function h() {} h instanceof Function;", engine = ekNative).output == "true"
+  check runCodeEx("1 instanceof Function;", engine = ekNative).output == "false"
+  check runCodeEx("\"s\" instanceof String;", engine = ekNative).output == "false"
+  check runCodeEx("JSON.parse(\"[1]\") instanceof Array;", engine = ekNative).output == "true"
+  check runCodeEx("3 instanceof Array == false;", engine = ekNative).output == "true"
+
+test "native: object spread and computed keys":
+  # reads use brackets: spread/computed keys are added at runtime, so
+  # dot reads only resolve by name with dynGetField (binary); the
+  # suite pins brackets (see the flag-gated dot test below).
+  check runCodeEx("let o = {...{a: 1}, b: 2, ...{b: 3, c: 4}}; o[\"a\"] + o[\"b\"] + o[\"c\"];",
+    engine = ekNative).output == "8"
+  check runCodeEx("let o = {...null, a: 1}; o[\"a\"];", engine = ekNative).output == "1"
+  check runCodeEx("let o = {...5}; JSON.stringify(o);", engine = ekNative).output == "{}"
+  check runCodeEx("let o = {...\"ab\"}; o[\"0\"] + o[\"1\"];", engine = ekNative).output == "ab"
+  check runCodeEx("let k = \"dyn\"; let o = {[k]: 42, plain: 1}; o[\"dyn\"] + o[\"plain\"];",
+    engine = ekNative).output == "43"
+  check runCodeEx("let o = {[1 + 1]: \"two\"}; o[\"2\"];", engine = ekNative).output == "two"
+  check runCodeEx("let t = {a: 0}; Object.assign(t, {...{b: 5}}); t[\"a\"] + t[\"b\"];",
+    engine = ekNative).output == "5"
+  # spread evaluates sources once, left to right (keys stringify)
+  check runCodeEx("let n = 0; function next() { n = n + 1; return n; } let o = {...{[next()]: 1}, ...{[next()]: 2}}; n + o[\"1\"] + o[\"2\"];",
+    engine = ekNative).output == "5"
+  check runCodeEx("let o = {...{a: 1}, b: 2}; o[\"a\"] + o[\"b\"];", engine = ekNative,
+    jit = true).output == "3"
+  when defined(features.vancode.dynGetField):
+    check runCodeEx("let o = {...{a: 1}, b: 2}; o.a + o.b;", engine = ekNative).output == "3"
+
+test "native: array spread":
+  check runCodeEx("[...[1, 2], 3].join(\",\");", engine = ekNative).output == "1,2,3"
+  check runCodeEx("[...\"ab\"].join(\",\");", engine = ekNative).output == "a,b"
+  check runCodeEx("[...[1, 2], ...[3]].join(\",\");", engine = ekNative).output == "1,2,3"
+  check runCodeEx("[...JSON.parse(\"[1,2]\"), 3].join(\",\");", engine = ekNative).output == "1,2,3"
+  check runCodeEx("let s = 0; for (let x of [...[1, 2, 3]]) { s = s + x; } s;",
+    engine = ekNative).output == "6"
+  expect CarneError:
+    discard runCodeEx("[...null];", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("[...5];", engine = ekNative)
+
+test "native: object methods":
+  check runCodeEx("let m = {add(x, y) { return x + y; }}; typeof m.add;",
+    engine = ekNative).output == "function"
+  check runCodeEx("let m = {one() { return 1; }, two() { return 2; }}; typeof m.one + typeof m.two;",
+    engine = ekNative).output == "functionfunction"
+  check runCodeEx("let m = {\"s\"() { return 4; }}; typeof m.s;", engine = ekNative).output == "function"
+  check runCodeEx("let mk = \"d\"; let m = {[mk]() { return 1; }}; typeof m.d;",
+    engine = ekNative).output == "function"
+  check runCodeEx("let m = {async am() { return 1; }}; typeof m.am;", engine = ekNative).output == "function"
+  check runCodeEx("let v = 7; let m = {get() { return v; }}; typeof m.get;",
+    engine = ekNative).output == "function"
+  # method bodies see the enclosing scope
+  check runCodeEx("let base = 40; let m = {add(x) { return base + x; }}; typeof m.add;",
+    engine = ekNative).output == "function"
+  # calling a method needs indirect calls: loud error, not silent undef
+  expect CarneError:
+    discard runCodeEx("let m = {f() { return 1; }}; m.f();", engine = ekNative)
+
+test "native: Error objects":
+  check runCodeEx("let e = new Error(\"bad\"); e[\"message\"];\n",
+    engine = ekNative).output == "bad"
+  check runCodeEx("let e = new Error(\"bad\"); e[\"name\"];",
+    engine = ekNative).output == "Error"
+  check runCodeEx("let e = new TypeError(\"t\"); e[\"name\"] + \":\" + e[\"message\"];",
+    engine = ekNative).output == "TypeError:t"
+  check runCodeEx("let e = Error(); e[\"message\"] == \"\";",
+    engine = ekNative).output == "true"
+  check runCodeEx("let r = \"\"; try { throw new RangeError(\"rng\"); } catch (e) { r = e[\"name\"] + \":\" + e[\"message\"]; } r;",
+    engine = ekNative).output == "RangeError:rng"
+  # `e.message` dot reads work where fields resolve by name (binary);
+  # the suite runs without the flag, so it pins field-0 (`message`).
+  check runCodeEx("let e = new Error(\"m\"); e.message;",
+    engine = ekNative).output == "m"
 
 test "native: runtime errors raise CarneError":
   # len() on a non-array (JS TypeError equivalent)

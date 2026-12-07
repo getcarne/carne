@@ -329,7 +329,8 @@ proc splitScriptArgs*(raw: seq[string]): tuple[cli: seq[string],
     return
   (raw, @[])
 
-const runTailFlagKeys* = ["--native", "--compat", "--isatty"]
+const runTailFlagKeys* = ["--native", "--compat", "--isatty",
+  "--stack-trace"]
   ## Global run-affecting options honored on either side of the script
   ## path. Everything else after the script (script args, `--help`,
   ## command-specific flags, unknowns) stays verbatim script input:
@@ -372,6 +373,7 @@ proc printHelp*() =
   echo label("Scripting:")
   cmdHelp("run <script.js> [args]", "run a .js file (script args pass through verbatim)")
   flagHelp("--native", "pure-Nim VanCode engine with dynasm JIT (experimental, sync subset; before or after the script)")
+  flagHelp("--stack-trace", "native engine: capture VM call stacks (uncaught errors carry JS-style `at` frames; before or after the script)")
   cmdHelp("test [file] [...]", "run tests/**/*.test.js (or the given file)")
   cmdHelp("build [input.nim [output]]", "compile a native addon (.addon)")
   flagHelp("--release", "optimized build (-d:release)")
