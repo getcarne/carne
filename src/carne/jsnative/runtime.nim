@@ -89,6 +89,16 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
       jsErrorValue(if name.len > 0: name else: "Error", msg)
     except CatchableError:
       initValue(msg)
+  # Caught Error objects grow a `stack` property from the routed trace
+  # (opt-in via `stackTrace`, like the uncaught suffix). The hook reads
+  # the just-captured `vm.lastTrace` for each routing; rethrows keep
+  # the first site (the helper skips objects that already have one).
+  if stackTrace:
+    vmInstance.onRoutedError = proc (v: Value) =
+      try:
+        discard jsAttachStack(v, vmInstance.lastTrace)
+      except CatchableError:
+        discard
   when defined(vancodeJitNim):
     if jitOn:
       installJit(vmInstance)

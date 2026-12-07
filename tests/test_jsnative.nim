@@ -321,6 +321,32 @@ test "native: try/catch/finally":
   expect CarneError:
     discard runCodeEx("function f() { throw 1; } f();", engine = ekNative)
 
+test "native: Error.stack":
+  # opt-in via stackTrace: caught Errors grow a `stack` property
+  # (header + "at" frames, like the uncaught suffix); rethrows keep
+  # the first site. Brackets: `stack` is a runtime-added key, and the
+  # suite runs without dynGetField (see the Object.assign notes).
+  check runCodeEx("function a() { throw new Error(\"x\"); } function b() { a(); } let r = \"\"; try { b(); } catch (e) { r = e[\"stack\"]; } r.slice(0, 8);",
+    engine = ekNative, stackTrace = true).output == "Error: x"
+  check ("at b" in runCodeEx("function a() { throw new Error(\"x\"); } function b() { a(); } let r = \"\"; try { b(); } catch (e) { r = e[\"stack\"]; } r;",
+    engine = ekNative, stackTrace = true).output)
+  check ("at main" in runCodeEx("function a() { throw new Error(\"x\"); } function b() { a(); } let r = \"\"; try { b(); } catch (e) { r = e[\"stack\"]; } r;",
+    engine = ekNative, stackTrace = true).output)
+  # converted defects get stacks too
+  check ("at inner" in runCodeEx("function inner() { JSON.parse(\"xx\"); } let r = \"\"; try { inner(); } catch (e) { r = e[\"stack\"]; } r;",
+    engine = ekNative, stackTrace = true).output)
+  # plain thrown values stay stackless; without the flag there is none
+  check runCodeEx("let r = \"\"; try { throw \"plain\"; } catch (e) { r = typeof e[\"stack\"]; } r;",
+    engine = ekNative, stackTrace = true).output == "undefined"
+  check runCodeEx("let r = \"\"; try { throw new Error(\"x\"); } catch (e) { r = typeof e[\"stack\"]; } r;",
+    engine = ekNative).output == "undefined"
+  # rethrow keeps the first site
+  check ("at boom" in runCodeEx("function boom() { throw new Error(\"r\"); } let r = \"\"; try { try { boom(); } catch (e) { throw e; } } catch (e2) { r = e2[\"stack\"]; } r;",
+    engine = ekNative, stackTrace = true).output)
+  # jit parity for the hook path
+  check ("at a" in runCodeEx("function a() { throw new Error(\"x\"); } let r = \"\"; try { a(); } catch (e) { r = e[\"stack\"]; } r;",
+    engine = ekNative, stackTrace = true, jit = true).output)
+
 test "native: destructured catch params":
   check runCodeEx("let r = \"\"; try { throw {message: \"m\", name: \"T\"}; } catch ({message, name}) { r = message + \"/\" + name; } r;",
     engine = ekNative).output == "m/T"

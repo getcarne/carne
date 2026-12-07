@@ -336,6 +336,43 @@ proc idxToObjectKey(idx: Value): tuple[ok: bool, key: string] =
   else:
     result = (false, "")
 
+proc jsAttachStack*(v: Value, trace: seq[VmTraceFrame]): bool =
+  ## Attach a `stack` string property (`Name: message` header plus
+  ## `formatVmTrace` lines) to Error-shaped objects (`{message, name}`,
+  ## as built by `jsErrorValue`): true when attached. Skips
+  ## non-objects, non-Error shapes, and objects that already carry
+  ## `stack` (rethrows keep the first site, like V8).
+  ## Total: never raises.
+  try:
+    if v == nil or v.typeId != tyObjectStorage or v.objectVal == nil:
+      return false
+    var hasMsg = false
+    var hasName = false
+    var nm = "Error"
+    var msg = ""
+    for i, k in v.objectVal.keys.pairs:
+      if k == "stack" and i < v.objectVal.fields.len:
+        return false
+      if i < v.objectVal.fields.len:
+        if k == "message":
+          hasMsg = true
+          let fv = v.objectVal.fields[i].toValue()
+          msg = if fv == nil or fv.typeId == tyNil: ""
+            else: jsToDisplayString(fv)
+        elif k == "name":
+          hasName = true
+          let fv = v.objectVal.fields[i].toValue()
+          if fv != nil and fv.typeId == tyString and
+              fv.stringVal != nil and fv.stringVal[].len > 0:
+            nm = fv.stringVal[]
+    if not hasMsg or not hasName:
+      return false
+    discard optSetWrite(v, initValue("stack"),
+      initValue(nm & ": " & msg & formatVmTrace(trace)))
+    return true
+  except CatchableError:
+    return false
+
 proc jsValueToJson(v: Value): JsonNode =
   ## VanCode value -> JsonNode for `JSON.stringify`. Non-serializable
   ## values (procs, pointers, coroutines) and NaN/Infinity become null,

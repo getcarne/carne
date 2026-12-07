@@ -65,7 +65,9 @@
 # - `Error`/`TypeError`/`RangeError`/`SyntaxError`/`ReferenceError`/
 #   `URIError`/`EvalError` construct `{message, name}` objects (plain
 #   call or `new`); without the dynGetField flag (tests) dot reads see
-#   field 0, so tests use `e["message"]`/`e["name"]`.
+#   field 0, so tests use `e["message"]`/`e["name"]`. With
+#   `--stack-trace`, caught Errors also grow a `stack` property
+#   (`Name: message` plus `at` frames; rethrows keep the first site).
 # - labels on loops with `break`/`continue <label>` (flag-desugared;
 #   labels on other statements stay unsupported)
 # - int fast path with dynamic fallback: both sides statically numeric
