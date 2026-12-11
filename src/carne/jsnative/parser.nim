@@ -37,8 +37,10 @@
 #   calls, `a.b`, `a[i]`, paren-group comma sequences (via `seq2`)
 # - `Array.push(v[, ...])` / `Array.pop()`, `slice`, `concat`, `join`,
 #   `indexOf` / `lastIndexOf` / `includes`, `reverse`, `shift`,
-#   `unshift`, `at`, `fill`, `splice`, default `sort` (desugared to
-#   `arr*` host calls; callbacks rejected, comparators unsupported).
+#   `unshift`, `at`, `fill`, `splice`, default `sort`, and the `String`
+#   method twins below (all resolved through the `classlib` builtin
+#   class table — `Object`/`Array`/`String`/`Math`/`JSON` statics plus
+#   prototype members; callbacks rejected, comparators unsupported).
 #   `[...a, b]` array spread folds through `jsConcat` with `arrSpread`
 #   sources (arrays spread one level, strings by rune, parsed JSON
 #   arrays copy; anything else raises, like JS)
@@ -122,6 +124,7 @@
 
 import std/[strutils, tables, unicode]
 import ./wires
+import ./classlib
 import pkg/vancode/interpreter/ast
 
 type
@@ -710,13 +713,6 @@ proc objMergeDyn(acc: var Node, pending: var seq[Node], k, v: Node) =
     acc = ast.newTree(nkObjectStorage)
   acc = ast.newTree(nkCall, ast.newIdent("objPut"), acc, k, v)
 
-proc leftFold(name: string, recv: Node, args: seq[Node]): Node =
-  ## Left-associative fold for associative variadics (`concat`).
-  result = recv
-  for a in args:
-    result = ast.newTree(nkCall, ast.newIdent(name), result, a)
-  return result
-
 proc letDecl(name, val: Node): Node =
   ## `let name = val` declaration node.
   ast.newTree(nkLet, ast.newTree(nkBlock,
@@ -1021,24 +1017,21 @@ proc desugarCoalesce(a, b: Node): Node =
     ast.newTree(nkBlock, b),
     ast.newTree(nkBlock, a))
 
-const instanceofBuiltins = ["Array", "Object", "Function", "String",
-  "Number", "Boolean", "Error", "TypeError", "RangeError", "SyntaxError",
-  "ReferenceError", "URIError", "EvalError"]
-
 proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
-  ## `a instanceof B`. Builtin constructors pass their name (runtime
-  ## checks the value kind); anything else passes the RHS value itself
-  ## (user classes evaluate to their runtime class object, whose
-  ## prototype chain `jsInstanceof` walks). Relational precedence
-  ## (binds like `<`), left-associative via the caller loop.
+  ## `a instanceof B`. Builtin constructors (the class table plus
+  ## primitives/Function) pass their name (runtime checks the value
+  ## kind); anything else passes the RHS value itself (user classes
+  ## evaluate to their runtime class object, whose prototype chain
+  ## `jsInstanceof` walks). Relational precedence (binds like `<`),
+  ## left-associative via the caller loop.
   if rhs.kind != nkIdent:
     raise err(t, "only `instanceof` with a plain constructor name is " &
       "supported in the native engine (run without --native to use " &
       "JavaScriptCore)")
-  if rhs.ident in instanceofBuiltins:
-    return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
-      ast.newStringLit(rhs.ident))
-  ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs, rhs)
+  if not classlib.isBuiltinCtor(rhs.ident):
+    return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs, rhs)
+  ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
+    ast.newStringLit(rhs.ident))
 
 proc desugarOptCall(callee: Node, args: seq[Node]): Node =
   ## `f?.(args)` with ident callee -> `if (f == nil) nil else f(args)`.
@@ -1080,18 +1073,6 @@ proc sameTree(a, b: Node): bool =
         return false
     return true
 
-const builtinProtoMethods = ["push", "pop", "slice", "concat",
-  "join", "indexOf", "lastIndexOf", "includes", "reverse", "shift",
-  "unshift", "at", "fill", "splice", "sort", "charAt", "charCodeAt",
-  "substring", "substr", "split", "toUpperCase", "toLowerCase", "trim",
-  "trimStart", "trimLeft", "trimEnd", "trimRight", "startsWith",
-  "endsWith", "repeat", "padStart", "padEnd", "replace", "toString",
-  "map", "filter", "forEach", "find", "findIndex", "every", "some",
-  "reduce", "reduceRight", "flatMap"]
-  ## Prototype methods with builtin desugars in `desugarCall` (kept in
-  ## sync with its case list). Everything else dispatches dynamically
-  ## through the runtime method lookup.
-
 proc assignDesugar(target, rhs: Node): Node =
   ## Assignment with dynamic-member support: `a[i] = v`, `o.k = v`, and
   ## `this.#x = v` parse to host read calls, which cannot be assigned
@@ -1128,39 +1109,29 @@ proc lookupTy(p: Parser, name: string): JsTy =
   ## degrade to `any` in gradual mode).
   p.tyEnv.getOrDefault(name, jtUnknown)
 
-proc isPureHostCall(name: string): bool =
+proc isPureHostCall*(name: string): bool =
   ## Whether a call target is a total foreign host proc (safe inside a
   ## JIT trace: no user code runs, no object shapes escape). Anything
   ## else is a user proc (or unknown) and forces interpreter fallback.
-  case name.toLowerAscii()
-  of "echo", "echoerr", "tostr", "processargv", "processexit",
+  ## Class-table impls are covered by the table itself (single source
+  ## of truth); the residual list covers operators, globals, and
+  ## pattern/dispatch helpers that live outside any class.
+  let lowered = name.toLowerAscii()
+  if classlib.isTableHostImpl(lowered):
+    return true
+  case lowered
+  of "echo", "echoerr", "processargv", "processexit",
       "processenv", "jsadd", "jssub", "jsmul", "jsmod", "jsdiv",
       "jseq", "jsne", "jslt", "jsle", "jsgt", "jsge", "jsnot",
       "jsneg", "jspos", "jstypeof", "jsbitand", "jsbitor",
       "jsbitxor", "jsshl", "jsshr", "jsushr", "jsbitnot", "len",
-      "arrpush", "arrpop", "arrswap", "arrcmp", "arrslice",
-      "arrconcat", "arrjoin", "arrindexof", "arrlastindexof",
-      "arrincludes", "arrreverse", "arrshift", "arrunshift", "arrat",
-      "arrfill", "arrsplice", "arrsort", "strcharat", "strcharcodeat",
-      "strslice", "strsubstring", "strsubstr", "strsplit", "strupper",
-      "strlower", "strtrim", "strtrimstart", "strtrimend",
-      "strstartswith", "strendswith", "strincludes", "strindexof",
-      "strlastindexof", "strrepeat", "strpadstart", "strpadend",
-      "strreplace", "strat", "strconcat", "jsslice", "jsindexof",
-      "jslastindexof", "jsincludes", "jsat", "jsconcat", "jsdelete",
-      "objassign", "math_floor",
-      "math_ceil", "math_round", "math_trunc", "math_abs",
-      "math_sqrt", "math_cbrt", "math_exp", "math_log",
-      "math_log10", "math_log2", "math_sin", "math_cos",
-      "math_tan", "math_max", "math_min", "math_pow",
-      "math_random", "objkeys", "objvalues", "objentries",
-      "jsonparse", "jsonstringify", "parseint", "parsefloat",
-      "number", "boolean", "isnan", "isfinite", "jsisarray",
-      "jslenof", "seq2", "optget", "optidx", "optset", "sysgetfield",
-      "objput", "arrspread", "arrtail", "objrest", "jsinstanceof",
-      "patroot", "patrootarr", "objhasown", "objfromentries",
-      "jsgetmethod", "jsallocclass", "jsgetstatic", "jsprivget",
-      "jsprivset",
+      "arrswap", "arrcmp",
+      "optget", "optidx", "optset", "sysgetfield", "jslenof",
+      "seq2", "patroot", "patrootarr",
+      "arrspread", "arrtail", "objrest", "objput", "jsdelete",
+      "jsinstanceof", "jsgetmethod", "jsallocclass", "jsgetstatic",
+      "jsprivget", "jsprivset", "parseint", "parsefloat",
+      "number", "boolean", "isnan", "isfinite",
       "+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=",
       ">", ">=", "and", "or":
     true
@@ -1231,20 +1202,26 @@ proc inferTy(p: Parser, n: Node): JsTy =
   of nkCall:
     if n.len == 0 or n[0].kind != nkIdent:
       return jtUnknown
-    case n[0].ident.toLowerAscii()
+    let lowered = n[0].ident.toLowerAscii()
+    # Class-table impls first (single source of truth for their static
+    # result types); the residual list below covers operators, globals,
+    # and pattern helpers that live outside any class.
+    case classlib.inferRet(lowered)
+    of classlib.retFloat: return jtFloat
+    of classlib.retBool: return jtBool
+    of classlib.retString: return jtString
+    of classlib.retInt: return jtInt
+    else: discard
+    case lowered
     of "jsdiv", "jsneg", "jspos", "jssub", "jsmul", "jsmod",
-        "math_floor", "math_ceil", "math_round", "math_trunc",
-        "math_abs", "math_sqrt", "math_cbrt", "math_exp", "math_log",
-        "math_log10", "math_log2", "math_sin", "math_cos", "math_tan",
-        "math_max", "math_min", "math_pow", "parseint", "parsefloat",
-        "number":
+        "parseint", "parsefloat", "number":
       jtFloat
     of "jsnot", "jseq", "jsne", "jslt", "jsle", "jsgt", "jsge",
-        "boolean", "isnan", "isfinite", "jsisarray":
+        "boolean", "isnan", "isfinite":
       jtBool
-    of "tostr", "jstypeof", "jsonstringify":
+    of "tostr", "jstypeof":
       jtString
-    of "len", "arrpush":
+    of "len":
       jtInt
     of "arrcmp":
       jtBool
@@ -2019,6 +1996,75 @@ proc parsePrimary(p: var Parser): Node =
   else:
     raise err(t, "unexpected '" & t.s & "'")
 
+proc jsDispatch(recv, key: Node, args: seq[Node]): Node =
+  ## Dynamic method call: indirect through the runtime method lookup
+  ## (own proc-valued fields, class chain, class statics). The receiver
+  ## evaluates twice (documented caveat, same class as `??`).
+  result = ast.newTree(nkJsCallInd,
+    ast.newTree(nkCall, ast.newIdent("jsGetMethod"), recv, key))
+  result.add(recv)
+  for a in args: result.add(a)
+
+proc desugarBuiltinMethod(obj: Node, m: string, args: seq[Node],
+    at: Tok): tuple[found: bool, node: Node] =
+  ## One prototype-method call through the class table: `findProtoMember`
+  ## selects the row, `kind` selects the desugar shape (same shapes the
+  ## old per-name case list had). Callback-taking methods raise loudly;
+  ## unknown names return `found = false` so the caller dispatches
+  ## dynamically instead.
+  if m in classlib.JsCallbackMethods:
+    raise err(at, "`" & m & "` with a callback is not yet supported in " &
+      "the native engine (callbacks cannot round-trip yet; use loops " &
+      "or run without --native to use JavaScriptCore)")
+  let hit = classlib.findProtoMember(m)
+  if not hit.found:
+    return (false, nil)
+  let row = hit.m
+  case row.kind
+  of dkPush:
+    if args.len == 0:
+      # `a.push()` with no args returns the length unchanged.
+      return (true, ast.newTree(nkCall, ast.newIdent("jsLenOf"), obj))
+    var pushN = ast.newTree(nkCall, ast.newIdent(row.impl), obj, args[0])
+    for i in 1 ..< args.len:
+      # multi-push appends in order; the call value is the final
+      # length, like JS (receiver evaluated per element: documented).
+      pushN = ast.newTree(nkCall, ast.newIdent("seq2"), pushN,
+        ast.newTree(nkCall, ast.newIdent(row.impl), obj, args[i]))
+    return (true, pushN)
+  of dkPop:
+    return (true, ast.newTree(nkCall, ast.newIdent(row.impl), obj))
+  of dkPackRest:
+    return (true, hostCall(row.impl, obj, @[arrLit(args)],
+      row.arity - 1))
+  of dkSplice:
+    let start = if args.len >= 1: args[0] else: ast.newNil()
+    let del = if args.len >= 2: args[1] else: ast.newNil()
+    var items: seq[Node] = @[]
+    for i in 2 ..< args.len: items.add(args[i])
+    return (true, hostCall(row.impl, obj,
+      @[start, del, arrLit(items)], row.arity - 1))
+  of dkFold:
+    if args.len == 0:
+      # Only `concat` uses the fold shape with no items: copy for
+      # arrays, identity for strings.
+      return (true, hostCall("jsSlice", obj, @[], 2))
+    var res = ast.newTree(nkCall, ast.newIdent(row.impl), obj, args[0])
+    for i in 1 ..< args.len:
+      res = ast.newTree(nkCall, ast.newIdent(row.impl), res, args[i])
+    return (true, res)
+  of dkSort:
+    if args.len > 0:
+      raise err(at, "`sort` with a comparator is not yet supported in " &
+        "the native engine (use the default order or run without " &
+        "--native to use JavaScriptCore)")
+    return (true, hostCall(row.impl, obj, args, row.arity - 1))
+  of dkCallbackReject, dkAssignPack:
+    # Not prototype shapes (unreachable through member lookup).
+    return (false, nil)
+  else:
+    return (true, hostCall(row.impl, obj, args, row.arity - 1))
+
 proc desugarCall(callee: Node, args: seq[Node]): Node =
   # console.log/print/info/debug -> echo(toStr(a) + " " + ...);
   # console.warn/error -> echoErr(...). Single echo(string)/echoErr(string)
@@ -2084,10 +2130,11 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
         expr = ast.newTree(nkInfix, ast.newIdent("+"), withSep, toStrCall(args[i]))
       result = ast.newTree(nkCall, ast.newIdent(echoName), expr)
   elif callee.kind == nkDot and callee[1].kind == nkIdent:
-    # Prototype methods desugar to host calls by name (the receiver
+    # Prototype methods resolve through the class table (the receiver
     # type is unknown statically, so array/string twins share a
-    # combined host proc). Anything else stays a generic call and
-    # fails loudly at compile time (no dynamic method model yet).
+    # combined host proc). Anything else dispatches dynamically (see
+    # the `(` site, which rebuilds dotted calls into this branch for
+    # builtins only).
     #
     # NOTE: vancode itself can resolve `x.m(...)` nim-style (UFCS) when
     # a proc `m` taking the receiver first is in scope; that lookup
@@ -2095,83 +2142,12 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     # `-d:features.vancode.disableUFCS` (JS has no UFCS, so JS
     # frontends can opt out of nim-style method binding).
     let m = callee[1].ident
-    if m == "push":
-      if args.len == 0:
-        # `a.push()` with no args returns the length unchanged.
-        return ast.newTree(nkCall, ast.newIdent("jsLenOf"), callee[0])
-      result = ast.newTree(nkCall, ast.newIdent("arrPush"),
-        callee[0], args[0])
-      for i in 1 ..< args.len:
-        # multi-push appends in order; the call value is the final
-        # length, like JS (receiver evaluated per element: documented).
-        result = ast.newTree(nkCall, ast.newIdent("seq2"), result,
-          ast.newTree(nkCall, ast.newIdent("arrPush"), callee[0], args[i]))
-      return result
-    elif m == "pop":
-      return ast.newTree(nkCall, ast.newIdent("arrPop"), callee[0])
-    case m
-    of "slice": return hostCall("jsSlice", callee[0], args, 2)
-    of "concat":
-      if args.len == 0:
-        # No items: copy for arrays, identity for strings.
-        return hostCall("jsSlice", callee[0], @[], 2)
-      return leftFold("jsConcat", callee[0], args)
-    of "join": return hostCall("arrJoin", callee[0], args, 1)
-    of "indexOf": return hostCall("jsIndexOf", callee[0], args, 2)
-    of "lastIndexOf": return hostCall("jsLastIndexOf", callee[0], args, 2)
-    of "includes": return hostCall("jsIncludes", callee[0], args, 2)
-    of "reverse": return hostCall("arrReverse", callee[0], args, 0)
-    of "shift": return hostCall("arrShift", callee[0], args, 0)
-    of "unshift": return hostCall("arrUnshift", callee[0], @[arrLit(args)], 1)
-    of "at": return hostCall("jsAt", callee[0], args, 1)
-    of "fill": return hostCall("arrFill", callee[0], args, 3)
-    of "splice":
-      let start = if args.len >= 1: args[0] else: ast.newNil()
-      let del = if args.len >= 2: args[1] else: ast.newNil()
-      var items: seq[Node] = @[]
-      for i in 2 ..< args.len: items.add(args[i])
-      return hostCall("arrSplice", callee[0], @[start, del, arrLit(items)], 3)
-    of "sort":
-      if args.len > 0:
-        let at = callee[1]
-        raise err(Tok(kind: tkIdent, s: m, ln: at.ln, col: at.col),
-          "`sort` with a comparator is not yet supported in the native " &
-          "engine (use the default order or run without --native to use JavaScriptCore)")
-      return hostCall("arrSort", callee[0], args, 0)
-    of "charAt": return hostCall("strCharAt", callee[0], args, 1)
-    of "charCodeAt": return hostCall("strCharCodeAt", callee[0], args, 1)
-    of "substring": return hostCall("strSubstring", callee[0], args, 2)
-    of "substr": return hostCall("strSubstr", callee[0], args, 2)
-    of "split": return hostCall("strSplit", callee[0], args, 2)
-    of "toUpperCase": return hostCall("strUpper", callee[0], args, 0)
-    of "toLowerCase": return hostCall("strLower", callee[0], args, 0)
-    of "trim": return hostCall("strTrim", callee[0], args, 0)
-    of "trimStart", "trimLeft": return hostCall("strTrimStart", callee[0], args, 0)
-    of "trimEnd", "trimRight": return hostCall("strTrimEnd", callee[0], args, 0)
-    of "startsWith": return hostCall("strStartsWith", callee[0], args, 2)
-    of "endsWith": return hostCall("strEndsWith", callee[0], args, 2)
-    of "repeat": return hostCall("strRepeat", callee[0], args, 1)
-    of "padStart": return hostCall("strPadStart", callee[0], args, 2)
-    of "padEnd": return hostCall("strPadEnd", callee[0], args, 2)
-    of "replace": return hostCall("strReplace", callee[0], args, 2)
-    of "toString": return hostCall("toStr", callee[0], args, 0)
-    of "map", "filter", "forEach", "find", "findIndex", "every", "some", "reduce", "reduceRight", "flatMap":
-      let at = callee[1]
-      raise err(Tok(kind: tkIdent, s: m, ln: at.ln, col: at.col),
-        "`" & m & "` with a callback is not yet supported in the native " &
-        "engine (callbacks cannot round-trip yet; use loops or run " &
-        "without --native to use JavaScriptCore)")
-    else:
-      # Dynamic method dispatch: `obj.m(args)` -> indirect call through
-      # the runtime method lookup (own proc-valued fields first, then
-      # the class metadata chain, then class statics). Receiver is
-      # evaluated twice (documented caveat, same class as `??`).
-      result = ast.newTree(nkJsCallInd,
-        ast.newTree(nkCall, ast.newIdent("jsGetMethod"), callee[0],
-          ast.newStringLit(m)))
-      result.add(callee[0])
-      for a in args: result.add(a)
-      return result
+    let at = Tok(kind: tkIdent, s: m, ln: callee[1].ln, col: callee[1].col)
+    let (found, bm) = desugarBuiltinMethod(callee[0], m, args, at)
+    if found:
+      return bm
+    # Dynamic method dispatch through the runtime method lookup.
+    return jsDispatch(callee[0], ast.newStringLit(m), args)
   else:
     result = ast.newTree(nkCall, callee)
     for a in args: result.add(a)
@@ -2271,42 +2247,25 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         # `process.env.NAME`
         result = ast.newTree(nkCall, ast.newIdent("processEnv"),
           ast.newStringLit(f.s))
-      elif result.kind == nkIdent and result.ident == "Math":
-        case f.s
-        of "floor", "ceil", "round", "trunc", "abs", "sqrt", "cbrt",
-            "exp", "log", "log10", "log2", "sin", "cos", "tan",
-            "max", "min", "pow", "random":
-          result = ast.newIdent("Math_" & f.s)
-        of "PI":
-          result = ast.newFloatLit(3.141592653589793)
-        of "E":
-          result = ast.newFloatLit(2.718281828459045)
+      elif result.kind == nkIdent and
+          classlib.findClass(result.ident).found:
+        # Builtin class statics resolve through the class table (the
+        # call itself stays generic, except folds/packs keyed on the
+        # internal impl name in `desugarCall`).
+        let (sok, st) = classlib.findStatic(result.ident, f.s)
+        if not sok:
+          var supported = ""
+          for i, s in classlib.findClass(result.ident).cls.statics:
+            if i > 0: supported.add("/")
+            supported.add(s.jsName)
+          raise err(f, "only `" & result.ident & "." & supported &
+            "` are supported in the native engine (run without " &
+            "--native to use JavaScriptCore)")
+        case st.kind
+        of classlib.skConst:
+          result = ast.newFloatLit(st.constVal)
         else:
-          raise err(f, "`Math." & f.s & "` is not yet supported in the " &
-            "native engine (run without --native to use JavaScriptCore)")
-      elif result.kind == nkIdent and result.ident == "Array" and
-          f.s == "isArray":
-        result = ast.newIdent("jsIsArray")
-      elif result.kind == nkIdent and result.ident == "Array":
-        raise err(f, "only `Array.isArray` is supported in the native " &
-          "engine (run without --native to use JavaScriptCore)")
-      elif result.kind == nkIdent and result.ident == "Object" and
-          f.s in ["keys", "values", "entries", "assign", "hasOwn"]:
-        result = ast.newIdent("obj" & f.s.capitalizeAscii())
-      elif result.kind == nkIdent and result.ident == "Object" and
-          f.s == "fromEntries":
-        # `capitalizeAscii` would give `objFromentries`
-        result = ast.newIdent("objFromEntries")
-      elif result.kind == nkIdent and result.ident == "Object":
-        raise err(f, "only `Object.keys/values/entries/assign/hasOwn/" &
-          "fromEntries` are supported in the native engine " &
-          "(run without --native to use JavaScriptCore)")
-      elif result.kind == nkIdent and result.ident == "JSON" and
-          f.s in ["parse", "stringify"]:
-        result = ast.newIdent("json" & f.s.capitalizeAscii())
-      elif result.kind == nkIdent and result.ident == "JSON":
-        raise err(f, "only `JSON.parse`/`JSON.stringify` are supported " &
-          "in the native engine (run without --native to use JavaScriptCore)")
+          result = ast.newIdent(st.impl)
       elif f.s == "length":
         # `.length` on arrays/strings (nil otherwise). Expando-object
         # `length` fields are shadowed by this desugar (documented).
@@ -2366,15 +2325,19 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           var dot = ast.newTree(nkDot, recv,
             ast.newIdent(name.stringVal, t.ln, t.col))
           result = desugarCall(dot, args)
-        elif name.kind == nkString and name.stringVal in builtinProtoMethods:
-          var dot = ast.newTree(nkDot, recv,
-            ast.newIdent(name.stringVal, t.ln, t.col))
-          result = desugarCall(dot, args)
+        elif name.kind == nkString:
+          # Builtin methods keep their desugars (resolved through the
+          # class table); everything else dispatches dynamically.
+          let at = Tok(kind: tkIdent, s: name.stringVal, ln: t.ln,
+            col: t.col)
+          let (found, bm) = desugarBuiltinMethod(recv, name.stringVal,
+            args, at)
+          if found:
+            result = bm
+          else:
+            result = jsDispatch(recv, name, args)
         else:
-          result = ast.newTree(nkJsCallInd,
-            ast.newTree(nkCall, ast.newIdent("jsGetMethod"), recv, name))
-          result.add(recv)
-          for a in args: result.add(a)
+          result = jsDispatch(recv, name, args)
       else:
         # an immediately-called arrow is legal; anything else carrying a
         # bare-arrow mark is rejected at statement level (drainStmt)
