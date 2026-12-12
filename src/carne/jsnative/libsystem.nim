@@ -4,10 +4,11 @@
 # tim's `engine/stdlib/libsystem.loadLibrary` step for step:
 # - `newModule("jsnative", ...)` like `newModule("system", ...)`
 # - `initSystemTypes` / `initSystemOps` (same calls tim makes)
-# - host surface via `host.installJsHost` (ForeignProc bodies stay in
-#   `host.nim`; only the registration of the JIT fast bridges lives
-#   here, keyed by (name, arity) with the bridge bodies exported from
-#   `host`)
+# - host surface via `host` section registrars (ForeignProc bodies stay
+#   in `host.nim`; registration order lives here, following the
+#   classlib table: base, operators, patterns, namespaces, prototypes,
+#   classes). JIT fast bridges register here too, with the bridge
+#   bodies exported from `host`.
 # - class-table coverage: every impl the `classlib` registry names must
 #   resolve in the finished module (the table is the single source of
 #   truth for the JS-visible surface, so a missing registration fails
@@ -15,17 +16,15 @@
 # - `classlib.validateRegistry` (static table consistency: cids,
 #   bases, arities, callback separation)
 #
-# Next (not this slice): split `installJsHost` into section
-# registrars called from here in table order, then table-driven
-# `addProc` loops with host keeping the impl bodies as named
-# `ForeignProc`s. A further follow-up can materialize builtin class
-# objects with the user-class metadata shape (`wires.genClassDef`
-# name/cid/base/ctor/__new/methods/statics); the registry section of
-# `classlib` already carries the identity half (cids, bases, ctor
-# kinds) for that.
+# Next: table-driven `addProc` loops over the classlib rows, with host
+# keeping the impl bodies as named `ForeignProc`s. A further follow-up
+# can materialize builtin class objects with the user-class metadata
+# shape (`wires.genClassDef` name/cid/base/ctor/__new/methods/statics);
+# the registry section of `classlib` already carries the identity half
+# (cids, bases, ctor kinds) for that.
 
 import ./wires
-import std/[options, tables]
+import std/[options, tables, random]
 import pkg/vancode/interpreter/[chunk, sym]
 import pkg/vancode/interpreter/stdlib/syslib
 import pkg/vancode/interpreter/jit/[jit_values, compiler_bridge]
@@ -50,7 +49,13 @@ proc loadLibrary*(script: Script, sourceURL: string,
       ("jsLenOf", 1, fastLenOf), ("jslenof", 1, fastLenOf)]:
     registerJitForeignFast(nm, JitForeignFast(arity: ar,
       bridgeFn: cast[pointer](fn)))
-  installJsHost(script, result, argv)
+  randomize()
+  registerJsBase(script, result, argv)
+  registerJsOperators(script, result)
+  registerJsPatterns(script, result)
+  registerJsNamespaces(script, result)
+  registerJsPrototypes(script, result)
+  registerJsClasses(script, result)
   validateRegistry()
   for impl in hostImplNames():
     # Registration keys are `lowerName`d by `newProc`, so the check

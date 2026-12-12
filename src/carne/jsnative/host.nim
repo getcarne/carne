@@ -477,7 +477,7 @@ proc makeArith(op: string): ForeignProc =
 
 proc makeBitOp(name: string): ForeignProc =
   ## Bitwise ops (all 32-bit in JS). Dispatched by name so one factory
-  ## covers `& | ^ << >> >>>` (see installJsHost registrations).
+  ## covers `& | ^ << >> >>>` (see the `registerJsOperators` section).
   result = proc (args: StackView, argc: int): Value =
     try:
       if argc < 2:
@@ -989,15 +989,9 @@ proc fastAdd*(procId: int32, flatArgs: ptr int64, argc: int32,
   except CatchableError:
     return jitPackResult(initValue("undefined"), true)
 
-proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
-  ## Installs the JS host surface. `argv` is captured per run (the full
-  ## `["carne", script, ...]` vector) for `process.argv`. Assumes the
-  ## module already carries system types/ops and the JIT fast bridges:
-  ## the single entry point is `libsystem.loadLibrary` (tim
-  ## `loadLibrary` shape), which owns module lifecycle plus the
-  ## class-table coverage check.
-  randomize()
-
+proc registerJsBase*(script: Script, module: Module, argv: seq[string]) =
+  ## `toStr`, console targets, and the `process` namespace (`argv`
+  ## captured per run for `process.argv`).
   script.addProc(module, "toStr", @[paramDef("v", ttyAny)], ttyString,
     proc (args: StackView, argc: int): Value =
       try:
@@ -1069,6 +1063,11 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         return nil
   )
 
+proc registerJsOperators*(script: Script, module: Module) =
+  ## JS operators for dynamic operands and static/dynamic mixes
+  ## (`+`, strict `==`/`!=`, arithmetic fallbacks, `jsDiv`, `jsTypeof`,
+  ## `seq2`, unary `jsNeg`/`jsPos`, relational fallbacks, `jsNot`,
+  ## bitwise ops, `**`, and `len`).
   # JS `+`: string concat when either side is a string, numeric add
   # otherwise (bool/nil coerce via ToNumber). Builtins cover statically
   # numeric pairs; this is the dynamic/static-mixed path.
@@ -1372,6 +1371,9 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
     @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
     impl = jsPow)
 
+proc registerJsPatterns*(script: Script, module: Module) =
+  ## Dynamic access and shape helpers (`optGet`/`optIdx`/`optSet`,
+  ## `arrSwap`, `patRoot`/`patRootArr`, `arrCmp`).
   # `optGet(o, k)`: dynamic field read for `?.` chains. Missing keys and
   # nullish receivers yield nil (never throws), so chained `?.` links
   # stay total. Runtime name lookup, so statically-unknown shapes work.
@@ -1519,6 +1521,10 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         return initValue(false)
   )
 
+proc registerJsNamespaces*(script: Script, module: Module) =
+  ## Namespace builtins (`Math.*`, `Object.*`, `JSON.*`), the Error
+  ## constructors, and global coercions/predicates (`parseInt`,
+  ## `Number`, `isArray`, `jsLenOf`, ...).
   # --- Math.* (desugared from member access; unknown members are a
   # parse error, so every name here is reachable) ---
   proc makeMath1(op: string): ForeignProc =
@@ -1940,6 +1946,9 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         return nil
   )
 
+proc registerJsPrototypes*(script: Script, module: Module) =
+  ## `Array.prototype` / `String.prototype` (no-callback subset) plus
+  ## the combined array/string dispatch procs (`jsSlice`, ...).
   # --- Array.prototype (no-callback subset) ---------------------------
   # Each desugars from `a.<m>(...)` in the parser; receivers that are
   # not arrays yield nil (lenient, like `optIdx` misses).
@@ -2999,6 +3008,9 @@ proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
         return initObject(tyObjectStorage, 0)
   )
 
+proc registerJsClasses*(script: Script, module: Module) =
+  ## User-class runtime machinery (`jsAllocClass`, method/static
+  ## lookup, private accessors, `jsInstanceof`).
   script.addProc(module, "jsAllocClass", @[paramDef("m", ttyAny)], ttyAny,
     proc (args: StackView, argc: int): Value =
       ## `new C(...)` allocation target: a fresh instance carrying its
