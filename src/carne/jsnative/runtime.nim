@@ -25,6 +25,7 @@ when defined(vancodeJitNim):
 import ../bridge
 import ./parser
 import ./host
+import ./libsystem
 
 proc nativeCompletionText*(v: Value): string =
   ## JS-style completion text: "" for nil (matches the JSC engine, whose
@@ -48,8 +49,7 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
   var
     mainChunk = newChunk(sourceURL)
     script = newScript(mainChunk)
-    module = newModule("jsnative", some(sourceURL))
-  installJsHost(script, module, argv)
+    module = loadLibrary(script, sourceURL, argv)
   var gen = initCompiler(script, module, mainChunk, nil, nil)
   when compiles(gen.withStrictTypes(false)):
     discard gen.withStrictTypes(false)

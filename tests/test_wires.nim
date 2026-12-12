@@ -11,7 +11,7 @@ import std/options
 import unittest
 import pkg/vancode/interpreter/[ast, codegen, chunk, sym, value, vm]
 import carne/jsnative/parser
-import carne/jsnative/host
+import carne/jsnative/libsystem
 
 test "wires: nkJsCallInd dispatches a proc value":
   # `let f = adder` binds the proc value; the trailing indirect call
@@ -24,8 +24,7 @@ test "wires: nkJsCallInd dispatches a proc value":
   var
     mainChunk = newChunk("t.js")
     script = newScript(mainChunk)
-    module = newModule("wiretest", some("t.js"))
-  installJsHost(script, module, @[])
+    module = loadLibrary(script, "t.js", @[])
   var gen = initCompiler(script, module, mainChunk, nil, nil)
   when compiles(gen.withStrictTypes(false)):
     discard gen.withStrictTypes(false)

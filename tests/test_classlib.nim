@@ -1,8 +1,10 @@
-import std/strutils
+import std/[strutils, tables]
 import unittest
 import carne/runtime
 import carne/jsnative/classlib
 import carne/jsnative/parser
+import carne/jsnative/libsystem
+import pkg/vancode/interpreter/[chunk, sym]
 
 # The class table is the single source of truth for the builtin
 # surface: every row must resolve (parse + codegen) and every impl
@@ -67,3 +69,43 @@ suite "classlib table":
       "true"
     check runCodeEx("new TypeError(\"x\") instanceof Error;",
       engine = ekNative).output == "true"
+
+suite "class registry + libsystem":
+
+  test "registry validates":
+    validateRegistry()
+
+  test "builtin cids are reserved and unique":
+    var seen: seq[int64] = @[]
+    for nm in allBuiltinCtorNames():
+      let cid = builtinCid(nm)
+      check cid > 0
+      # User brands are line * 1M + col, so builtins stay below the split.
+      check cid < 1_000_000
+      check cid notin seen
+      seen.add(cid)
+    check builtinCid("Nope") == 0
+
+  test "builtin bases resolve":
+    check builtinBase("Array") == "Object"
+    check builtinBase("TypeError") == "Error"
+    check builtinBase("Math") == ""
+    for nm in allBuiltinCtorNames():
+      let base = builtinBase(nm)
+      check base == "" or builtinCid(base) != 0
+
+  test "ctor kinds cover the builtins":
+    check builtinCtorKind("Error") == ckCallable
+    check builtinCtorKind("TypeError") == ckCallable
+    check builtinCtorKind("String") == ckCallable
+    check builtinCtorKind("Array") == ckLoud
+    check builtinCtorKind("Object") == ckLoud
+    check builtinCtorKind("Math") == ckNone
+    check builtinCtorKind("JSON") == ckNone
+    check builtinCtorKind("Nope") == ckNone
+
+  test "loadLibrary registers every table impl":
+    var sc = newScript(newChunk("reg.js"))
+    let m = loadLibrary(sc, "reg.js", @[])
+    for impl in hostImplNames():
+      check m.functions.hasKey(lowerName(impl))

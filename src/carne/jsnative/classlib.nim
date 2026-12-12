@@ -14,6 +14,11 @@
 # `optIdx`, `patRoot`, ...), `console`/`process` namespaces, and the
 # `Error` constructors (already data-driven through the host's
 # `makeJsError` loop; the family names live here for `instanceof`).
+#
+# The registry section at the bottom (cids, bases, ctor kinds,
+# `validateRegistry`) makes this a proper class registry with the same
+# identity shape as user-class metadata; `libsystem.loadLibrary`
+# validates it on every native run.
 
 import std/strutils
 
@@ -45,6 +50,9 @@ type
     kind: JsDesugarKind
     ret: JsRetTy
 
+  JsMethod* = JsMember
+    ## Canonical name going forward (`JsMember` kept for compat).
+
   JsStaticKind* = enum
     skCall    ## plain host call, exact arity, no receiver
     skFold    ## variadic left fold (`Math.max`/`Math.min`)
@@ -61,6 +69,16 @@ type
     name: string
     statics: seq[JsStatic]
     members: seq[JsMember]
+
+  JsClassDef* = JsClass
+    ## Canonical name going forward (`JsClass` kept for compat).
+
+  JsCtorKind* = enum
+    ckCallable  ## plain call and `new` both build the value (Error family;
+                ## `String`/`Number`/`Boolean` coercions, whose `new`
+                ## boxing stays an unsupported silent-degradation gap)
+    ckLoud      ## construction rejected loudly (Array/Object: use literals)
+    ckNone      ## no construction (namespaces Math/JSON; Function)
 
 const
   JsArrayMembers*: seq[JsMember] = @[
@@ -324,3 +342,155 @@ proc inferRet*(implLower: string): JsRetTy =
       if m.impl.toLowerAscii() == implLower:
         return m.ret
   retUnknown
+
+# --- Class registry: identity, hierarchy, construction ----------------
+#
+# The tables above describe the callable surface; this section makes
+# the table a proper class registry by giving every builtin class an
+# identity (cid), a hierarchy (base), and a construction rule. The
+# shape mirrors the user-class runtime metadata (`wires.genClassDef`
+# emits name/cid/base/ctor/__new/methods/statics), so a future
+# follow-up can materialize builtin class objects with the same
+# machinery (`jsGetMethod`/`jsGetStatic`/`jsInstanceof` already walk
+# that shape).
+#
+# Cid reservation: user-class brands are `line * 1_000_000 + col`
+# (source positions, so always >= 1_000_000). Builtin cids live below
+# that split and can never collide.
+
+proc builtinCid*(name: string): int64 =
+  ## Registry identity for a builtin class name, or 0 when unknown.
+  case name
+  of "Object": 1
+  of "Array": 2
+  of "String": 3
+  of "Math": 4
+  of "JSON": 5
+  of "Error": 6
+  of "TypeError": 7
+  of "RangeError": 8
+  of "SyntaxError": 9
+  of "ReferenceError": 10
+  of "URIError": 11
+  of "EvalError": 12
+  of "Function": 13
+  of "Number": 14
+  of "Boolean": 15
+  else: 0
+
+proc builtinBase*(name: string): string =
+  ## Direct base class name, or "" for none. `Array` extends `Object`
+  ## (like JS); each Error subtype extends `Error`; namespaces and
+  ## primitives have no base.
+  case name
+  of "Array": "Object"
+  of "TypeError", "RangeError", "SyntaxError", "ReferenceError",
+      "URIError", "EvalError":
+    "Error"
+  else: ""
+
+proc builtinCtorKind*(name: string): JsCtorKind =
+  ## How `new Name(...)` (and plain calls) behave. Unknown names are
+  ## `ckNone` (no construction), like the Math/JSON namespaces.
+  case name
+  of "Error", "TypeError", "RangeError", "SyntaxError",
+      "ReferenceError", "URIError", "EvalError",
+      "String", "Number", "Boolean":
+    ckCallable
+  of "Array", "Object":
+    ckLoud
+  else:
+    ckNone
+
+proc allBuiltinCtorNames*(): seq[string] =
+  ## Every known builtin constructor name: table classes, the Error
+  ## family, and the primitive/Function builtins (deduped; `String`
+  ## is deliberately in both the table and the primitives list).
+  for c in JsBuiltinClasses:
+    if c.name notin result:
+      result.add(c.name)
+  for n in JsErrorCtors:
+    if n notin result:
+      result.add(n)
+  for n in JsOtherBuiltinCtors:
+    if n notin result:
+      result.add(n)
+
+proc validateRegistry*() =
+  ## Static consistency of the registry; raises `CatchableError` on
+  ## drift (called by `libsystem.loadLibrary`, so a bad table fails
+  ## every native run loudly instead of miscompiling silently).
+  const maxBuiltinCid = 1_000_000
+  var seenCids: seq[int64] = @[]
+  for nm in allBuiltinCtorNames():
+    let cid = builtinCid(nm)
+    if cid <= 0:
+      raise newException(CatchableError,
+        "classlib: builtin class without cid: " & nm)
+    if cid >= maxBuiltinCid:
+      raise newException(CatchableError,
+        "classlib: builtin cid collides with user brands: " & nm)
+    if cid in seenCids:
+      raise newException(CatchableError,
+        "classlib: duplicate builtin cid for: " & nm)
+    seenCids.add(cid)
+    let base = builtinBase(nm)
+    if base.len > 0 and builtinCid(base) == 0:
+      raise newException(CatchableError,
+        "classlib: unknown base `" & base & "` for: " & nm)
+  for c in JsBuiltinClasses:
+    var staticNames: seq[string] = @[]
+    for s in c.statics:
+      if s.jsName in staticNames:
+        raise newException(CatchableError,
+          "classlib: duplicate static `" & c.name & "." & s.jsName & "`")
+      staticNames.add(s.jsName)
+      case s.kind
+      of skConst:
+        if s.impl.len > 0:
+          raise newException(CatchableError,
+            "classlib: const static carries an impl: " & c.name & "." &
+            s.jsName)
+      of skFold:
+        if s.arity != -1:
+          raise newException(CatchableError,
+            "classlib: fold static needs arity -1: " & c.name & "." &
+            s.jsName)
+      of skCall:
+        if s.arity < 0:
+          raise newException(CatchableError,
+            "classlib: static needs arity >= 0: " & c.name & "." &
+            s.jsName)
+      if s.kind != skConst and s.impl.len == 0:
+        raise newException(CatchableError,
+          "classlib: static without impl: " & c.name & "." & s.jsName)
+    var memberNames: seq[string] = @[]
+    for m in c.members:
+      if m.jsName in memberNames:
+        raise newException(CatchableError,
+          "classlib: duplicate member `" & c.name & "#" & m.jsName & "`")
+      memberNames.add(m.jsName)
+      if m.impl.len == 0:
+        raise newException(CatchableError,
+          "classlib: member without impl: " & c.name & "#" & m.jsName)
+      if m.kind == dkFold:
+        if m.arity != -1:
+          raise newException(CatchableError,
+            "classlib: fold member needs arity -1: " & c.name & "#" &
+            m.jsName)
+      elif m.arity < 1:
+        raise newException(CatchableError,
+          "classlib: member needs arity >= 1 (receiver): " & c.name &
+          "#" & m.jsName)
+  for cb in JsCallbackMethods:
+    if findProtoMember(cb).found:
+      raise newException(CatchableError,
+        "classlib: callback method also has a builtin desugar: " & cb)
+  for e in JsErrorCtors:
+    for c in JsBuiltinClasses:
+      if c.name == e:
+        raise newException(CatchableError,
+          "classlib: Error ctor collides with a table class: " & e)
+    if e in JsOtherBuiltinCtors:
+      raise newException(CatchableError,
+        "classlib: Error ctor collides with a primitive builtin: " & e)

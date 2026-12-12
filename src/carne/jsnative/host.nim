@@ -672,7 +672,7 @@ proc fastBridgeArg(slot: int64, kind: int32): Value {.inline.} =
     of tyFloat: initValue(cast[float64](slot))
     else: initValue(slot)
 
-proc fastLenOf(procId: int32, flatArgs: ptr int64, argc: int32,
+proc fastLenOf*(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## Fast bridge for `jsLenOf`: lenient `.length` (arrays and strings,
   ## nil otherwise), mirroring the host registration exactly. Misses
@@ -699,7 +699,7 @@ proc fastLenOf(procId: int32, flatArgs: ptr int64, argc: int32,
   except CatchableError:
     return jitRootValue(nil)
 
-proc fastArrCmp(procId: int32, flatArgs: ptr int64, argc: int32,
+proc fastArrCmp*(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## Fast bridge for `arrCmp(a, i, j, op)`: the compare-idiom desugar
   ## target. Zero-alloc fast path for plain arrays with int indices and
@@ -756,7 +756,7 @@ proc fastArrCmp(procId: int32, flatArgs: ptr int64, argc: int32,
   except CatchableError:
     return 0
 
-proc fastOptIdx(procId: int32, flatArgs: ptr int64, argc: int32,
+proc fastOptIdx*(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## Fast bridge for `optIdx(o, i)`: element/field read, nil on miss.
   ## Zero-boxing fast path for plain arrays with int indices and
@@ -798,7 +798,7 @@ proc fastOptIdx(procId: int32, flatArgs: ptr int64, argc: int32,
   except CatchableError:
     return jitRootValue(nil)
 
-proc fastOptSet(procId: int32, flatArgs: ptr int64, argc: int32,
+proc fastOptSet*(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## Fast bridge for `optSet(o, k, v)`: element/field store, returns the
   ## assigned value. Zero-boxing fast path for plain arrays with int
@@ -866,7 +866,7 @@ proc fastOptSet(procId: int32, flatArgs: ptr int64, argc: int32,
         if argTypes == nil: tyAny.int32 else: tys[2]), true)
     return jitRootValue(nil)
 
-proc fastAdd(procId: int32, flatArgs: ptr int64, argc: int32,
+proc fastAdd*(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## Fast bridge for `jsAdd` (dynamic `+`): two allocation-free inline
   ## paths plus an exact slow fallback, all packing like the generic
@@ -991,19 +991,12 @@ proc fastAdd(procId: int32, flatArgs: ptr int64, argc: int32,
 
 proc installJsHost*(script: Script, module: Module, argv: seq[string] = @[]) =
   ## Installs the JS host surface. `argv` is captured per run (the full
-  ## `["carne", script, ...]` vector) for `process.argv`.
+  ## `["carne", script, ...]` vector) for `process.argv`. Assumes the
+  ## module already carries system types/ops and the JIT fast bridges:
+  ## the single entry point is `libsystem.loadLibrary` (tim
+  ## `loadLibrary` shape), which owns module lifecycle plus the
+  ## class-table coverage check.
   randomize()
-  module.initSystemTypes()
-  script.initSystemOps(module)
-  # JIT fast bridges (see above): keyed by (name, arity), both the
-  # registration spelling and the lowered runtime name.
-  for (nm, ar, fn) in [("arrCmp", 4, fastArrCmp), ("arrcmp", 4, fastArrCmp),
-      ("optIdx", 2, fastOptIdx), ("optidx", 2, fastOptIdx),
-      ("optSet", 3, fastOptSet), ("optset", 3, fastOptSet),
-      ("jsAdd", 2, fastAdd), ("jsadd", 2, fastAdd),
-      ("jsLenOf", 1, fastLenOf), ("jslenof", 1, fastLenOf)]:
-    registerJitForeignFast(nm, JitForeignFast(arity: ar,
-      bridgeFn: cast[pointer](fn)))
 
   script.addProc(module, "toStr", @[paramDef("v", ttyAny)], ttyString,
     proc (args: StackView, argc: int): Value =
