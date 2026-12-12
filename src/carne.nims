@@ -5,6 +5,7 @@
 --define:features.nimcypher.nimdynasm
 --define:features.vancode.dynGetField
 --define:features.vancode.disableUFCS
+--define:features.vancode.discardAny
 --define:vancodeGradualTypes
 --define:vancodeJitNim
 
