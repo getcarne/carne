@@ -4,9 +4,10 @@
 # tim's `engine/stdlib/libsystem.loadLibrary` step for step:
 # - `newModule("jsnative", ...)` like `newModule("system", ...)`
 # - `initSystemTypes` / `initSystemOps` (same calls tim makes)
-# - host surface via `host` section registrars (ForeignProc bodies stay
-#   in `host.nim`; registration order lives here, following the
-#   classlib table: base, operators, patterns, namespaces, prototypes,
+# - host surface via section registrars plus the table-driven
+#   `registerJsBuiltins` loop below (ForeignProc bodies stay in
+#   `host.nim`; registration order lives here, following the classlib
+#   table: base, operators, patterns, globals, mutators, builtins,
 #   classes). JIT fast bridges register here too, with the bridge
 #   bodies exported from `host`.
 # - class-table coverage: every impl the `classlib` registry names must
@@ -16,9 +17,7 @@
 # - `classlib.validateRegistry` (static table consistency: cids,
 #   bases, arities, callback separation)
 #
-# Next: table-driven `addProc` loops over the classlib rows, with host
-# keeping the impl bodies as named `ForeignProc`s. A further follow-up
-# can materialize builtin class objects with the user-class metadata
+# Next: materialize builtin class objects with the user-class metadata
 # shape (`wires.genClassDef` name/cid/base/ctor/__new/methods/statics);
 # the registry section of `classlib` already carries the identity half
 # (cids, bases, ctor kinds) for that.
@@ -30,6 +29,30 @@ import pkg/vancode/interpreter/stdlib/syslib
 import pkg/vancode/interpreter/jit/[jit_values, compiler_bridge]
 import ./host
 import ./classlib
+
+proc regBuiltin(script: Script, module: Module, seen: var seq[string],
+    implName: string, params: openArray[string], ret: TypeKind) =
+  ## Register one class-table impl (skips twins already registered).
+  if implName in seen:
+    return
+  seen.add(implName)
+  var ps: seq[TempParamDef] = @[]
+  for p in params:
+    ps.add(paramDef(p, ttyAny))
+  script.addProc(module, implName, ps, ret, impl = builtinImpl(implName))
+
+proc registerJsBuiltins*(script: Script, module: Module) =
+  ## Register every class-table builtin from its row: host params and
+  ## the exact declared return type come straight from the table, the
+  ## body from `host.builtinImpl`. Twins share one registration (first
+  ## row wins; later duplicates are skipped, never re-registered).
+  var done: seq[string] = @[]
+  for c in JsBuiltinClasses:
+    for s in c.statics:
+      if s.kind != skConst:
+        regBuiltin(script, module, done, s.impl, s.params, s.retTy)
+    for m in c.members:
+      regBuiltin(script, module, done, m.impl, m.params, m.retTy)
 
 proc loadLibrary*(script: Script, sourceURL: string,
     argv: seq[string] = @[]): Module =
@@ -53,8 +76,9 @@ proc loadLibrary*(script: Script, sourceURL: string,
   registerJsBase(script, result, argv)
   registerJsOperators(script, result)
   registerJsPatterns(script, result)
-  registerJsNamespaces(script, result)
-  registerJsPrototypes(script, result)
+  registerJsGlobals(script, result)
+  registerJsMutators(script, result)
+  registerJsBuiltins(script, result)
   registerJsClasses(script, result)
   validateRegistry()
   for impl in hostImplNames():

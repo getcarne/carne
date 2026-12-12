@@ -3,9 +3,10 @@
 # Single source of truth for the JS-visible standard library surface.
 # The parser resolves `Math.*`, `Object.*`, `Array.*`, `JSON.*` statics
 # and every prototype method through this table (no hardcoded class or
-# method lists in the parser); the host registers the same `impl`
-# names. `impl` names are internal (never JS-visible); what matters is
-# that every table row names a registered host proc, which
+# method lists in the parser); `libsystem` registers the same `impl`
+# names with the recorded `params`/`retTy` signatures. `impl` names
+# are internal (never JS-visible); what matters is that every table
+# row names a host proc the lookup provides, which
 # `tests/test_classlib.nim` checks row by row (resolution + JSC
 # parity), so adding a builtin means adding a row, not a branch.
 #
@@ -20,7 +21,12 @@
 # identity shape as user-class metadata; `libsystem.loadLibrary`
 # validates it on every native run.
 
+# NOTE: `wires` stays the first import (extension-before-import, like
+# every module that pulls VanCode): `extendEnum NodeKind` has to run
+# before `vancode/interpreter/ast` is analyzed.
+import ./wires
 import std/strutils
+import pkg/vancode/interpreter/sym
 
 type
   JsRetTy* = enum
@@ -46,6 +52,9 @@ type
   JsMember* = tuple
     jsName: string   ## JS-visible method name
     impl: string     ## host proc name (internal, never JS-visible)
+    params: seq[string] ## host param names in order (all `ttyAny`)
+    retTy: TypeKind  ## exact declared host return type (drives `addProc`;
+                     ## `ret` below is the coarser static-analysis lattice)
     arity: int       ## exact host arity INCLUDING receiver (-1 = variadic fold)
     kind: JsDesugarKind
     ret: JsRetTy
@@ -60,6 +69,9 @@ type
 
   JsStatic* = tuple
     jsName, impl: string
+    params: seq[string] ## host param names in order (all `ttyAny`)
+    retTy: TypeKind  ## exact declared host return type (skConst: float
+                     ## literal type, kept for uniformity)
     arity: int       ## exact host arity (-1 = variadic fold)
     kind: JsStaticKind
     constVal: float  ## only for skConst
@@ -82,90 +94,90 @@ type
 
 const
   JsArrayMembers*: seq[JsMember] = @[
-    (jsName: "push", impl: "arrPush", arity: 2, kind: dkPush,
+    (jsName: "push", impl: "arrPush", params: @["a", "v"], retTy: ttyInt, arity: 2, kind: dkPush,
       ret: retInt),
-    (jsName: "pop", impl: "arrPop", arity: 1, kind: dkPop,
+    (jsName: "pop", impl: "arrPop", params: @["a"], retTy: ttyAny, arity: 1, kind: dkPop,
       ret: retUnknown),
-    (jsName: "slice", impl: "jsSlice", arity: 3, kind: dkPlain,
+    (jsName: "slice", impl: "jsSlice", params: @["v", "a", "b"], retTy: ttyAny, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "concat", impl: "jsConcat", arity: -1, kind: dkFold,
+    (jsName: "concat", impl: "jsConcat", params: @["v", "w"], retTy: ttyAny, arity: -1, kind: dkFold,
       ret: retUnknown),
-    (jsName: "join", impl: "arrJoin", arity: 2, kind: dkPlain,
+    (jsName: "join", impl: "arrJoin", params: @["a", "s"], retTy: ttyString, arity: 2, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "indexOf", impl: "jsIndexOf", arity: 3, kind: dkPlain,
+    (jsName: "indexOf", impl: "jsIndexOf", params: @["v", "w", "p"], retTy: ttyInt, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "lastIndexOf", impl: "jsLastIndexOf", arity: 3,
+    (jsName: "lastIndexOf", impl: "jsLastIndexOf", params: @["v", "w", "p"], retTy: ttyInt, arity: 3,
       kind: dkPlain, ret: retUnknown),
-    (jsName: "includes", impl: "jsIncludes", arity: 3, kind: dkPlain,
+    (jsName: "includes", impl: "jsIncludes", params: @["v", "w", "p"], retTy: ttyBool, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "reverse", impl: "arrReverse", arity: 1, kind: dkPlain,
+    (jsName: "reverse", impl: "arrReverse", params: @["a"], retTy: ttyArray, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "shift", impl: "arrShift", arity: 1, kind: dkPlain,
+    (jsName: "shift", impl: "arrShift", params: @["a"], retTy: ttyAny, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "unshift", impl: "arrUnshift", arity: 2, kind: dkPackRest,
+    (jsName: "unshift", impl: "arrUnshift", params: @["a", "items"], retTy: ttyInt, arity: 2, kind: dkPackRest,
       ret: retUnknown),
-    (jsName: "at", impl: "jsAt", arity: 2, kind: dkPlain,
+    (jsName: "at", impl: "jsAt", params: @["v", "i"], retTy: ttyAny, arity: 2, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "fill", impl: "arrFill", arity: 4, kind: dkPlain,
+    (jsName: "fill", impl: "arrFill", params: @["a", "v", "s", "e"], retTy: ttyArray, arity: 4, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "splice", impl: "arrSplice", arity: 4, kind: dkSplice,
+    (jsName: "splice", impl: "arrSplice", params: @["a", "s", "d", "items"], retTy: ttyArray, arity: 4, kind: dkSplice,
       ret: retUnknown),
-    (jsName: "sort", impl: "arrSort", arity: 1, kind: dkSort,
+    (jsName: "sort", impl: "arrSort", params: @["a"], retTy: ttyArray, arity: 1, kind: dkSort,
       ret: retUnknown),
   ]
 
   JsStringMembers*: seq[JsMember] = @[
     # Twins share the array/string combined host procs (the receiver
     # type is statically unknown, so dispatch is runtime).
-    (jsName: "slice", impl: "jsSlice", arity: 3, kind: dkPlain,
+    (jsName: "slice", impl: "jsSlice", params: @["v", "a", "b"], retTy: ttyAny, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "concat", impl: "jsConcat", arity: -1, kind: dkFold,
+    (jsName: "concat", impl: "jsConcat", params: @["v", "w"], retTy: ttyAny, arity: -1, kind: dkFold,
       ret: retUnknown),
-    (jsName: "indexOf", impl: "jsIndexOf", arity: 3, kind: dkPlain,
+    (jsName: "indexOf", impl: "jsIndexOf", params: @["v", "w", "p"], retTy: ttyInt, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "lastIndexOf", impl: "jsLastIndexOf", arity: 3,
+    (jsName: "lastIndexOf", impl: "jsLastIndexOf", params: @["v", "w", "p"], retTy: ttyInt, arity: 3,
       kind: dkPlain, ret: retUnknown),
-    (jsName: "includes", impl: "jsIncludes", arity: 3, kind: dkPlain,
+    (jsName: "includes", impl: "jsIncludes", params: @["v", "w", "p"], retTy: ttyBool, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "at", impl: "jsAt", arity: 2, kind: dkPlain,
+    (jsName: "at", impl: "jsAt", params: @["v", "i"], retTy: ttyAny, arity: 2, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "charAt", impl: "strCharAt", arity: 2, kind: dkPlain,
+    (jsName: "charAt", impl: "strCharAt", params: @["s", "i"], retTy: ttyString, arity: 2, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "charCodeAt", impl: "strCharCodeAt", arity: 2,
+    (jsName: "charCodeAt", impl: "strCharCodeAt", params: @["s", "i"], retTy: ttyInt, arity: 2,
       kind: dkPlain, ret: retUnknown),
-    (jsName: "substring", impl: "strSubstring", arity: 3, kind: dkPlain,
+    (jsName: "substring", impl: "strSubstring", params: @["s", "a", "b"], retTy: ttyString, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "substr", impl: "strSubstr", arity: 3, kind: dkPlain,
+    (jsName: "substr", impl: "strSubstr", params: @["s", "a", "b"], retTy: ttyString, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "split", impl: "strSplit", arity: 3, kind: dkPlain,
+    (jsName: "split", impl: "strSplit", params: @["s", "d", "l"], retTy: ttyArray, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "toUpperCase", impl: "strUpper", arity: 1, kind: dkPlain,
+    (jsName: "toUpperCase", impl: "strUpper", params: @["s"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "toLowerCase", impl: "strLower", arity: 1, kind: dkPlain,
+    (jsName: "toLowerCase", impl: "strLower", params: @["s"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "trim", impl: "strTrim", arity: 1, kind: dkPlain,
+    (jsName: "trim", impl: "strTrim", params: @["s"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "trimStart", impl: "strTrimStart", arity: 1, kind: dkPlain,
+    (jsName: "trimStart", impl: "strTrimStart", params: @["s"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "trimLeft", impl: "strTrimStart", arity: 1, kind: dkPlain,
+    (jsName: "trimLeft", impl: "strTrimStart", params: @["s"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "trimEnd", impl: "strTrimEnd", arity: 1, kind: dkPlain,
+    (jsName: "trimEnd", impl: "strTrimEnd", params: @["s"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "trimRight", impl: "strTrimEnd", arity: 1, kind: dkPlain,
+    (jsName: "trimRight", impl: "strTrimEnd", params: @["s"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "startsWith", impl: "strStartsWith", arity: 3,
+    (jsName: "startsWith", impl: "strStartsWith", params: @["s", "w", "p"], retTy: ttyBool, arity: 3,
       kind: dkPlain, ret: retUnknown),
-    (jsName: "endsWith", impl: "strEndsWith", arity: 3, kind: dkPlain,
+    (jsName: "endsWith", impl: "strEndsWith", params: @["s", "w", "e"], retTy: ttyBool, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "repeat", impl: "strRepeat", arity: 2, kind: dkPlain,
+    (jsName: "repeat", impl: "strRepeat", params: @["s", "c"], retTy: ttyString, arity: 2, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "padStart", impl: "strPadStart", arity: 3, kind: dkPlain,
+    (jsName: "padStart", impl: "strPadStart", params: @["s", "l", "p"], retTy: ttyString, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "padEnd", impl: "strPadEnd", arity: 3, kind: dkPlain,
+    (jsName: "padEnd", impl: "strPadEnd", params: @["s", "l", "p"], retTy: ttyString, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "replace", impl: "strReplace", arity: 3, kind: dkPlain,
+    (jsName: "replace", impl: "strReplace", params: @["s", "w", "r"], retTy: ttyString, arity: 3, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "toString", impl: "toStr", arity: 1, kind: dkPlain,
+    (jsName: "toString", impl: "toStr", params: @["v"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retString),
   ]
 
@@ -177,72 +189,72 @@ const
     ## class callbacks cannot round-trip through the VM yet).
 
   JsMathStatics*: seq[JsStatic] = @[
-    (jsName: "floor", impl: "Math_floor", arity: 1, kind: skCall,
+    (jsName: "floor", impl: "Math_floor", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "ceil", impl: "Math_ceil", arity: 1, kind: skCall,
+    (jsName: "ceil", impl: "Math_ceil", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "round", impl: "Math_round", arity: 1, kind: skCall,
+    (jsName: "round", impl: "Math_round", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "trunc", impl: "Math_trunc", arity: 1, kind: skCall,
+    (jsName: "trunc", impl: "Math_trunc", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "abs", impl: "Math_abs", arity: 1, kind: skCall,
+    (jsName: "abs", impl: "Math_abs", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "sqrt", impl: "Math_sqrt", arity: 1, kind: skCall,
+    (jsName: "sqrt", impl: "Math_sqrt", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "cbrt", impl: "Math_cbrt", arity: 1, kind: skCall,
+    (jsName: "cbrt", impl: "Math_cbrt", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "exp", impl: "Math_exp", arity: 1, kind: skCall,
+    (jsName: "exp", impl: "Math_exp", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "log", impl: "Math_log", arity: 1, kind: skCall,
+    (jsName: "log", impl: "Math_log", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "log10", impl: "Math_log10", arity: 1, kind: skCall,
+    (jsName: "log10", impl: "Math_log10", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "log2", impl: "Math_log2", arity: 1, kind: skCall,
+    (jsName: "log2", impl: "Math_log2", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "sin", impl: "Math_sin", arity: 1, kind: skCall,
+    (jsName: "sin", impl: "Math_sin", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "cos", impl: "Math_cos", arity: 1, kind: skCall,
+    (jsName: "cos", impl: "Math_cos", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "tan", impl: "Math_tan", arity: 1, kind: skCall,
+    (jsName: "tan", impl: "Math_tan", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "max", impl: "Math_max", arity: -1, kind: skFold,
+    (jsName: "max", impl: "Math_max", params: @["a", "b"], retTy: ttyFloat, arity: -1, kind: skFold,
       constVal: 0.0, ret: retFloat),
-    (jsName: "min", impl: "Math_min", arity: -1, kind: skFold,
+    (jsName: "min", impl: "Math_min", params: @["a", "b"], retTy: ttyFloat, arity: -1, kind: skFold,
       constVal: 0.0, ret: retFloat),
-    (jsName: "pow", impl: "Math_pow", arity: 2, kind: skCall,
+    (jsName: "pow", impl: "Math_pow", params: @["a", "b"], retTy: ttyFloat, arity: 2, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "random", impl: "Math_random", arity: 0, kind: skCall,
+    (jsName: "random", impl: "Math_random", params: @[], retTy: ttyFloat, arity: 0, kind: skCall,
       constVal: 0.0, ret: retFloat),
-    (jsName: "PI", impl: "", arity: 0, kind: skConst,
+    (jsName: "PI", impl: "", params: @[], retTy: ttyFloat, arity: 0, kind: skConst,
       constVal: 3.141592653589793, ret: retFloat),
-    (jsName: "E", impl: "", arity: 0, kind: skConst,
+    (jsName: "E", impl: "", params: @[], retTy: ttyFloat, arity: 0, kind: skConst,
       constVal: 2.718281828459045, ret: retFloat),
   ]
 
   JsObjectStatics*: seq[JsStatic] = @[
-    (jsName: "keys", impl: "objKeys", arity: 1, kind: skCall,
+    (jsName: "keys", impl: "objKeys", params: @["o"], retTy: ttyArray, arity: 1, kind: skCall,
       constVal: 0.0, ret: retUnknown),
-    (jsName: "values", impl: "objValues", arity: 1, kind: skCall,
+    (jsName: "values", impl: "objValues", params: @["o"], retTy: ttyArray, arity: 1, kind: skCall,
       constVal: 0.0, ret: retUnknown),
-    (jsName: "entries", impl: "objEntries", arity: 1, kind: skCall,
+    (jsName: "entries", impl: "objEntries", params: @["o"], retTy: ttyArray, arity: 1, kind: skCall,
       constVal: 0.0, ret: retUnknown),
-    (jsName: "assign", impl: "objAssign", arity: 2, kind: skCall,
+    (jsName: "assign", impl: "objAssign", params: @["t", "s"], retTy: ttyAny, arity: 2, kind: skCall,
       constVal: 0.0, ret: retUnknown),
-    (jsName: "hasOwn", impl: "objHasOwn", arity: 2, kind: skCall,
+    (jsName: "hasOwn", impl: "objHasOwn", params: @["o", "k"], retTy: ttyBool, arity: 2, kind: skCall,
       constVal: 0.0, ret: retBool),
-    (jsName: "fromEntries", impl: "objFromEntries", arity: 1,
+    (jsName: "fromEntries", impl: "objFromEntries", params: @["a"], retTy: ttyAny, arity: 1,
       kind: skCall, constVal: 0.0, ret: retUnknown),
   ]
 
   JsArrayStatics*: seq[JsStatic] = @[
-    (jsName: "isArray", impl: "jsIsArray", arity: 1, kind: skCall,
+    (jsName: "isArray", impl: "jsIsArray", params: @["v"], retTy: ttyBool, arity: 1, kind: skCall,
       constVal: 0.0, ret: retBool),
   ]
 
   JsJsonStatics*: seq[JsStatic] = @[
-    (jsName: "parse", impl: "jsonParse", arity: 1, kind: skCall,
+    (jsName: "parse", impl: "jsonParse", params: @["s"], retTy: ttyJson, arity: 1, kind: skCall,
       constVal: 0.0, ret: retUnknown),
-    (jsName: "stringify", impl: "jsonStringify", arity: 1, kind: skCall,
+    (jsName: "stringify", impl: "jsonStringify", params: @["v"], retTy: ttyAny, arity: 1, kind: skCall,
       constVal: 0.0, ret: retString),
   ]
 
@@ -281,7 +293,7 @@ proc findStatic*(cls, name: string): tuple[found: bool, st: JsStatic] =
       for s in c.statics:
         if s.jsName == name:
           return (true, s)
-  (false, (jsName: "", impl: "", arity: 0, kind: skCall, constVal: 0.0,
+  (false, (jsName: "", impl: "", params: @[], retTy: ttyFloat, arity: 0, kind: skCall, constVal: 0.0,
     ret: retUnknown))
 
 proc findProtoMember*(name: string): tuple[found: bool, m: JsMember] =
@@ -291,7 +303,7 @@ proc findProtoMember*(name: string): tuple[found: bool, m: JsMember] =
     for m in c.members:
       if m.jsName == name:
         return (true, m)
-  (false, (jsName: "", impl: "", arity: 0, kind: dkPlain,
+  (false, (jsName: "", impl: "", params: @[], retTy: ttyFloat, arity: 0, kind: dkPlain,
     ret: retUnknown))
 
 proc isBuiltinProtoMethod*(name: string): bool =
@@ -451,15 +463,27 @@ proc validateRegistry*() =
           raise newException(CatchableError,
             "classlib: const static carries an impl: " & c.name & "." &
             s.jsName)
+        if s.params.len != 0:
+          raise newException(CatchableError,
+            "classlib: const static carries params: " & c.name & "." &
+            s.jsName)
       of skFold:
         if s.arity != -1:
           raise newException(CatchableError,
             "classlib: fold static needs arity -1: " & c.name & "." &
             s.jsName)
+        if s.params.len != 2:
+          raise newException(CatchableError,
+            "classlib: fold static needs 2 pairwise params: " & c.name &
+            "." & s.jsName)
       of skCall:
         if s.arity < 0:
           raise newException(CatchableError,
             "classlib: static needs arity >= 0: " & c.name & "." &
+            s.jsName)
+        if s.params.len != s.arity:
+          raise newException(CatchableError,
+            "classlib: static params/arity mismatch: " & c.name & "." &
             s.jsName)
       if s.kind != skConst and s.impl.len == 0:
         raise newException(CatchableError,
@@ -478,10 +502,19 @@ proc validateRegistry*() =
           raise newException(CatchableError,
             "classlib: fold member needs arity -1: " & c.name & "#" &
             m.jsName)
+        if m.params.len != 2:
+          raise newException(CatchableError,
+            "classlib: fold member needs 2 pairwise params: " & c.name &
+            "#" & m.jsName)
       elif m.arity < 1:
         raise newException(CatchableError,
           "classlib: member needs arity >= 1 (receiver): " & c.name &
           "#" & m.jsName)
+      else:
+        if m.params.len != m.arity:
+          raise newException(CatchableError,
+            "classlib: member params/arity mismatch: " & c.name & "#" &
+            m.jsName)
   for cb in JsCallbackMethods:
     if findProtoMember(cb).found:
       raise newException(CatchableError,

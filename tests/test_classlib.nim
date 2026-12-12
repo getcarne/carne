@@ -4,6 +4,7 @@ import carne/runtime
 import carne/jsnative/classlib
 import carne/jsnative/parser
 import carne/jsnative/libsystem
+import carne/jsnative/host
 import pkg/vancode/interpreter/[chunk, sym]
 
 # The class table is the single source of truth for the builtin
@@ -109,3 +110,7 @@ suite "class registry + libsystem":
     let m = loadLibrary(sc, "reg.js", @[])
     for impl in hostImplNames():
       check m.functions.hasKey(lowerName(impl))
+
+  test "builtinImpl resolves every table impl":
+    for impl in hostImplNames():
+      check builtinImpl(impl) != nil
