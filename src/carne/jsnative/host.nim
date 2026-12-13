@@ -18,7 +18,8 @@
 #   for `.length`: arrays/strings, nil otherwise)
 # - `+` for string combos, `==`/`!=` strict, `**`, dynamic `- * / %
 #   < <= > >=` fallbacks, `optGet`/`optIdx` (`?.` chains), `len`
-#   (for-of desugar; strict, raises on non-arrays), `seq2` (comma desugar)
+#   (for-of desugar; strict, raises on non-arrays). Comma sequences
+#   are core `nkTuple` now (no host helper).
 # - `jsAdd/jsSub/jsMul/jsMod/jsEq/jsNe/jsLt/jsLe/jsGt/jsGe`: the same
 #   operators under distinct names for explicit dynamic dispatch (the
 #   parser emits them when an operand is statically `any`, where the
@@ -2083,7 +2084,7 @@ proc registerJsBase*(script: Script, module: Module, argv: seq[string]) =
 proc registerJsOperators*(script: Script, module: Module) =
   ## JS operators for dynamic operands and static/dynamic mixes
   ## (`+`, strict `==`/`!=`, arithmetic fallbacks, `jsDiv`, `jsTypeof`,
-  ## `seq2`, unary `jsNeg`/`jsPos`, relational fallbacks, `jsNot`,
+  ## unary `jsNeg`/`jsPos`, relational fallbacks, `jsNot`,
   ## bitwise ops, `**`, and `len`).
   # JS `+`: string concat when either side is a string, numeric add
   # otherwise (bool/nil coerce via ToNumber). Builtins cover statically
@@ -2222,16 +2223,6 @@ proc registerJsOperators*(script: Script, module: Module) =
         else: result = initValue("object")
       except CatchableError:
         result = initValue("undefined")
-  )
-
-  # `seq2(a, b)`: comma-sequence value (evaluates both, yields `b`).
-  # Used by the paren-group comma desugar.
-  script.addProc(module, "seq2",
-    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      if argc < 2:
-        return nil
-      result = args[1]
   )
 
   # `jsNeg`/`jsPos`: unary `-`/`+` via ToNumber. The parser desugars every

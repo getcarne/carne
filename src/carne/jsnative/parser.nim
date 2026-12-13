@@ -34,7 +34,7 @@
 # - expressions: full JS precedence (`=`, `?:`, `||`, `??`, `&&`, `|`,
 #   `^`, `&`, `== != === !==`, `< <= > >=`, `<< >> >>>`, `+ -`, `* / %`,
 #   `**`), assignment/compound forms, unary `- + ! ~ typeof`,
-#   calls, `a.b`, `a[i]`, paren-group comma sequences (via `seq2`)
+#   calls, `a.b`, `a[i]`, paren-group comma sequences (one flat `nkTuple`)
 # - `Array.push(v[, ...])` / `Array.pop()`, `slice`, `concat`, `join`,
 #   `indexOf` / `lastIndexOf` / `includes`, `reverse`, `shift`,
 #   `unshift`, `at`, `fill`, `splice`, default `sort`, and the `String`
@@ -1127,7 +1127,7 @@ proc isPureHostCall*(name: string): bool =
       "jsbitxor", "jsshl", "jsshr", "jsushr", "jsbitnot", "len",
       "arrswap", "arrcmp",
       "optget", "optidx", "optset", "sysgetfield", "jslenof",
-      "seq2", "patroot", "patrootarr",
+      "patroot", "patrootarr",
       "arrspread", "arrtail", "objrest", "objput", "jsdelete",
       "jsinstanceof", "jsgetmethod", "jsallocclass", "jsgetstatic",
       "jsprivget", "jsprivset", "parseint", "parsefloat",
@@ -1171,6 +1171,14 @@ proc inferTy(p: Parser, n: Node): JsTy =
   of nkString: jtString
   of nkBool: jtBool
   of nkArray: jtArray
+  of nkTuple:
+    # sequence yields its last child (named slots yield the value side).
+    if n.len == 0:
+      return jtUnknown
+    let last = n[^1]
+    if last.kind == nkColon and last.len >= 2:
+      return p.inferTy(last[1])
+    return p.inferTy(last)
   of nkIdent: p.lookupTy(n.ident)
   of nkPrefix:
     if n[0].kind == nkIdent and n[0].ident == "not": jtBool
@@ -1188,6 +1196,12 @@ proc inferTy(p: Parser, n: Node): JsTy =
     let op = n[0].ident
     if op == "=":
       return p.inferTy(n[2])
+    if op == ",":
+      # core `,` yields its right side (Carne emits `nkTuple` now,
+      # this covers hand-built infix commas).
+      if n.len == 3:
+        return p.inferTy(n[2])
+      return jtUnknown
     let ta = p.inferTy(n[1])
     let tb = p.inferTy(n[2])
     if op in ["+", "-", "*", "/", "%", "**"]:
@@ -1227,8 +1241,6 @@ proc inferTy(p: Parser, n: Node): JsTy =
       jtBool
     of "arrswap":
       jtUnknown
-    of "seq2":
-      if n.len == 3: p.inferTy(n[2]) else: jtUnknown
     else:
       jtUnknown
   else:
@@ -1660,9 +1672,9 @@ proc parsePrimary(p: var Parser): Node =
   of tkIdent:
     discard p.next()
     if t.s == "void":
-      # `void e` evaluates e and yields undefined (`seq2` already does
-      # exactly this: evaluate both, yield the second).
-      return ast.newTree(nkCall, ast.newIdent("seq2"), p.parseExpr(13),
+      # `void e` evaluates e and yields undefined (flat `nkTuple`
+      # keeps the left for effects and yields the right).
+      return ast.newTree(nkTuple, p.parseExpr(13),
         ast.newNil())
     if t.s == "delete":
       # `delete obj.key` / `delete obj[k]` remove the member (arrays get
@@ -1680,7 +1692,7 @@ proc parsePrimary(p: var Parser): Node =
       if target.kind == nkIdent:
         return ast.newTree(nkCall, ast.newIdent("jsDelete"),
           ast.newNil(), ast.newStringLit(target.ident))
-      return ast.newTree(nkCall, ast.newIdent("seq2"), target,
+      return ast.newTree(nkTuple, target,
         ast.newBoolLit(true))
     if t.s in ["await", "yield"]:
       raise err(t, "'" & t.s & "' is not yet supported in the native " &
@@ -1769,13 +1781,15 @@ proc parsePrimary(p: var Parser): Node =
         return result
       result = p.parseExpr()
       # comma sequences live in paren groups only (`(a, b, c)` evaluates
-      # left to right and yields the last). Desugared to nested `seq2`
-      # host calls: vancode's native `,` infix drops the wrong stack slot
-      # for non-void left sides (upstream quirk, see plans doc).
+      # left to right and yields the last) as one flat `nkTuple`
+      # (any-left discard fixed upstream in vancode 0.3.7).
+      var items: seq[Node] = @[result]
       while p.atPunct(","):
         discard p.next()
-        let rhs = p.parseExpr()
-        result = ast.newTree(nkCall, ast.newIdent("seq2"), result, rhs)
+        items.add(p.parseExpr())
+      if items.len > 1:
+        result = ast.newTree(nkTuple)
+        for it in items: result.add(it)
       p.expectPunct(")")
     elif t.s == "[":
       # array literal (holes are nil); `...s` spreads fold through
@@ -2025,12 +2039,15 @@ proc desugarBuiltinMethod(obj: Node, m: string, args: seq[Node],
     if args.len == 0:
       # `a.push()` with no args returns the length unchanged.
       return (true, ast.newTree(nkCall, ast.newIdent("jsLenOf"), obj))
-    var pushN = ast.newTree(nkCall, ast.newIdent(row.impl), obj, args[0])
+    var steps: seq[Node] = @[
+      ast.newTree(nkCall, ast.newIdent(row.impl), obj, args[0])]
     for i in 1 ..< args.len:
       # multi-push appends in order; the call value is the final
       # length, like JS (receiver evaluated per element: documented).
-      pushN = ast.newTree(nkCall, ast.newIdent("seq2"), pushN,
-        ast.newTree(nkCall, ast.newIdent(row.impl), obj, args[i]))
+      # One flat `nkTuple` chains the steps.
+      steps.add(ast.newTree(nkCall, ast.newIdent(row.impl), obj, args[i]))
+    var pushN = ast.newTree(nkTuple)
+    for s in steps: pushN.add(s)
     return (true, pushN)
   of dkPop:
     return (true, ast.newTree(nkCall, ast.newIdent(row.impl), obj))
@@ -2070,9 +2087,10 @@ proc desugarBuiltinStatic(recv: Node, st: JsStatic, args: seq[Node],
   ## Builtin static via an alias (`let A = Array; A.isArray(..)`):
   ## direct host call with NO receiver (statics take none, like the
   ## literal `Array.isArray` path, which never evaluates a receiver).
-  ## `seq2` keeps a side-effectful receiver evaluated once; the value
-  ## itself is ignored. `objAssign` packs sources and `max`/`min`
-  ## fold variadically, mirroring the literal paths in `desugarCall`.
+  ## A flat `nkTuple` keeps a side-effectful receiver evaluated once;
+  ## the value itself is ignored. `objAssign` packs sources and
+  ## `max`/`min` fold variadically, mirroring the literal paths in
+  ## `desugarCall`.
   var call: Node
   case st.kind
   of skConst:
@@ -2104,7 +2122,7 @@ proc desugarBuiltinStatic(recv: Node, st: JsStatic, args: seq[Node],
     else:
       call = ast.newTree(nkCall, ast.newIdent(st.impl))
       for a in args: call.add(a)
-  result = ast.newTree(nkCall, ast.newIdent("seq2"), recv, call)
+  result = ast.newTree(nkTuple, recv, call)
 
 proc desugarCall(callee: Node, args: seq[Node]): Node =
   # console.log/print/info/debug -> echo(toStr(a) + " " + ...);
