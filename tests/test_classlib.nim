@@ -114,3 +114,65 @@ suite "class registry + libsystem":
   test "builtinImpl resolves every table impl":
     for impl in hostImplNames():
       check builtinImpl(impl) != nil
+
+suite "builtin class objects":
+  # Builtins live on the user-class metadata shape (`name/cid/base/
+  # ctor/__new/methods/statics`), so dynamic paths treat them like
+  # user classes. Callable builtins (`Error` family, `Number`,
+  # `Boolean`) keep factory host procs (no same-named object).
+
+  test "builtin objects have user-class shape":
+    check runCodeEx("typeof Array;", engine = ekNative).output == "function"
+    check runCodeEx("typeof Object;", engine = ekNative).output == "function"
+    check runCodeEx("typeof String;", engine = ekNative).output == "function"
+    check runCodeEx("typeof Math;", engine = ekNative).output == "function"
+    check runCodeEx("typeof JSON;", engine = ekNative).output == "function"
+    check runCodeEx("typeof Function;", engine = ekNative).output == "function"
+    check runCodeEx("Array[\"name\"];", engine = ekNative).output == "Array"
+    check runCodeEx("Array[\"cid\"];", engine = ekNative).output == "2"
+    check runCodeEx("Object[\"cid\"];", engine = ekNative).output == "1"
+    check runCodeEx("Array[\"base\"][\"name\"];", engine = ekNative).output ==
+      "Object"
+    check runCodeEx("typeof Array[\"methods\"][\"push\"];", engine = ekNative).output ==
+      "function"
+    check runCodeEx("typeof Array[\"statics\"][\"isArray\"];", engine = ekNative).output ==
+      "function"
+    check runCodeEx("typeof Array[\"ctor\"];", engine = ekNative).output ==
+      "function"
+    check runCodeEx("typeof Array[\"__new\"];", engine = ekNative).output ==
+      "function"
+    check runCodeEx("Math[\"PI\"];", engine = ekNative).output ==
+      "3.141592653589793"
+
+  test "dynamic statics via alias":
+    check runCodeEx("let A = Array; A.isArray([]);", engine = ekNative).output ==
+      "true"
+    check runCodeEx("let A = Array; A.isArray({});", engine = ekNative).output ==
+      "false"
+    check runCodeEx("let O = Object; O.keys({a: 1}).length;", engine = ekNative).output ==
+      "1"
+    check runCodeEx("let M = Math; M.floor(1.7);", engine = ekNative).output ==
+      "1"
+    check runCodeEx("let M = Math; M.max(1, 2, 3);", engine = ekNative).output ==
+      "3"
+    check runCodeEx("let M = Math; M.PI;", engine = ekNative).output ==
+      "3.141592653589793"
+    check runCodeEx("let J = JSON; J.parse(\"[1]\").length;", engine = ekNative).output ==
+      "1"
+
+  test "dynamic instanceof via alias":
+    check runCodeEx("let B = Array; [] instanceof B;", engine = ekNative).output ==
+      "true"
+    check runCodeEx("let B = Array; ({} instanceof B);", engine = ekNative).output ==
+      "false"
+    check runCodeEx("let O = Object; ({} instanceof O);", engine = ekNative).output ==
+      "true"
+
+  test "findBuiltinStatic covers callable statics":
+    for c in JsBuiltinClasses:
+      for s in c.statics:
+        if s.kind != skConst:
+          check findBuiltinStatic(s.jsName).found
+    check not findBuiltinStatic("nope").found
+    # Consts are found (callers exclude them from calls, like `PI()`).
+    check findBuiltinStatic("PI").found

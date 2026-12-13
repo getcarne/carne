@@ -306,6 +306,21 @@ proc findProtoMember*(name: string): tuple[found: bool, m: JsMember] =
   (false, (jsName: "", impl: "", params: @[], retTy: ttyFloat, arity: 0, kind: dkPlain,
     ret: retUnknown))
 
+proc findBuiltinStatic*(name: string): tuple[found: bool, st: JsStatic] =
+  ## Look up a static name across all builtin classes (first hit wins;
+  ## statics are distinct, so order is irrelevant). Drives dynamic
+  ## static calls through an alias (`let A = Array; A.isArray(..)`):
+  ## the impl is known from the name alone, so no receiver is passed
+  ## (like the literal `Array.isArray` path, which never evaluates a
+  ## receiver). Consts are included in the search but callers must
+  ## exclude them (no impl to call, like `Math.PI()` throwing).
+  for c in JsBuiltinClasses:
+    for s in c.statics:
+      if s.jsName == name:
+        return (true, s)
+  (false, (jsName: "", impl: "", params: @[], retTy: ttyFloat, arity: 0,
+    kind: skCall, constVal: 0.0, ret: retUnknown))
+
 proc isBuiltinProtoMethod*(name: string): bool =
   ## Whether `name` has a builtin desugar (method-call sites route
   ## through `desugarCall`; anything else dispatches dynamically).
@@ -361,10 +376,10 @@ proc inferRet*(implLower: string): JsRetTy =
 # the table a proper class registry by giving every builtin class an
 # identity (cid), a hierarchy (base), and a construction rule. The
 # shape mirrors the user-class runtime metadata (`wires.genClassDef`
-# emits name/cid/base/ctor/__new/methods/statics), so a future
-# follow-up can materialize builtin class objects with the same
-# machinery (`jsGetMethod`/`jsGetStatic`/`jsInstanceof` already walk
-# that shape).
+# emits name/cid/base/ctor/__new/methods/statics);
+# `host.registerBuiltinClassObjects` materializes the objects with that
+# shape (`jsGetMethod`/`jsGetStatic`/`jsInstanceof` walk it, with
+# builtin value-kind checks via `jsBuiltinInstanceof`).
 #
 # Cid reservation: user-class brands are `line * 1_000_000 + col`
 # (source positions, so always >= 1_000_000). Builtin cids live below

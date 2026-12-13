@@ -40,6 +40,7 @@
 
 import std/[math, strutils, tables, unicode, random, os, sequtils, algorithm]
 import ./wires
+import ./classlib
 import pkg/vancode/interpreter/[ast, chunk, codegen, sym, value, vm]
 import pkg/vancode/interpreter/stdlib/[syslib, utils]
 import pkg/vancode/interpreter/jit/[jit_values, compiler_bridge]
@@ -308,6 +309,62 @@ proc classChainHas(obj, meta: Value): bool =
       return true
     m = classField(m, "base")
   false
+
+proc jsBuiltinInstanceof*(v: Value, name: string): bool =
+  ## Shared `instanceof` semantics for builtin constructors, used by
+  ## both the string path (parser passes literal names) and the class
+  ## object path (a variable holding a builtin meta). Array checks the
+  ## value kind, Object the object family, Function procs, the
+  ## primitives stay always-false (no boxed values), and `Error`
+  ## matches the whole family. Unknown names are false.
+  const errFamily = ["Error", "TypeError", "RangeError", "SyntaxError",
+    "ReferenceError", "URIError", "EvalError"]
+  if name == "Array":
+    return v != nil and
+      ((v.typeId == tyArrayObject and v.objectVal != nil) or
+       (v.typeId == tyJsonStorage and v.jsonVal.kind == JArray))
+  elif name == "Object":
+    if v == nil:
+      return false
+    return (v.typeId == tyObjectStorage and v.objectVal != nil) or
+      (v.typeId == tyArrayObject and v.objectVal != nil) or
+      (v.typeId == tyJsonStorage and v.jsonVal.kind in {JObject, JArray}) or
+      v.typeId == tyProc
+  elif name == "Function":
+    return v != nil and v.typeId == tyProc
+  elif name in ["String", "Number", "Boolean"]:
+    return false
+  elif name in errFamily:
+    if v == nil or v.typeId != tyObjectStorage or v.objectVal == nil:
+      return false
+    var hasMsg = false
+    var nm = ""
+    for i, key in v.objectVal.keys.pairs:
+      if i < v.objectVal.fields.len:
+        if key == "message":
+          hasMsg = true
+        elif key == "name":
+          let nv = v.objectVal.fields[i].toValue()
+          if nv != nil and nv.typeId == tyString and
+              nv.stringVal != nil:
+            nm = nv.stringVal[]
+    if not hasMsg or nm.len == 0:
+      return false
+    if name == "Error":
+      return nm in errFamily
+    return nm == name
+  else:
+    return false
+
+proc isBuiltinMeta*(v: Value): bool =
+  ## Whether a class metadata object is a builtin (cid below the user
+  ## brand split). Builtin instances carry no `__class`, so their
+  ## `instanceof` uses value-kind checks (`jsBuiltinInstanceof`), not
+  ## the chain walk.
+  if not isClassMeta(v):
+    return false
+  let c = classField(v, "cid")
+  c != nil and c.typeId == tyInt and c.intVal > 0 and c.intVal < 1_000_000
 
 proc toUint32(v: Value): uint32 =
   ## JS ToUint32 (modulo 2^32, unsigned).
@@ -2152,6 +2209,10 @@ proc registerJsOperators*(script: Script, module: Module) =
       try:
         if argc < 1 or args[0] == nil:
           return initValue("undefined")
+        # Class objects (user and builtin metas) are functions, like JS
+        # (`typeof Array` is "function", `typeof class C {}` too).
+        if isClassMeta(args[0]):
+          return initValue("function")
         case args[0].typeId
         of tyNil: result = initValue("undefined")
         of tyBool: result = initValue("boolean")
@@ -2940,7 +3001,8 @@ proc registerJsClasses*(script: Script, module: Module) =
     @[paramDef("v", ttyAny), paramDef("c", ttyAny)], ttyBool,
     proc (args: StackView, argc: int): Value =
       ## `x instanceof B`: builtins take the constructor name (parser
-      ## passes a string; custom constructors stay a parse error), user
+      ## passes a string for literal builtin names; a variable holding
+      ## a builtin class object carries the same name in its meta), user
       ## classes pass their metadata object (chain walk by cid). No
       ## boxed values exist, so String/Number/Boolean are always false.
       ## `Error` matches the whole family (subclass constructors extend
@@ -2949,51 +3011,157 @@ proc registerJsClasses*(script: Script, module: Module) =
         if argc < 2 or args[1] == nil:
           return initValue(false)
         let v = if argc >= 1: args[0] else: nil
-        if args[1].typeId != tyString and isClassMeta(args[1]):
+        if isClassMeta(args[1]):
+          if isBuiltinMeta(args[1]):
+            let nmNode = classField(args[1], "name")
+            var bname = ""
+            if nmNode != nil and nmNode.typeId == tyString and
+                nmNode.stringVal != nil:
+              bname = nmNode.stringVal[]
+            return initValue(jsBuiltinInstanceof(v, bname))
           return initValue(classChainHas(v, args[1]))
         if args[1].typeId != tyString or args[1].stringVal == nil:
           return initValue(false)
-        let name = args[1].stringVal[]
-        const errFamily = ["Error", "TypeError", "RangeError", "SyntaxError",
-          "ReferenceError", "URIError", "EvalError"]
-        if name == "Array":
-          return initValue(v != nil and
-            ((v.typeId == tyArrayObject and v.objectVal != nil) or
-             (v.typeId == tyJsonStorage and v.jsonVal.kind == JArray)))
-        elif name == "Object":
-          if v == nil:
-            return initValue(false)
-          return initValue(
-            (v.typeId == tyObjectStorage and v.objectVal != nil) or
-            (v.typeId == tyArrayObject and v.objectVal != nil) or
-            (v.typeId == tyJsonStorage and v.jsonVal.kind in
-              {JObject, JArray}) or
-            v.typeId == tyProc)
-        elif name == "Function":
-          return initValue(v != nil and v.typeId == tyProc)
-        elif name in ["String", "Number", "Boolean"]:
-          return initValue(false)
-        elif name in errFamily:
-          if v == nil or v.typeId != tyObjectStorage or v.objectVal == nil:
-            return initValue(false)
-          var hasMsg = false
-          var nm = ""
-          for i, key in v.objectVal.keys.pairs:
-            if i < v.objectVal.fields.len:
-              if key == "message":
-                hasMsg = true
-              elif key == "name":
-                let nv = v.objectVal.fields[i].toValue()
-                if nv != nil and nv.typeId == tyString and
-                    nv.stringVal != nil:
-                  nm = nv.stringVal[]
-          if not hasMsg or nm.len == 0:
-            return initValue(false)
-          if name == "Error":
-            return initValue(nm in errFamily)
-          return initValue(nm == name)
-        else:
-          return initValue(false)
+        return initValue(jsBuiltinInstanceof(v, args[1].stringVal[]))
       except CatchableError:
         return initValue(false)
   )
+
+proc registerBuiltinClassObjects*(script: Script, module: Module) =
+  ## Materialize every builtin constructor as a runtime class object on
+  ## the user-class metadata shape (`name/cid/base/ctor/__new/methods/
+  ## statics`, plus `skConst` values direct on the object like user
+  ## static fields). Lets the dynamic paths treat builtins like user
+  ## classes: `let A = Array` keeps the object, `typeof Array` is
+  ## "function" (via the `isClassMeta` branch in `jsTypeof`),
+  ## `A.isArray(..)` resolves through the parser's builtin-static
+  ## desugar (no receiver, like the literal path),
+  ## `M.PI` reads direct, and `x instanceof A` uses the same
+  ## value-kind checks as the literal form (`jsBuiltinInstanceof`).
+  ##
+  ## Only builtins WITHOUT a same-named host proc become objects
+  ## (`Object`/`Array`/`String`/`Math`/`JSON`/`Function`). The callable
+  ## family (`Error` + subtypes, `Number`, `Boolean`) keeps its factory
+  ## host procs: a same-named `let` would share the (case-insensitive)
+  ## name between the functions and variables tables, and call sites
+  ## must keep resolving to the proc (like `String`, which stays
+  ## desugared because the `string` type shadows a host binding).
+  ## Construction itself is unchanged (host procs for the callable
+  ## family, loud parser errors for `Array`/`Object`, desugars for
+  ## `String`); the `ctor`/`__new` slots below are shape-complete
+  ## builders under internal names (never JS-visible), so a future
+  ## follow-up can route `new` through them like user classes.
+  const callableProcs = ["Error", "TypeError", "RangeError", "SyntaxError",
+    "ReferenceError", "URIError", "EvalError", "Number", "Boolean"]
+  for nm in allBuiltinCtorNames():
+    if nm in callableProcs:
+      continue
+    let ctorName = "__builtin_" & nm & "_new"
+    case builtinCtorKind(nm)
+    of ckCallable:
+      if nm in JsErrorCtors:
+        let nameCopy = nm
+        script.addProc(module, ctorName, @[paramDef("msg", ttyAny)],
+          ttyAny,
+          impl = proc (args: StackView, argc: int): Value =
+            try:
+              var msg = ""
+              if argc >= 1 and args[0] != nil and
+                  args[0].typeId != tyNil:
+                msg = jsToDisplayString(args[0])
+              result = jsErrorValue(nameCopy, msg)
+            except CatchableError:
+              return nil)
+      elif nm == "String":
+        script.addProc(module, ctorName, @[paramDef("v", ttyAny)],
+          ttyString,
+          impl = proc (args: StackView, argc: int): Value =
+            try:
+              if argc < 1 or args[0] == nil:
+                return initValue("")
+              result = initValue(jsToDisplayString(args[0]))
+            except CatchableError:
+              result = initValue("undefined"))
+      elif nm == "Number":
+        script.addProc(module, ctorName, @[paramDef("v", ttyAny)],
+          ttyFloat,
+          impl = proc (args: StackView, argc: int): Value =
+            try:
+              if argc < 1:
+                return initValue(0.0)
+              result = initValue(jsToNum(args[0]))
+            except CatchableError:
+              result = initValue(0.0/0.0))
+      elif nm == "Boolean":
+        script.addProc(module, ctorName, @[paramDef("v", ttyAny)],
+          ttyBool,
+          impl = proc (args: StackView, argc: int): Value =
+            try:
+              if argc < 1:
+                return initValue(false)
+              result = initValue(jsTruthy(args[0]))
+            except CatchableError:
+              result = initValue(false))
+      else:
+        let nameCopy = nm
+        script.addProc(module, ctorName, @[], ttyAny,
+          impl = proc (args: StackView, argc: int): Value =
+            raise newException(CatchableError,
+              "`" & nameCopy & "` cannot be constructed here"))
+    of ckLoud:
+      let nameCopy = nm
+      script.addProc(module, ctorName, @[], ttyAny,
+        impl = proc (args: StackView, argc: int): Value =
+          raise newException(CatchableError,
+            "`" & nameCopy & "` constructors are not supported in " &
+            "the native engine (use array/object literals; run " &
+            "without --native to use JavaScriptCore)"))
+    of ckNone:
+      let nameCopy = nm
+      script.addProc(module, ctorName, @[], ttyAny,
+        impl = proc (args: StackView, argc: int): Value =
+          raise newException(CatchableError,
+            "`" & nameCopy & "` is not a constructor in the native " &
+            "engine (run without --native to use JavaScriptCore)"))
+  # Emit `let <Name> = <meta>` in dependency order (bases first:
+  # `allBuiltinCtorNames` lists Object before Array). Proc refs (`impl`,
+  # `ctorName`, base idents) resolve because builtins and the ctor
+  # procs above are registered already. Skips the callable family, like
+  # the registration loop above.
+  var gen = initCodeGen(script, module, script.mainChunk)
+  for nm in allBuiltinCtorNames():
+    if nm in callableProcs:
+      continue
+    let (found, cls) = findClass(nm)
+    var methodsObj = ast.newTree(nkObjectStorage)
+    var staticsObj = ast.newTree(nkObjectStorage)
+    if found:
+      for m in cls.members:
+        methodsObj.add(ast.newTree(nkColon, ast.newIdent(m.jsName),
+          ast.newIdent(m.impl)))
+      for s in cls.statics:
+        if s.kind != skConst:
+          staticsObj.add(ast.newTree(nkColon, ast.newIdent(s.jsName),
+            ast.newIdent(s.impl)))
+    let ctorName = "__builtin_" & nm & "_new"
+    var meta = ast.newTree(nkObjectStorage)
+    meta.add(ast.newTree(nkColon, ast.newIdent("name"),
+      ast.newStringLit(nm)))
+    meta.add(ast.newTree(nkColon, ast.newIdent("cid"),
+      ast.newIntLit(builtinCid(nm))))
+    let base = builtinBase(nm)
+    meta.add(ast.newTree(nkColon, ast.newIdent("base"),
+      if base.len > 0: ast.newIdent(base) else: ast.newNil()))
+    meta.add(ast.newTree(nkColon, ast.newIdent("ctor"),
+      ast.newIdent(ctorName)))
+    meta.add(ast.newTree(nkColon, ast.newIdent("__new"),
+      ast.newIdent(ctorName)))
+    meta.add(ast.newTree(nkColon, ast.newIdent("methods"), methodsObj))
+    meta.add(ast.newTree(nkColon, ast.newIdent("statics"), staticsObj))
+    if found:
+      for s in cls.statics:
+        if s.kind == skConst:
+          meta.add(ast.newTree(nkColon, ast.newIdent(s.jsName),
+            ast.newFloatLit(s.constVal)))
+    gen.genStmt(ast.newTree(nkLet, ast.newTree(nkBlock,
+      ast.newTree(nkIdentDefs, ast.newIdent(nm), ast.newEmpty(), meta))))

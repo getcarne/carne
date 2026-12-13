@@ -2065,6 +2065,47 @@ proc desugarBuiltinMethod(obj: Node, m: string, args: seq[Node],
   else:
     return (true, hostCall(row.impl, obj, args, row.arity - 1))
 
+proc desugarBuiltinStatic(recv: Node, st: JsStatic, args: seq[Node],
+    at: Tok): Node =
+  ## Builtin static via an alias (`let A = Array; A.isArray(..)`):
+  ## direct host call with NO receiver (statics take none, like the
+  ## literal `Array.isArray` path, which never evaluates a receiver).
+  ## `seq2` keeps a side-effectful receiver evaluated once; the value
+  ## itself is ignored. `objAssign` packs sources and `max`/`min`
+  ## fold variadically, mirroring the literal paths in `desugarCall`.
+  var call: Node
+  case st.kind
+  of skConst:
+    raise err(at, "`" & st.jsName & "` is not a function in the " &
+      "native engine (run without --native to use JavaScriptCore)")
+  of skFold:
+    if args.len == 0:
+      let inf = ast.newTree(nkCall, ast.newIdent("jsDiv"),
+        ast.newIntLit(1), ast.newIntLit(0))
+      call = if st.impl == "Math_max":
+        ast.newTree(nkCall, ast.newIdent("jsNeg"), inf)
+      else:
+        inf
+    elif args.len == 1:
+      call = args[0]
+    else:
+      call = ast.newTree(nkCall, ast.newIdent(st.impl), args[0], args[1])
+      for i in 2 ..< args.len:
+        call = ast.newTree(nkCall, ast.newIdent(st.impl), call, args[i])
+  else:
+    if st.impl == "objAssign":
+      if args.len == 0:
+        raise err(at, "`Object.assign` needs a target object in the " &
+          "native engine (run without --native to use JavaScriptCore)")
+      var sources: seq[Node] = @[]
+      for i in 1 ..< args.len: sources.add(args[i])
+      call = ast.newTree(nkCall, ast.newIdent(st.impl), args[0],
+        arrLit(sources))
+    else:
+      call = ast.newTree(nkCall, ast.newIdent(st.impl))
+      for a in args: call.add(a)
+  result = ast.newTree(nkCall, ast.newIdent("seq2"), recv, call)
+
 proc desugarCall(callee: Node, args: seq[Node]): Node =
   # console.log/print/info/debug -> echo(toStr(a) + " " + ...);
   # console.warn/error -> echoErr(...). Single echo(string)/echoErr(string)
@@ -2327,7 +2368,9 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           result = desugarCall(dot, args)
         elif name.kind == nkString:
           # Builtin methods keep their desugars (resolved through the
-          # class table); everything else dispatches dynamically.
+          # class table); builtin statics via an alias (`let A = Array`)
+          # take no receiver, like the literal path; everything else
+          # dispatches dynamically through the runtime method lookup.
           let at = Tok(kind: tkIdent, s: name.stringVal, ln: t.ln,
             col: t.col)
           let (found, bm) = desugarBuiltinMethod(recv, name.stringVal,
@@ -2335,7 +2378,12 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           if found:
             result = bm
           else:
-            result = jsDispatch(recv, name, args)
+            let (sfound, sst) =
+              classlib.findBuiltinStatic(name.stringVal)
+            if sfound and sst.kind != classlib.skConst:
+              result = desugarBuiltinStatic(recv, sst, args, at)
+            else:
+              result = jsDispatch(recv, name, args)
         else:
           result = jsDispatch(recv, name, args)
       else:

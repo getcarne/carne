@@ -8,19 +8,18 @@
 #   `registerJsBuiltins` loop below (ForeignProc bodies stay in
 #   `host.nim`; registration order lives here, following the classlib
 #   table: base, operators, patterns, globals, mutators, builtins,
-#   classes). JIT fast bridges register here too, with the bridge
-#   bodies exported from `host`.
+#   classes, builtin objects). JIT fast bridges register here too,
+#   with the bridge bodies exported from `host`.
+# - builtin class objects on the user-class metadata shape
+#   (`name/cid/base/ctor/__new/methods/statics`, via
+#   `host.registerBuiltinClassObjects`): the registry section of
+#   `classlib` carries the identity half (cids, bases, ctor kinds).
 # - class-table coverage: every impl the `classlib` registry names must
 #   resolve in the finished module (the table is the single source of
 #   truth for the JS-visible surface, so a missing registration fails
 #   every native run loudly instead of degrading to `undefined`)
 # - `classlib.validateRegistry` (static table consistency: cids,
 #   bases, arities, callback separation)
-#
-# Next: materialize builtin class objects with the user-class metadata
-# shape (`wires.genClassDef` name/cid/base/ctor/__new/methods/statics);
-# the registry section of `classlib` already carries the identity half
-# (cids, bases, ctor kinds) for that.
 
 import ./wires
 import std/[options, tables, random]
@@ -80,6 +79,7 @@ proc loadLibrary*(script: Script, sourceURL: string,
   registerJsMutators(script, result)
   registerJsBuiltins(script, result)
   registerJsClasses(script, result)
+  registerBuiltinClassObjects(script, result)
   validateRegistry()
   for impl in hostImplNames():
     # Registration keys are `lowerName`d by `newProc`, so the check
