@@ -14,12 +14,12 @@
 # - `jsonParse`/`jsonStringify` (`JSON.*` desugars; objects stringify via
 #   a Value->JsonNode walk, bracket access reads parsed JSON)
 # - `parseInt`/`parseFloat` (JS prefix parsing), `isNaN`/`isFinite`,
-#   `Number`/`Boolean` coercions, `isArray`, `lenient len` (`jsLenOf`
-#   for `.length`: arrays/strings, nil otherwise)
+#   `Number`/`Boolean` coercions, `isArray`, strict `len`
+#   (for-of desugar; raises on non-arrays). `.length` is a core
+#   dynamic read now (synthesized for arrays/strings, nil otherwise).
 # - `+` for string combos, `==`/`!=` strict, `**`, dynamic `- * / %
-#   < <= > >=` fallbacks, `optGet`/`optIdx` (`?.` chains), `len`
-#   (for-of desugar; strict, raises on non-arrays). Comma sequences
-#   are core `nkTuple` now (no host helper).
+#   < <= > >=` fallbacks. Comma sequences are core `nkTuple` now (no
+#   host helper).
 # - `jsAdd/jsSub/jsMul/jsMod/jsEq/jsNe/jsLt/jsLe/jsGt/jsGe`: the same
 #   operators under distinct names for explicit dynamic dispatch (the
 #   parser emits them when an operand is statically `any`, where the
@@ -188,8 +188,8 @@ proc idxToArrayPos(idx: Value): tuple[ok: bool, n: int64]
 proc idxToObjectKey(idx: Value): tuple[ok: bool, key: string]
 
 proc optIdxRead(o, idx: Value): Value =
-  ## Shared element/field read (`optIdx`, `arrSwap`, `arrCmp`): nil base
-  ## or miss yields nil, never raises. Arrays take int/integral-float/
+  ## Shared element/field read (host pattern helpers): nil base or miss
+  ## yields nil, never raises. Arrays take int/integral-float/
   ## canonical-numeric-string positions (out of range -> nil); objects
   ## take int/stringified keys (integral floats stringify as ints);
   ## strings index by rune; parsed JSON reads either shape.
@@ -730,32 +730,6 @@ proc fastBridgeArg(slot: int64, kind: int32): Value {.inline.} =
     of tyFloat: initValue(cast[float64](slot))
     else: initValue(slot)
 
-proc fastLenOf*(procId: int32, flatArgs: ptr int64, argc: int32,
-    argTypes: ptr int32): int64 {.cdecl, exportc.} =
-  ## Fast bridge for `jsLenOf`: lenient `.length` (arrays and strings,
-  ## nil otherwise), mirroring the host registration exactly. Misses
-  ## travel as tagged nils (never raw 0, which reads as int 0).
-  try:
-    if argc < 1:
-      return jitRootValue(nil)
-    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
-    let tys = cast[ptr UncheckedArray[int32]](argTypes)
-    let v = fastBridgeArg(arr[0],
-      if argTypes == nil: tyAny.int32 else: tys[0])
-    if v == nil:
-      return jitRootValue(nil)
-    if v.typeId == tyArrayObject and v.objectVal != nil:
-      return jitPackResult(initValue(v.objectVal.fields.len.int64), true)
-    if v.typeId == tyString and v.stringVal != nil:
-      # Cached rune count (computed once, then O(1)); same rune
-      # semantics as before, just no walk per call.
-      return jitPackResult(initValue(strRuneLen(v)), true)
-    if v.typeId == tyJsonStorage and v.jsonVal != nil and
-        v.jsonVal.kind == JArray:
-      return jitPackResult(initValue(v.jsonVal.len.int64), true)
-    return jitRootValue(nil)
-  except CatchableError:
-    return jitRootValue(nil)
 
 proc fastArrCmp*(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
@@ -779,8 +753,8 @@ proc fastArrCmp*(procId: int32, flatArgs: ptr int64, argc: int32,
         tys[3] == tyInt.int32 and
         (arr[1].uint64 shr 32) == 0 and (arr[2].uint64 shr 32) == 0 and
         (arr[3].uint64 shr 32) == 0:
-      # Direct indexing, no `let f` bind (see fastOptIdx: the bind
-      # duplicates the seq element-wise under ARC).
+      # Direct indexing, no `let f` bind (the bind duplicates the
+      # seq element-wise under ARC).
       let i = arr[1]
       let j = arr[2]
       if i >= 0 and j >= 0 and i < a.objectVal.fields.len and
@@ -814,47 +788,6 @@ proc fastArrCmp*(procId: int32, flatArgs: ptr int64, argc: int32,
   except CatchableError:
     return 0
 
-proc fastOptIdx*(procId: int32, flatArgs: ptr int64, argc: int32,
-    argTypes: ptr int32): int64 {.cdecl, exportc.} =
-  ## Fast bridge for `optIdx(o, i)`: element/field read, nil on miss.
-  ## Zero-boxing fast path for plain arrays with int indices and
-  ## int/float/nil elements; everything else runs `optIdxRead`. Misses
-  ## travel as tagged nils (never raw 0, which reads as int 0).
-  try:
-    if argc < 2:
-      return jitRootValue(nil)
-    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
-    let tys = cast[ptr UncheckedArray[int32]](argTypes)
-    let k0 = if argTypes == nil: tyAny.int32 else: tys[0]
-    let k1 = if argTypes == nil: tyAny.int32 else: tys[1]
-    let (oav, oook) = jitTryUnroot(arr[0])
-    if oook and oav != nil and oav.typeId == tyArrayObject and
-        oav.objectVal != nil and not oav.objectVal.isForeign and
-        argTypes != nil and tys[1] == tyInt.int32 and
-        (arr[1].uint64 shr 32) == 0:
-      # JSC butterfly-style: index the live seq directly without binding
-      # it to a local. A `let f = ...fields` bind duplicates the whole
-      # seq element-wise under ARC (O(n) copy + setLen per call), which
-      # made large-array reads quadratic; direct header reloads are O(1).
-      let n = arr[1]
-      if n >= 0 and n < oav.objectVal.fields.len:
-        case oav.objectVal.fields[n].typeId
-        of tyInt:
-          return jitPackResult(
-            initValue(oav.objectVal.fields[n].intVal), true)
-        of tyFloat:
-          return jitPackResult(
-            initValue(oav.objectVal.fields[n].floatVal), true)
-        of tyNil:
-          return jitRootValue(nil)
-        else:
-          discard
-    let o = fastBridgeArg(arr[0], k0)
-    if o == nil:
-      return jitRootValue(nil)
-    return jitPackResult(optIdxRead(o, fastBridgeArg(arr[1], k1)), true)
-  except CatchableError:
-    return jitRootValue(nil)
 
 proc fastOptSet*(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
@@ -2336,52 +2269,11 @@ proc registerJsOperators*(script: Script, module: Module) =
     impl = jsPow)
 
 proc registerJsPatterns*(script: Script, module: Module) =
-  ## Dynamic access and shape helpers (`optGet`/`optIdx`/`optSet`,
-  ## `arrSwap`, `patRoot`/`patRootArr`, `arrCmp`).
-  # `optGet(o, k)`: dynamic field read for `?.` chains. Missing keys and
-  # nullish receivers yield nil (never throws), so chained `?.` links
-  # stay total. Runtime name lookup, so statically-unknown shapes work.
-  script.addProc(module, "optGet",
-    @[paramDef("o", ttyAny), paramDef("k", ttyString)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 2 or args[0] == nil:
-          return nil
-        let o = args[0]
-        if args[1] == nil or args[1].typeId != tyString or
-            args[1].stringVal == nil:
-          return nil
-        let key = args[1].stringVal[]
-        if o.typeId == tyObjectStorage and o.objectVal != nil:
-          for i, k in o.objectVal.keys.pairs:
-            if k == key:
-              return o.objectVal.fields[i].toValue()
-        elif o.typeId == tyJsonStorage:
-          for (k, v) in jsonEntries(o.jsonVal):
-            if k == key:
-              return v
-        return nil
-      except CatchableError:
-        return nil
-  )
-
-  # `optIdx(o, i)`: dynamic index read for `?.[` chains. Arrays index by
-  # int, integral float (`a[a.length - 1]` is float via `jsSub`), or
-  # canonical numeric string (out of range -> nil); objects accept
-  # int/stringified keys (integral floats stringify as ints).
-  script.addProc(module, "optIdx",
-    @[paramDef("o", ttyAny), paramDef("i", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 2 or args[0] == nil:
-          return nil
-        optIdxRead(args[0], args[1])
-      except CatchableError:
-        return nil
-  )
-
+  ## Dynamic access and shape helpers (`optSet`, `arrSwap`,
+  ## `patRoot`/`patRootArr`, `arrCmp`). Reads go through core
+  ## `nkDot`/`nkBracket` (nil-safe `opcGetDyn`) now.
   # `optSet(o, k, v)`: element/field store for `a[i] = v` / `o[k] = v`.
-  # (The parser rewrites `nkInfix(=, optIdx-call, rhs)` into this.)
+  # (The parser rewrites `nkInfix(=, nkBracket/nkDot, rhs)` into this.)
   # Arrays grow with nil holes like JS; objects gain keys; parsed JSON
   # stays immutable (assignment is a no-op returning the value).
   # Returns the assigned value so chains keep working.
@@ -2399,7 +2291,7 @@ proc registerJsPatterns*(script: Script, module: Module) =
 
   # `arrSwap(a, i, j)`: swap-idiom desugar target (`tmp = a[i];
   # `a[i] = a[j]; a[j] = tmp` in one call). Reads/writes use
-  # optIdx/optSet semantics exactly (JS order: read both, then write
+  # dynamic read/write semantics exactly (JS order: read both, then write
   # both; nil holes, growth, index normalization); returns the old
   # `a[i]`, matching the last statement's value. Each index evaluates
   # once (the naive idiom evaluates them twice: documented caveat).
@@ -2461,7 +2353,7 @@ proc registerJsPatterns*(script: Script, module: Module) =
 
   # `arrCmp(a, i, j, op)`: compare-idiom desugar target (`a[i] <op>
   # `a[j]` in one call; op is 0=`<`, 1=`<=`, 2=`>`, 3=`>=`). Reads use
-  # optIdx semantics; the comparison is `cmpValues` (strings
+  # dynamic read semantics (nil on miss); the comparison is `cmpValues` (strings
   # lexicographic, else ToNumber).
   script.addProc(module, "arrCmp",
     @[paramDef("a", ttyAny), paramDef("i", ttyAny),
@@ -2487,7 +2379,7 @@ proc registerJsPatterns*(script: Script, module: Module) =
 
 proc registerJsGlobals*(script: Script, module: Module) =
   ## Global coercions and predicates (`parseInt`, `Number`, `isArray`,
-  ## `jsLenOf`, ...) — plain calls with no desugar shape.
+  ## ...) — plain calls with no desugar shape.
   # --- global coercions and predicates (plain calls, no desugar needed) ---
   # `parseInt(s, radix?)`: JS prefix parsing (trailing junk ignored,
   # `0x` auto-detect, explicit radix strips a `0x` prefix like JS).
@@ -2610,29 +2502,10 @@ proc registerJsGlobals*(script: Script, module: Module) =
       result = initValue(jsTruthy(args[0]))
   )
 
-  # `jsLenOf(v)`: lenient `.length` (arrays and strings; nil otherwise).
-  # `len()` stays strict (TypeError on non-arrays) for internal use.
-  script.addProc(module, "jsLenOf", @[paramDef("v", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 1 or args[0] == nil:
-          return nil
-        let v = args[0]
-        if v.typeId == tyArrayObject and v.objectVal != nil:
-          return initValue(v.objectVal.fields.len.int64)
-        if v.typeId == tyString and v.stringVal != nil:
-          return initValue(strRuneLen(v))
-        if v.typeId == tyJsonStorage and v.jsonVal != nil and
-            v.jsonVal.kind == JArray:
-          return initValue(v.jsonVal.len.int64)
-        return nil
-      except CatchableError:
-        return nil
-  )
-
 proc registerJsMutators*(script: Script, module: Module) =
   ## Element/field mutation and spread/rest helpers (`jsDelete`,
-  ## `sysGetField`, `objPut`, `arrSpread`, `arrTail`, `objRest`).
+  ## `objPut`, `arrSpread`, `arrTail`, `objRest`). Reads go through
+  ## core `nkDot`/`nkBracket` (nil-safe `opcGetDyn`) now.
   script.addProc(module, "jsDelete",
     @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyBool,
     proc (args: StackView, argc: int): Value =
@@ -2666,25 +2539,6 @@ proc registerJsMutators*(script: Script, module: Module) =
         return initValue(true)
       except CatchableError:
         return initValue(false)
-  )
-
-  # `sysGetField(o, k)`: vancode-side dynamic field read used by the
-  # gradual-mode unknown-field fallback when
-  # `-d:features.vancode.dynGetField` is set (see vancode codegen's
-  # `genDynGetField`). Same read semantics as `optIdx` (misses are nil),
-  # so field access keeps working after `Object.assign` adds keys the
-  # static shape never declared.
-  script.addProc(module, "sysGetField",
-    @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 2:
-          return nil
-        result = optIdxRead(args[0], args[1])
-        if result == nil:
-          return nil
-      except CatchableError:
-        return nil
   )
 
   script.addProc(module, "objPut",

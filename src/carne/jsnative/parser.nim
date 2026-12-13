@@ -1040,11 +1040,10 @@ proc desugarOptCall(callee: Node, args: seq[Node]): Node =
     ast.newTree(nkBlock, ast.newNil()),
     ast.newTree(nkBlock, desugarCall(callee, args)))
 
-proc isOptIdxCall(n: Node): bool =
-  ## Whether `n` is a desugared dynamic subscript (always safe to
+proc isDynSubscript(n: Node): bool =
+  ## Whether `n` is a dynamic subscript read (`a[i]`, always safe to
   ## re-read through `arrCmp`/`arrSwap`: pure, single evaluation).
-  n.kind == nkCall and n.len == 3 and n[0].kind == nkIdent and
-    n[0].ident == "optIdx"
+  n.kind == nkBracket and n.len == 2
 
 proc sameTree(a, b: Node): bool =
   ## Structural equality ignoring source positions (for peephole
@@ -1074,25 +1073,23 @@ proc sameTree(a, b: Node): bool =
     return true
 
 proc assignDesugar(target, rhs: Node): Node =
-  ## Assignment with dynamic-member support: `a[i] = v`, `o.k = v`, and
-  ## `this.#x = v` parse to host read calls, which cannot be assigned
-  ## to directly, so rewrite them to `optSet` / `jsPrivSet` here.
-  ## Everything else stays a plain `nkInfix(=)`.
-  if target.kind == nkCall and target[0].kind == nkIdent:
-    case target[0].ident
-    of "optIdx":
-      if target.len == 3:
-        return ast.newTree(nkCall, ast.newIdent("optSet"),
-          target[1], target[2], rhs)
-    of "optGet":
-      if target.len == 3:
-        return ast.newTree(nkCall, ast.newIdent("optSet"),
-          target[1], target[2], rhs)
-    of "jsPrivGet":
-      if target.len == 4:
-        return ast.newTree(nkCall, ast.newIdent("jsPrivSet"),
-          target[1], target[2], target[3], rhs)
-    else: discard
+  ## Assignment with dynamic-member support: `a[i] = v` and `o.k = v`
+  ## parse to core reads, which cannot be assigned to directly, so
+  ## rewrite them to `optSet` here (element/field stores stay a host
+  ## helper until the mutation family lands); `this.#x = v` parses to
+  ## a host read call, rewritten to `jsPrivSet`. Everything else stays
+  ## a plain `nkInfix(=)`.
+  if target.kind == nkBracket and target.len == 2:
+    return ast.newTree(nkCall, ast.newIdent("optSet"),
+      target[0], target[1], rhs)
+  if target.kind == nkDot and target.len == 2 and
+      target[1].kind == nkIdent:
+    return ast.newTree(nkCall, ast.newIdent("optSet"),
+      target[0], ast.newStringLit(target[1].ident), rhs)
+  if target.kind == nkCall and target[0].kind == nkIdent and
+      target[0].ident == "jsPrivGet" and target.len == 4:
+    return ast.newTree(nkCall, ast.newIdent("jsPrivSet"),
+      target[1], target[2], target[3], rhs)
   ast.newTree(nkInfix, ast.newIdent("="), target, rhs)
 
 proc recordTy(p: var Parser, name: string, ty: JsTy) =
@@ -1126,7 +1123,7 @@ proc isPureHostCall*(name: string): bool =
       "jsneg", "jspos", "jstypeof", "jsbitand", "jsbitor",
       "jsbitxor", "jsshl", "jsshr", "jsushr", "jsbitnot", "len",
       "arrswap", "arrcmp",
-      "optget", "optidx", "optset", "sysgetfield", "jslenof",
+      "optset",
       "patroot", "patrootarr",
       "arrspread", "arrtail", "objrest", "objput", "jsdelete",
       "jsinstanceof", "jsgetmethod", "jsallocclass", "jsgetstatic",
@@ -1275,17 +1272,17 @@ proc dynOp(p: Parser, op: string, a, b: Node): Node =
     return ast.newTree(nkCall, ast.newIdent(hn), a, b)
   else: # < <= > >=
     # Compare idiom `X[i] <op> X[j]` (same base): one `arrCmp` host
-    # call instead of two `optIdx` reads plus a comparison. Same
+    # call instead of two dynamic reads plus a comparison. Same
     # evaluation count (each side evaluates once either way), so the
     # base may be any expression, not just idents.
-    if isOptIdxCall(a) and isOptIdxCall(b) and sameTree(a[1], b[1]):
+    if isDynSubscript(a) and isDynSubscript(b) and sameTree(a[0], b[0]):
       let flag =
         if op == "<": 0'i64
         elif op == "<=": 1'i64
         elif op == ">": 2'i64
         else: 3'i64
       return ast.newTree(nkCall, ast.newIdent("arrCmp"),
-        a[1], a[2], b[2], ast.newIntLit(flag))
+        a[0], a[1], b[1], ast.newIntLit(flag))
     let hn =
       if op == "<": "jsLt"
       elif op == "<=": "jsLe"
@@ -1681,14 +1678,13 @@ proc parsePrimary(p: var Parser): Node =
       # a nil hole, length unchanged); `delete x` on a plain name is
       # false; anything else evaluates once and yields true.
       let target = p.parseExpr(13)
-      if target.kind == nkCall and target[0].kind == nkIdent and
-          target[0].ident == "optGet" and target.len == 3:
-        return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[1],
-          target[2])
-      if target.kind == nkCall and target[0].kind == nkIdent and
-          target[0].ident == "optIdx" and target.len == 3:
-        return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[1],
-          target[2])
+      if target.kind == nkDot and target.len == 2 and
+          target[1].kind == nkIdent:
+        return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[0],
+          ast.newStringLit(target[1].ident))
+      if target.kind == nkBracket and target.len == 2:
+        return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[0],
+          target[1])
       if target.kind == nkIdent:
         return ast.newTree(nkCall, ast.newIdent("jsDelete"),
           ast.newNil(), ast.newStringLit(target.ident))
@@ -1983,9 +1979,7 @@ proc parsePrimary(p: var Parser): Node =
       # like the postfix form: misuse as a value is a compile error).
       # Full postfix target so `++a[i]` works (routes to optSet below).
       let target = p.parsePostfix(p.parsePrimary())
-      let okTarget = target.kind in {nkIdent, nkDot} or
-        (target.kind == nkCall and target[0].kind == nkIdent and
-          target[0].ident == "optIdx")
+      let okTarget = target.kind in {nkIdent, nkDot, nkBracket}
       if not okTarget:
         raise err(t, "'" & t.s & "' needs an assignable target")
       let baseOp = if t.s == "++": "+" else: "-"
@@ -2038,7 +2032,7 @@ proc desugarBuiltinMethod(obj: Node, m: string, args: seq[Node],
   of dkPush:
     if args.len == 0:
       # `a.push()` with no args returns the length unchanged.
-      return (true, ast.newTree(nkCall, ast.newIdent("jsLenOf"), obj))
+      return (true, ast.newTree(nkDot, obj, ast.newIdent("length")))
     var steps: seq[Node] = @[
       ast.newTree(nkCall, ast.newIdent(row.impl), obj, args[0])]
     for i in 1 ..< args.len:
@@ -2213,8 +2207,10 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
 
 proc parsePostfix(p: var Parser, base: Node): Node =
   result = base
-  # Once `?.` appears, later links in the same chain stay dynamic too
-  # (`a?.b.c` is `optGet(optGet(a, "b"), "c")`).
+  # `?.` links are nil-safe through the core dynamic get (a nil base
+  # or miss yields nil), so later links in the same chain need no
+  # special casing. `dyn` only marks the chain for the call-position
+  # error below (calling an optional-chain result stays rejected).
   var dyn = false
   while true:
     let t = p.peek()
@@ -2225,23 +2221,20 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       discard p.next()
       dyn = true
       let f = p.next()
-      if f.kind == tkIdent and f.s == "length":
-        # `a?.length` still means length, not a field lookup
-        result = ast.newTree(nkCall, ast.newIdent("jsLenOf"), result)
-      elif f.kind == tkIdent:
+      if f.kind == tkIdent:
         if p.atPunct("("):
           raise err(f, "optional method calls are not yet supported in " &
             "the native engine (only `f?.(args)` on plain names; run " &
             "without --native to use JavaScriptCore)")
-        result = ast.newTree(nkCall, ast.newIdent("optGet"), result,
-          ast.newStringLit(f.s))
+        result = ast.newTree(nkDot, result,
+          ast.newIdent(f.s, f.ln, f.col))
       elif f.kind == tkString:
-        result = ast.newTree(nkCall, ast.newIdent("optGet"), result,
-          ast.newStringLit(f.s))
+        result = ast.newTree(nkDot, result,
+          ast.newIdent(f.s, f.ln, f.col))
       elif f.kind == tkPunct and f.s == "[":
         let idx = p.parseExpr()
         p.expectPunct("]")
-        result = ast.newTree(nkCall, ast.newIdent("optIdx"), result, idx)
+        result = ast.newTree(nkBracket, result, idx)
       elif f.kind == tkPunct and f.s == "(":
         # optional direct call `f?.(args)`; the callee must be a plain
         # name (dynamic dispatch is unsupported)
@@ -2283,14 +2276,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         continue
       if f.kind != tkIdent:
         raise err(f, "expected field name after '.'")
-      if dyn:
-        # `?.` chains stay dynamic; `.length` still means length
-        if f.s == "length":
-          result = ast.newTree(nkCall, ast.newIdent("jsLenOf"), result)
-        else:
-          result = ast.newTree(nkCall, ast.newIdent("optGet"), result,
-            ast.newStringLit(f.s))
-      elif result.kind == nkIdent and result.ident == "process":
+      if result.kind == nkIdent and result.ident == "process":
         case f.s
         of "argv":
           result = ast.newTree(nkCall, ast.newIdent("processArgv"))
@@ -2325,28 +2311,21 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           result = ast.newFloatLit(st.constVal)
         else:
           result = ast.newIdent(st.impl)
-      elif f.s == "length":
-        # `.length` on arrays/strings (nil otherwise). Expando-object
-        # `length` fields are shadowed by this desugar (documented).
-        result = ast.newTree(nkCall, ast.newIdent("jsLenOf"), result)
       else:
-        # JS property semantics: dynamic read by name. Works uniformly
-        # for object literals, class instances, and class statics (the
-        # runtime class object), nil-safe to undefined. Only `?.`
-        # (and its continuations) count as optional chains (`dyn`).
-        result = ast.newTree(nkCall, ast.newIdent("optGet"), result,
-          ast.newStringLit(f.s))
+        # JS property semantics: core dynamic read by name. Works
+        # uniformly for object literals, class instances, and class
+        # statics (the runtime class object), nil-safe to undefined.
+        # `.length` needs no special case: the core read synthesizes
+        # it for arrays/strings (stored expando fields win, like JS).
+        result = ast.newTree(nkDot, result,
+          ast.newIdent(f.s, f.ln, f.col))
     elif t.kind == tkPunct and t.s == "[":
       discard p.next()
       let idx = p.parseExpr()
       p.expectPunct("]")
-      # All parsed subscripts go through optIdx (dynamic runtime dispatch):
-      # the static nkBracket path miscompiles object shapes (vancode
-      # drops the wrong stack slot for const string keys) and crashes on
-      # strings/out-of-range. Internal desugars (for-of) keep building
-      # nkBracket directly for the typed fast path. Only `?.` counts as
-      # an optional chain (`dyn`); plain `[]` calls dispatch dynamically.
-      result = ast.newTree(nkCall, ast.newIdent("optIdx"), result, idx)
+      # All parsed subscripts lower to `nkBracket` (core dynamic
+      # dispatch: nil on miss/out-of-range, no crashes on strings).
+      result = ast.newTree(nkBracket, result, idx)
     elif t.kind == tkPunct and t.s == "(":
       discard p.next()
       var args: seq[Node] = @[]
@@ -2360,8 +2339,8 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       if result.kind in {nkInt, nkFloat, nkString, nkBool, nkNil}:
         raise err(t, "cannot call a literal value here (only plain named " &
           "functions can be called in the native engine)")
-      if result.kind == nkCall and result[0].kind == nkIdent and
-          result[0].ident in ["optGet", "optIdx"]:
+      if result.kind == nkDot and result.len == 2 and
+          result[1].kind == nkIdent:
         if dyn:
           raise err(t, "cannot call an optional-chain result in the native " &
             "engine (run without --native to use JavaScriptCore)")
@@ -2371,24 +2350,48 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         # the runtime method lookup (own proc-valued fields, class
         # chain, class statics). Receiver evaluates twice (documented
         # caveat, same class as `??`).
-        let recv = result[1]
-        var name: Node
-        if result[0].ident == "optGet" and result.len == 3:
-          name = result[2]
-        else:
-          name = toStrCall(result[2])
-        if recv.kind == nkIdent and recv.ident == "console" and
-            name.kind == nkString:
+        let recv = result[0]
+        let mname = result[1].ident
+        if recv.kind == nkIdent and recv.ident == "console":
           # `console.log/...` keeps its echo desugar (never evaluated
           # as a value).
           var dot = ast.newTree(nkDot, recv,
-            ast.newIdent(name.stringVal, t.ln, t.col))
+            ast.newIdent(mname, t.ln, t.col))
           result = desugarCall(dot, args)
-        elif name.kind == nkString:
+        else:
           # Builtin methods keep their desugars (resolved through the
           # class table); builtin statics via an alias (`let A = Array`)
           # take no receiver, like the literal path; everything else
           # dispatches dynamically through the runtime method lookup.
+          let at = Tok(kind: tkIdent, s: mname, ln: t.ln,
+            col: t.col)
+          let skey = ast.newStringLit(mname)
+          let (found, bm) = desugarBuiltinMethod(recv, mname,
+            args, at)
+          if found:
+            result = bm
+          else:
+            let (sfound, sst) =
+              classlib.findBuiltinStatic(mname)
+            if sfound and sst.kind != classlib.skConst:
+              result = desugarBuiltinStatic(recv, sst, args, at)
+            else:
+              result = jsDispatch(recv, skey, args)
+      elif result.kind == nkBracket and result.len == 2:
+        if dyn:
+          raise err(t, "cannot call an optional-chain result in the native " &
+            "engine (run without --native to use JavaScriptCore)")
+        # Method call on a dynamic subscript: the key is dynamic, so
+        # stringify it first, then follow the builtin/static/
+        # dynamic-dispatch ladder above.
+        let recv = result[0]
+        let name = toStrCall(result[1])
+        if recv.kind == nkIdent and recv.ident == "console" and
+            name.kind == nkString:
+          var dot = ast.newTree(nkDot, recv,
+            ast.newIdent(name.stringVal, t.ln, t.col))
+          result = desugarCall(dot, args)
+        elif name.kind == nkString:
           let at = Tok(kind: tkIdent, s: name.stringVal, ln: t.ln,
             col: t.col)
           let (found, bm) = desugarBuiltinMethod(recv, name.stringVal,
@@ -2418,9 +2421,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       # Void like the prefix form; misuse as a value is a compile error.
       discard p.next()
       let baseOp = if t.s == "++": "+" else: "-"
-      let okTarget = result.kind in {nkIdent, nkDot} or
-        (result.kind == nkCall and result[0].kind == nkIdent and
-          result[0].ident == "optIdx")
+      let okTarget = result.kind in {nkIdent, nkDot, nkBracket}
       if not okTarget:
         raise err(t, "'" & t.s & "' needs an assignable target")
       let rTy = if result.kind == nkIdent: p.lookupTy(result.ident)
@@ -2999,10 +3000,10 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
   for s in outStmts: result.add(s)
 
 proc patRead(src, key: Node): Node =
-  ## Dynamic property read for catch bindings (`optIdx`: nil-safe and
-  ## correct for any shape — plain dots see stale slots when the static
-  ## shape was declared without the key).
-  ast.newTree(nkCall, ast.newIdent("optIdx"), src, key)
+  ## Dynamic property read for catch bindings (`nkBracket`: nil-safe
+  ## and correct for any shape — plain dots see stale slots when the
+  ## static shape was declared without the key).
+  ast.newTree(nkBracket, src, key)
 
 proc patThrow(msg: string, pos: Tok): Node =
   ## `throw new TypeError(msg)` statement for binding guards.
@@ -3046,7 +3047,7 @@ proc patDefault(p: var Parser): Node =
 proc patBindName(p: var Parser, mode: PatBind, stmts: var seq[Node],
     name: Tok, read, dflt: Node) =
   ## `let name = read` (or `read ?? dflt`; assignment in assign mode).
-  ## Reads are pure `optIdx` calls, so the coalesce double-evaluation
+  ## Reads are pure dynamic lookups, so the coalesce double-evaluation
   ## is safe.
   let nm = ast.newIdent(name.s, name.ln, name.col)
   if dflt == nil:

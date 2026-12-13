@@ -6,3 +6,9 @@ switch("define", "vancodeGradualTypes")
 # JS discardable completions: bare `any`-typed statements drop their
 # value in file mode (the file-mode regression test pins this)
 switch("define", "features.vancode.discardAny")
+# Dynamic reads resolve by name at runtime (`opcGetDyn`, nil on miss);
+# without it dot reads see declaration-time field ids. JS has no UFCS,
+# so method calls never resolve as `b(a)` (the parser lowers them).
+# Must match src/carne.nims (binary and tests must behave identically).
+switch("define", "features.vancode.dynGetField")
+switch("define", "features.vancode.disableUFCS")

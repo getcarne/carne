@@ -12,7 +12,7 @@
 #
 # Out of scope (kept where they are): global functions (`parseInt`,
 # `Number`, `isNaN`, ...), operators and pattern helpers (`jsAdd`,
-# `optIdx`, `patRoot`, ...), `console`/`process` namespaces, and the
+# `patRoot`, ...), `console`/`process` namespaces, and the
 # `Error` constructors (already data-driven through the host's
 # `makeJsError` loop; the family names live here for `instanceof`).
 #
@@ -37,7 +37,7 @@ type
 
   JsDesugarKind* = enum
     dkPlain       ## hostCall(impl, recv, args, total): nil-pad/truncate
-    dkPush        ## `push`: 0 args -> `jsLenOf(recv)`; else tuple-chained `arrPush`
+    dkPush        ## `push`: 0 args -> length read; else tuple-chained `arrPush`
     dkPop         ## `arrPop(recv)`, args dropped (like JS)
     dkPackRest    ## `unshift`: pack callArgs into one array literal arg
     dkSplice      ## `splice`: start/del/items packing into 3 args

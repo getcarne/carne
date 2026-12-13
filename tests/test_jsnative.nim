@@ -838,10 +838,9 @@ test "native: shared slice/indexOf/includes/at/concat dispatch on type":
 
 test "native: Object.assign":
   # Bracket reads see dynamically added keys through the dynamic
-  # runtime dispatch. Dot reads use declaration-time field ids unless
-  # the build enables `-d:features.vancode.dynGetField` (the carne
-  # binary does via `src/carne.nims`; plain `clue test` does not),
-  # which resolves unknown fields by name through `sysGetField`.
+  # runtime dispatch. Dot reads resolve by name at runtime through the
+  # core dynamic get (`opcGetDyn`, enabled via `-d:features.vancode.
+  # dynGetField` in both `src/carne.nims` and `tests/config.nims`).
   check runCodeEx("let t = {a: 1}; Object.assign(t, {b: 2}); t['b'];", engine = ekNative).output == "2"
   check runCodeEx("let t = {a: 1}; Object.assign(t, {b: 2}, {c: 3}); t['b'] + t['c'];", engine = ekNative).output == "5"
   check runCodeEx("let t = {a: 1}; Object.assign(t, [10, 20]); t['0'] + t['1'];", engine = ekNative).output == "30"
