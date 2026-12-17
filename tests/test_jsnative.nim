@@ -861,9 +861,56 @@ test "native: void and delete":
   check runCodeEx("let a = [1, 2, 3]; delete a[1]; a[1];", engine = ekNative).output == ""
   check runCodeEx("delete missingVar;", engine = ekNative).output == "false"
 
+test "native: dynamic stores (opcSetDyn)":
+  # stores go through the core (nil base throws, arrays grow with nil
+  # holes, objects add keys, `length` truncates/extends).
+  check runCodeEx("let o = {a: 1}; o.b = 2; o.a + o.b;", engine = ekNative).output == "3"
+  check runCodeEx("let o = {a: 1}; o.a = 9; o.a;", engine = ekNative).output == "9"
+  check runCodeEx("let a = [10, 20]; a[0] = 99; a[0];", engine = ekNative).output == "99"
+  check runCodeEx("let a = [1]; a[3] = 4; a.length;", engine = ekNative).output == "4"
+  check runCodeEx("let a = [1]; a[3] = 4; a[2] === undefined;", engine = ekNative).output == "true"
+  check runCodeEx("let a = [1, 2, 3, 4]; a.length = 2; a.length;", engine = ekNative).output == "2"
+  check runCodeEx("let a = [1]; a.length = 3; a.length;", engine = ekNative).output == "3"
+  check runCodeEx("let a = [1]; let x = (a[0] = 5); x;", engine = ekNative).output == "5"
+  check runCodeEx("let o = {a: {b: 1}}; o.a.b = 2; o.a.b;", engine = ekNative).output == "2"
+  check runCodeEx("let a = [{x: 1}]; a[0].x = 7; a[0].x;", engine = ekNative).output == "7"
+  check runCodeEx("let a = [1]; a[0]++; a[0];", engine = ekNative).output == "2"
+  check runCodeEx("let o = {a: 1}; o.a += 5; o.a;", engine = ekNative).output == "6"
+  check runCodeEx("let k = \"x\"; let o = {[k]: 42}; o.x;", engine = ekNative).output == "42"
+  check runCodeEx("let o = {a: 1, [\"a\"]: 2}; o.a;", engine = ekNative).output == "2"
+  check runCodeEx("class C { n = 10; get() { return this.n; } } new C().get();",
+    engine = ekNative).output == "10"
+  expect CarneError:
+    discard runCodeEx("let n = null; n.x = 1;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let u = undefined; u[0] = 1;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let a = [1]; a.length = -1;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let a = [1]; a.length = 1.5;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let a = []; a[4000001] = 1;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("for (let v of 123) { v; }", engine = ekNative)
+
 test "native: new as plain call":
   check runCodeEx("function Point(x) { return x * 2; } new Point(21);", engine = ekNative).output == "42"
   check runCodeEx("function Point() { return 7; } new Point();", engine = ekNative).output == "7"
+
+test "native: undeclared reads and calls throw":
+  # `strictUndeclared`: reads, calls, and `typeof` of unknown names are
+  # errors (carrying the `undeclared identifier \`name\`` message);
+  # bare assignment still implicitly declares (sloppy JS).
+  expect CarneError:
+    discard runCodeEx("var x = notDeclared;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("asdasdas();", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("typeof notDeclared;", engine = ekNative)
+  check runCodeEx("x = 5; x;", engine = ekNative).output == "5"
+  check runCodeEx("let q = 1; typeof q;", engine = ekNative).output == "number"
+  check runCodeEx("let s = 0; for (v of [1, 2]) { s = s + v; } s;",
+    engine = ekNative).output == "3"
 
 test "native: labeled break and continue":
   check runCodeEx("let total = 0; outer: for (let i = 0; i < 10; i++) { for (let j = 0; j < 10; j++) { if (j > 2) break outer; total++; } } total;", engine = ekNative).output == "3"

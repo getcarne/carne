@@ -7,8 +7,13 @@ switch("define", "vancodeGradualTypes")
 # value in file mode (the file-mode regression test pins this)
 switch("define", "features.vancode.discardAny")
 # Dynamic reads resolve by name at runtime (`opcGetDyn`, nil on miss);
-# without it dot reads see declaration-time field ids. JS has no UFCS,
-# so method calls never resolve as `b(a)` (the parser lowers them).
-# Must match src/carne.nims (binary and tests must behave identically).
+# without it dot reads see declaration-time field ids. Dynamic stores
+# go through `opcSetDyn` (nil base throws, arrays grow, `length`
+# truncates); undeclared reads/calls throw instead of degrading. JS has
+# no UFCS, so method calls never resolve as `b(a)` (the parser lowers
+# them). Must match src/carne.nims (binary and tests must behave
+# identically).
 switch("define", "features.vancode.dynGetField")
+switch("define", "features.vancode.dynSetField")
+switch("define", "features.vancode.strictUndeclared")
 switch("define", "features.vancode.disableUFCS")

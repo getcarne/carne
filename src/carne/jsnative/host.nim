@@ -238,7 +238,7 @@ proc optIdxRead(o, idx: Value): Value =
   return nil
 
 proc optSetWrite(o, idx, val: Value): Value =
-  ## Shared element/field store (`optSet`, `arrSwap`): arrays grow with
+  ## Shared element/field store (`arrSwap`, class/JSON builders): arrays grow with
   ## nil holes like JS (capped against OOM); objects gain keys; parsed
   ## JSON stays immutable. Always returns the assigned value.
   ## Nil base is a no-op returning the value (callers map nil to their
@@ -789,74 +789,6 @@ proc fastArrCmp*(procId: int32, flatArgs: ptr int64, argc: int32,
     return 0
 
 
-proc fastOptSet*(procId: int32, flatArgs: ptr int64, argc: int32,
-    argTypes: ptr int32): int64 {.cdecl, exportc.} =
-  ## Fast bridge for `optSet(o, k, v)`: element/field store, returns the
-  ## assigned value. Zero-boxing fast path for plain arrays with int
-  ## indices (nil-hole growth included); everything else runs
-  ## `optSetWrite`. The 4M growth cap mirrors the host: it raises, the
-  ## registration catches, and the value is returned unchanged. Misses
-  ## (short argc) travel as tagged nils.
-  try:
-    if argc < 3:
-      return jitRootValue(nil)
-    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
-    let tys = cast[ptr UncheckedArray[int32]](argTypes)
-    let k0 = if argTypes == nil: tyAny.int32 else: tys[0]
-    let k1 = if argTypes == nil: tyAny.int32 else: tys[1]
-    let k2 = if argTypes == nil: tyAny.int32 else: tys[2]
-    let (oav, oook) = jitTryUnroot(arr[0])
-    if oook and oav != nil and oav.typeId == tyArrayObject and
-        oav.objectVal != nil and not oav.objectVal.isForeign and
-        argTypes != nil and tys[1] == tyInt.int32 and
-        (arr[1].uint64 shr 32) == 0:
-      let n = arr[1]
-      if n >= 0 and n <= oav.objectVal.fields.len:
-        if n > 4_000_000:
-          return jitPackResult(fastBridgeArg(arr[2], k2), true)
-        # Nil-hole growth widens the kind before the value lands.
-        let oldFLen = oav.objectVal.fields.len
-        while oav.objectVal.fields.len <= n:
-          oav.objectVal.fields.add(ValueStorage(typeId: tyNil))
-        if n > oldFLen:
-          arrNoteStore(oav.objectVal, tyNil)
-        let (vv, vok) = jitTryUnroot(arr[2])
-        if vok:
-          if vv == nil:
-            oav.objectVal.fields[n] = ValueStorage(typeId: tyNil)
-            arrNoteStore(oav.objectVal, tyNil)
-          else:
-            oav.objectVal.fields[n] = vv.toStorage()
-            arrNoteStore(oav.objectVal, vv.typeId)
-        else:
-          case k2
-          of tyBool:
-            oav.objectVal.fields[n] = ValueStorage(typeId: tyBool,
-              boolVal: arr[2] != 0)
-            arrNoteStore(oav.objectVal, tyBool)
-          of tyFloat:
-            oav.objectVal.fields[n] = ValueStorage(typeId: tyFloat,
-              floatVal: cast[float64](arr[2]))
-            arrNoteStore(oav.objectVal, tyFloat)
-          else:
-            oav.objectVal.fields[n] = ValueStorage(typeId: tyInt,
-              intVal: arr[2])
-            arrNoteStore(oav.objectVal, tyInt)
-        return jitPackResult(fastBridgeArg(arr[2], k2), true)
-    let o = fastBridgeArg(arr[0], k0)
-    if o == nil:
-      return jitPackResult(fastBridgeArg(arr[2], k2), true)
-    return jitPackResult(
-      optSetWrite(o, fastBridgeArg(arr[1], k1), fastBridgeArg(arr[2], k2)),
-      true)
-  except CatchableError:
-    if argc >= 3:
-      let arr = cast[ptr UncheckedArray[int64]](flatArgs)
-      let tys = cast[ptr UncheckedArray[int32]](argTypes)
-      return jitPackResult(fastBridgeArg(arr[2],
-        if argTypes == nil: tyAny.int32 else: tys[2]), true)
-    return jitRootValue(nil)
-
 proc fastAdd*(procId: int32, flatArgs: ptr int64, argc: int32,
     argTypes: ptr int32): int64 {.cdecl, exportc.} =
   ## Fast bridge for `jsAdd` (dynamic `+`): two allocation-free inline
@@ -1185,8 +1117,8 @@ let arrPopImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
 
 # `arrPush(a, v)`: `a.push(v)` desugar target. Appends (plain arrays
 # grow; parsed-JSON arrays append the converted value) and returns the
-# new length, like JS. Total on non-arrays (nil); out-of-range caps
-# from `optSet` do not apply (push is always adjacent).
+# new length, like JS. Total on non-arrays (nil); the 4M growth cap
+# does not apply (push is always adjacent).
 let arrPushImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
   try:
     if argc < 2 or args[0] == nil:
@@ -2269,26 +2201,10 @@ proc registerJsOperators*(script: Script, module: Module) =
     impl = jsPow)
 
 proc registerJsPatterns*(script: Script, module: Module) =
-  ## Dynamic access and shape helpers (`optSet`, `arrSwap`,
-  ## `patRoot`/`patRootArr`, `arrCmp`). Reads go through core
-  ## `nkDot`/`nkBracket` (nil-safe `opcGetDyn`) now.
-  # `optSet(o, k, v)`: element/field store for `a[i] = v` / `o[k] = v`.
-  # (The parser rewrites `nkInfix(=, nkBracket/nkDot, rhs)` into this.)
-  # Arrays grow with nil holes like JS; objects gain keys; parsed JSON
-  # stays immutable (assignment is a no-op returning the value).
-  # Returns the assigned value so chains keep working.
-  script.addProc(module, "optSet",
-    @[paramDef("o", ttyAny), paramDef("k", ttyAny), paramDef("v", ttyAny)],
-    ttyAny,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 3 or args[0] == nil:
-          return nil
-        optSetWrite(args[0], args[1], args[2])
-      except CatchableError:
-        if argc >= 3: return args[2] else: return nil
-  )
-
+  ## Dynamic access and shape helpers (`arrSwap`, `patRoot`/
+  ## `patRootArr`, `arrCmp`). Reads go through core `nkDot`/`nkBracket`
+  ## (nil-safe `opcGetDyn`); stores go through core `=` (nil-throwing
+  ## `opcSetDyn`).
   # `arrSwap(a, i, j)`: swap-idiom desugar target (`tmp = a[i];
   # `a[i] = a[j]; a[j] = tmp` in one call). Reads/writes use
   # dynamic read/write semantics exactly (JS order: read both, then write
@@ -2504,8 +2420,9 @@ proc registerJsGlobals*(script: Script, module: Module) =
 
 proc registerJsMutators*(script: Script, module: Module) =
   ## Element/field mutation and spread/rest helpers (`jsDelete`,
-  ## `objPut`, `arrSpread`, `arrTail`, `objRest`). Reads go through
-  ## core `nkDot`/`nkBracket` (nil-safe `opcGetDyn`) now.
+  ## `arrSpread`, `arrTail`, `objRest`). Reads go through core
+  ## `nkDot`/`nkBracket` (nil-safe `opcGetDyn`); stores go through
+  ## core `=` (nil-throwing `opcSetDyn`).
   script.addProc(module, "jsDelete",
     @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyBool,
     proc (args: StackView, argc: int): Value =
@@ -2539,31 +2456,6 @@ proc registerJsMutators*(script: Script, module: Module) =
         return initValue(true)
       except CatchableError:
         return initValue(false)
-  )
-
-  script.addProc(module, "objPut",
-    @[paramDef("o", ttyAny), paramDef("k", ttyAny), paramDef("v", ttyAny)],
-    ttyAny,
-    proc (args: StackView, argc: int): Value =
-      ## Single-key store returning the receiver: chaining block for
-      ## computed-key (`{[k]: v}`) and multi-step literal desugars
-      ## (`objPut(objPut({}, "a", 1), k, v)` keeps evaluation order).
-      ## Non-stringifiable keys (objects, exotic) fall back to the
-      ## display string, matching JS ToPropertyKey loosely; nil reads
-      ## as "undefined" (null/undefined conflate to one nil here).
-      try:
-        if argc < 3 or args[0] == nil:
-          raise newException(CatchableError, "objPut of nil target")
-        let o = args[0]
-        if o.typeId != tyObjectStorage or o.objectVal == nil:
-          raise newException(CatchableError, "objPut target must be an object")
-        let idx = args[1]
-        let (ok, key) = idxToObjectKey(idx)
-        let kk = if ok: idx else: initValue(jsToDisplayString(idx))
-        discard optSetWrite(o, kk, args[2])
-        result = o
-      except CatchableError as e:
-        raise e
   )
 
   script.addProc(module, "arrSpread",

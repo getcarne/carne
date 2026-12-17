@@ -293,8 +293,12 @@ block extendVancodeForJs:
           initStmts.add(jsMkCall("jsPrivSet", jsMkIdent("this"),
             ast.newIdent(clsName), ast.newStringLit(fname), initN))
         else:
-          initStmts.add(jsMkCall("optSet", jsMkIdent("this"),
-            ast.newStringLit(fname), initN))
+          # Public field init through the core store (`this` is the
+          # fresh instance; `SetDyn` by name keeps expando shapes
+          # working, like any other `o.k = v`).
+          initStmts.add(ast.newTree(nkInfix, ast.newIdent("="),
+            ast.newTree(nkDot, jsMkIdent("this"), ast.newIdent(fname)),
+            initN))
 
       var ctorFormal: Node = nil
       var ctorInner: seq[Node] = @[]

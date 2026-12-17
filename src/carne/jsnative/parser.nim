@@ -56,8 +56,9 @@
 #   `Object.hasOwn`, `Object.fromEntries`, `Object.keys/values/entries`,
 #   `void e` (yields undefined), `delete o.k` / `delete o[k]` (nil holes for
 #   arrays), `new F(...)` as a plain call, `{...a, b}` object spread
-#   (via `objAssign`, nil-safe) and `{[k]: v}` computed keys (via
-#   `objPut`), both folding left in evaluation order; methods
+#   (via `objAssign`, nil-safe) and `{[k]: v}` computed keys (via core
+#   stores, receiver threaded through a tmp tuple), both folding left
+#   in evaluation order; methods
 #   `m() {}` (also `"m"()`, `[k]()`, `async m()`) hoist a named proc
 #   stored as the value — readable and `typeof`-able, but calling one
 #   needs indirect calls (clear error at the call site),
@@ -705,13 +706,27 @@ proc objMergeSpread(acc: var Node, pending: var seq[Node], se: Node) =
   acc = ast.newTree(nkCall, ast.newIdent("objAssign"),
     acc, arrLit(@[se]))
 
-proc objMergeDyn(acc: var Node, pending: var seq[Node], k, v: Node) =
-  ## Fold one dynamic part (`{[k]: v}` key or computed method) via
-  ## `objPut`, keeping evaluation order.
+proc objMergeDyn(p: var Parser, acc: var Node, pending: var seq[Node],
+    k, v: Node) =
+  ## Fold one dynamic part (`{[k]: v}` key or computed method) via a
+  ## core store. `SetDyn` completes with the stored value (not the
+  ## receiver), so thread it explicitly: `((t = acc), t[k] = v, t)`.
+  ## The tuple evaluates left to right exactly once and yields the
+  ## receiver, keeping source order for interleaved spreads/statics.
   objMergeFlush(pending, acc)
-  if acc == nil:
-    acc = ast.newTree(nkObjectStorage)
-  acc = ast.newTree(nkCall, ast.newIdent("objPut"), acc, k, v)
+  var base = acc
+  if base == nil:
+    base = ast.newTree(nkObjectStorage)
+  let t = p.freshTmp("obj")
+  let tId = ast.newIdent(t.ident)
+  let bindStep = ast.newTree(nkInfix, ast.newIdent("="), tId, base)
+  let store = ast.newTree(nkInfix, ast.newIdent("="),
+    ast.newTree(nkBracket, ast.newIdent(t.ident), k), v)
+  var step = ast.newTree(nkTuple)
+  step.add(bindStep)
+  step.add(store)
+  step.add(ast.newIdent(t.ident))
+  acc = step
 
 proc letDecl(name, val: Node): Node =
   ## `let name = val` declaration node.
@@ -1073,19 +1088,10 @@ proc sameTree(a, b: Node): bool =
     return true
 
 proc assignDesugar(target, rhs: Node): Node =
-  ## Assignment with dynamic-member support: `a[i] = v` and `o.k = v`
-  ## parse to core reads, which cannot be assigned to directly, so
-  ## rewrite them to `optSet` here (element/field stores stay a host
-  ## helper until the mutation family lands); `this.#x = v` parses to
-  ## a host read call, rewritten to `jsPrivSet`. Everything else stays
-  ## a plain `nkInfix(=)`.
-  if target.kind == nkBracket and target.len == 2:
-    return ast.newTree(nkCall, ast.newIdent("optSet"),
-      target[0], target[1], rhs)
-  if target.kind == nkDot and target.len == 2 and
-      target[1].kind == nkIdent:
-    return ast.newTree(nkCall, ast.newIdent("optSet"),
-      target[0], ast.newStringLit(target[1].ident), rhs)
+  ## Assignment: `a[i] = v` and `o.k = v` stay a plain core `=`
+  ## (lowered to the nil-throwing `opcSetDyn` store under `dynSetField`,
+  ## which completes with the assigned value, like JS); `this.#x = v`
+  ## parses to a host read call, rewritten to `jsPrivSet` here.
   if target.kind == nkCall and target[0].kind == nkIdent and
       target[0].ident == "jsPrivGet" and target.len == 4:
     return ast.newTree(nkCall, ast.newIdent("jsPrivSet"),
@@ -1123,9 +1129,8 @@ proc isPureHostCall*(name: string): bool =
       "jsneg", "jspos", "jstypeof", "jsbitand", "jsbitor",
       "jsbitxor", "jsshl", "jsshr", "jsushr", "jsbitnot", "len",
       "arrswap", "arrcmp",
-      "optset",
       "patroot", "patrootarr",
-      "arrspread", "arrtail", "objrest", "objput", "jsdelete",
+      "arrspread", "arrtail", "objrest", "jsdelete",
       "jsinstanceof", "jsgetmethod", "jsallocclass", "jsgetstatic",
       "jsprivget", "jsprivset", "parseint", "parsefloat",
       "number", "boolean", "isnan", "isfinite",
@@ -1839,8 +1844,8 @@ proc parsePrimary(p: var Parser): Node =
     elif t.s == "{":
       # object literal; keys: ident, "str", 123, or [expr] computed.
       # Shorthand `{a}`; spread `...s` merges via `objAssign` (nil
-      # sources skipped, like JS); dynamic computed keys store via
-      # `objPut` — both fold left, keeping evaluation order. Purely
+      # sources skipped, like JS); dynamic computed keys store through
+      # the core (receiver threaded, keeping evaluation order). Purely
       # static literals stay plain `nkObjectStorage` (fast path).
       # Methods `m() {}` (and `"m"()`, `[k]()`, `async m()`) hoist a
       # named proc stored as the value — readable and `typeof`-able,
@@ -1917,7 +1922,7 @@ proc parsePrimary(p: var Parser): Node =
             p.hoists.add(procNode)
             let mVal = ast.newIdent(gtmp.ident, kt.ln, kt.col)
             if mDynKey != nil:
-              objMergeDyn(acc, pending, mDynKey, mVal)
+              objMergeDyn(p, acc, pending, mDynKey, mVal)
             else:
               pending.add(ast.newTree(nkColon, mKey, mVal))
             if p.atPunct(","):
@@ -1925,9 +1930,10 @@ proc parsePrimary(p: var Parser): Node =
               continue
             else: break
           if mDynKey != nil:
-            # dynamic computed key: `{[k]: v}` stores via `objPut`.
+            # dynamic computed key: `{[k]: v}` stores through the core
+            # (receiver threaded by `objMergeDyn`).
             p.expectPunct(":")
-            objMergeDyn(acc, pending, mDynKey, p.parseExpr())
+            objMergeDyn(p, acc, pending, mDynKey, p.parseExpr())
             if p.atPunct(","):
               discard p.next()
               continue
@@ -1977,7 +1983,8 @@ proc parsePrimary(p: var Parser): Node =
     elif t.s in ["++", "--"]:
       # prefix inc/dec -> `x = x +/- 1` (void; valid as a statement only,
       # like the postfix form: misuse as a value is a compile error).
-      # Full postfix target so `++a[i]` works (routes to optSet below).
+      # Full postfix target so `++a[i]` works (routes through the
+      # core `=` desugar below).
       let target = p.parsePostfix(p.parsePrimary())
       let okTarget = target.kind in {nkIdent, nkDot, nkBracket}
       if not okTarget:
@@ -2417,7 +2424,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       # postfix inc/dec desugars to assignment (`x = x + 1`): vancode's
       # native `nkPostfix` only handles int *locals* and assignment is
       # uniform (locals even fold back to incL/decL). Member targets and
-      # dynamic subscripts route through the `=` desugar (optSet).
+      # dynamic subscripts route through the `=` desugar (core stores).
       # Void like the prefix form; misuse as a value is a compile error.
       discard p.next()
       let baseOp = if t.s == "++": "+" else: "-"
@@ -2635,12 +2642,17 @@ proc forHeaderKind(p: var Parser): char =
   r
 
 proc forOfLoop(p: var Parser, arrTmp, idxTmp, iterable: Node,
-    prefix: seq[Node], body: Node): Node =
+    prefix: seq[Node], body: Node, hoists: seq[Node] = @[]): Node =
   ## Shared for-of/for-in loop shell: `let arrTmp = iterable`,
-  ## `let idxTmp = 0`, `while (idxTmp < len(arrTmp)) { prefix; body;
-  ## idxTmp++ }` with `continue` running the increment first (else the
-  ## loop hangs). `prefix` runs per iteration before the body: the
-  ## target store for plain idents, pattern bindings for patterns.
+  ## `let idxTmp = 0`, a one-time `len(arrTmp)` shape guard (loud on
+  ## non-arrays, like before), then
+  ## `while (idxTmp < arrTmp.length) { prefix; body; idxTmp++ }` with
+  ## `continue` running the increment first (else the loop hangs). The
+  ## bound reads through the core (no per-lap host call). `prefix`
+  ## runs per iteration before the body: the target store for plain
+  ## idents, pattern bindings for patterns. `hoists` (arrow procs from
+  ## the pattern defaults and the iterable) lead the block so their
+  ## names are registered before any reference generates.
   let idxInc = ast.newTree(nkInfix, ast.newIdent("="), idxTmp,
     ast.newTree(nkInfix, ast.newIdent("+"), idxTmp, ast.newIntLit(1)))
   # `continue` runs the index increment first (else the loop hangs).
@@ -2654,23 +2666,28 @@ proc forOfLoop(p: var Parser, arrTmp, idxTmp, iterable: Node,
     loopBody.add(fixContinues(s, contRepl))
   loopBody.add(idxInc)
   let cond = ast.newTree(nkInfix, ast.newIdent("<"), idxTmp,
-    ast.newTree(nkCall, ast.newIdent("len"), arrTmp))
+    ast.newTree(nkDot, arrTmp, ast.newIdent("length")))
   let whileN = ast.newTree(nkWhile, cond, loopBody)
   # Shared update node for the label transform (see C-style above).
   p.loopUpdates[cast[pointer](whileN)] = idxInc
   result = ast.newTree(nkBlock)
+  for h in hoists:
+    result.add(h)
   result.add(ast.newTree(nkLet, ast.newTree(nkBlock,
     ast.newTree(nkIdentDefs, arrTmp, ast.newEmpty(), iterable))))
   result.add(ast.newTree(nkLet, ast.newTree(nkBlock,
     ast.newTree(nkIdentDefs, idxTmp, ast.newEmpty(), ast.newIntLit(0)))))
+  # One-time shape guard: `len()` throws loudly on non-arrays (the
+  # `.length` bound below would only go nil and skip silently).
+  result.add(ast.newTree(nkCall, ast.newIdent("len"), arrTmp))
   result.add(whileN)
 
 proc desugarForOf(p: var Parser, targetKind: NodeKind, target: Node,
-    iterable, body: Node): Node =
+    iterable, body: Node, hoists: seq[Node] = @[]): Node =
   ## `for ([var|let|const] x of arr) body` (and bare `for (x of arr)`)
-  ## desugared to an indexed `while` over `len(arr)`. Arrays only;
-  ## patterns go through `forOfLoop` with a binding prefix instead
-  ## (see the for-statement cases below).
+  ## desugared to an indexed `while` over `arr.length` (with a one-time
+  ## `len()` shape guard). Arrays only; patterns go through `forOfLoop`
+  ## with a binding prefix instead (see the for-statement cases below).
   let arrTmp = p.freshTmp("arr")
   let idxTmp = p.freshTmp("i")
   let idxAccess = ast.newTree(nkBracket, arrTmp, idxTmp)
@@ -2682,7 +2699,7 @@ proc desugarForOf(p: var Parser, targetKind: NodeKind, target: Node,
   else:
     prefix.add(ast.newTree(targetKind, ast.newTree(nkBlock,
       ast.newTree(nkIdentDefs, target, ast.newEmpty(), idxAccess))))
-  p.forOfLoop(arrTmp, idxTmp, iterable, prefix, body)
+  p.forOfLoop(arrTmp, idxTmp, iterable, prefix, body, hoists)
 
 proc forPatPrefix(p: var Parser, declKind: NodeKind):
     tuple[arrTmp, idxTmp: Node, prefix: seq[Node]] =
@@ -3554,17 +3571,20 @@ proc parseStmt(p: var Parser): Node =
       if p.atPunct("{") or p.atPunct("["):
         # destructuring target: bind the pattern per element
         let (arrTmp, idxTmp, prefix) = p.forPatPrefix(declKind)
+        let patHoists = p.flushHoists()
         let oft = p.next()
         if oft.kind != tkOf:
           raise err(oft, "expected 'of' in for-of loop")
         let iter = p.parseExpr()
+        let iterHoists = p.flushHoists()
         p.expectPunct(")")
         inc p.loopDepth
         let body =
           if p.atPunct("{"): p.parseBlock()
           else: ast.newTree(nkBlock, p.parseStmt())
         dec p.loopDepth
-        return p.forOfLoop(arrTmp, idxTmp, iter, prefix, body)
+        return p.forOfLoop(arrTmp, idxTmp, iter, prefix, body,
+          patHoists & iterHoists)
       let tt = p.next()
       if tt.kind != tkIdent:
         raise err(tt, "for-of loop variables must be plain identifiers")
@@ -3572,6 +3592,7 @@ proc parseStmt(p: var Parser): Node =
       if oft.kind != tkOf:
         raise err(oft, "expected 'of' in for-of loop")
       let iter = p.parseExpr()
+      let iterHoists = p.flushHoists()
       p.expectPunct(")")
       # element type is statically unknown (arrays are untyped);
       # record before the body so uses inside see it.
@@ -3582,7 +3603,7 @@ proc parseStmt(p: var Parser): Node =
         else: ast.newTree(nkBlock, p.parseStmt())
       dec p.loopDepth
       return p.desugarForOf(declKind, ast.newIdent(tt.s, tt.ln, tt.col),
-        iter, body)
+        iter, body, iterHoists)
     of 'i':
       # `for ([var|let|const] x in obj) body`: iterate the object's keys
       # (or array indices) via `objKeys`, then reuse the for-of desugar.
@@ -3596,12 +3617,14 @@ proc parseStmt(p: var Parser): Node =
       if p.atPunct("{") or p.atPunct("["):
         # destructuring target: bind the pattern per key
         let (arrTmp, idxTmp, prefix) = p.forPatPrefix(declKind)
+        let patHoists = p.flushHoists()
         let intok = p.next()
         if intok.kind != tkIn:
           raise err(intok, "expected 'in' in for-in loop")
         if isAwait:
           raise err(t, "'for await' is only valid with 'of' in the native engine")
         let recv = p.parseExpr()
+        let iterHoists = p.flushHoists()
         p.expectPunct(")")
         inc p.loopDepth
         let ibody =
@@ -3610,7 +3633,7 @@ proc parseStmt(p: var Parser): Node =
         dec p.loopDepth
         return p.forOfLoop(arrTmp, idxTmp,
           ast.newTree(nkCall, ast.newIdent("objKeys"), recv), prefix,
-          ibody)
+          ibody, patHoists & iterHoists)
       let tt = p.next()
       if tt.kind != tkIdent:
         raise err(tt, "for-in loop variables must be plain identifiers")
@@ -3620,6 +3643,7 @@ proc parseStmt(p: var Parser): Node =
       if isAwait:
         raise err(t, "'for await' is only valid with 'of' in the native engine")
       let recv = p.parseExpr()
+      let iterHoists = p.flushHoists()
       p.expectPunct(")")
       # for-in yields keys (strings); a reused numeric loop var decays
       # to unknown through the conflicting re-record. Record before
@@ -3631,7 +3655,8 @@ proc parseStmt(p: var Parser): Node =
         else: ast.newTree(nkBlock, p.parseStmt())
       dec p.loopDepth
       return p.desugarForOf(declKind, ast.newIdent(tt.s, tt.ln, tt.col),
-        ast.newTree(nkCall, ast.newIdent("objKeys"), recv), ibody)
+        ast.newTree(nkCall, ast.newIdent("objKeys"), recv), ibody,
+        iterHoists)
     of 'c':
       if isAwait:
         raise err(t, "'for await' is only valid with 'of' in the native engine")
@@ -3844,7 +3869,13 @@ proc parseStmt(p: var Parser): Node =
           p.expectPunct(")")
           if not p.atPunct("{"):
             raise err(p.peek(), "expected '{' after 'catch'")
+          # Pattern-default arrow hoists belong to the bindings (they
+          # run before the catch body); keep the body parse from
+          # draining them into its first statement.
+          let saveHoists = p.hoists
+          p.hoists = @[]
           catchBody = p.parseBlock()
+          p.hoists = saveHoists
           var newBody = ast.newTree(nkBlock)
           for name, pos in p.bareArrows.pairs:
             raise err(Tok(kind: tkIdent, s: name, ln: pos.ln, col: pos.col),
