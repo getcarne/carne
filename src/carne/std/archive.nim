@@ -70,9 +70,10 @@ proc parseCompression(s: string): CompressionFormat =
   of "lz4": cfLz4
   of "bz2", "bzip2": cfBz2
   of "br", "brotli": cfBrotli
+  of "zst", "zstd": cfZstd
   else:
     raise newException(ValueError, "unknown compression format \"" & s &
-      "\" (want gz, zz, lz4, bz2 or br)")
+      "\" (want gz, zz, lz4, bz2, br or zst)")
 
 proc parseArchive(s: string): ArchiveFormat =
   ## Friendly name -> lib enum. Raises ValueError.
@@ -91,6 +92,7 @@ proc compressionName(f: CompressionFormat): string =
   of cfLz4: "lz4"
   of cfBz2: "bz2"
   of cfBrotli: "br"
+  of cfZstd: "zst"
 
 proc archiveName(f: ArchiveFormat): string =
   case f
