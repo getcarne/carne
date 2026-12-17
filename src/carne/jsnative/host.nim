@@ -18,13 +18,10 @@
 #   (for-of desugar; raises on non-arrays). `.length` is a core
 #   dynamic read now (synthesized for arrays/strings, nil otherwise).
 # - `+` for string combos, `==`/`!=` strict, `**`, dynamic `- * / %
-#   < <= > >=` fallbacks. Comma sequences are core `nkTuple` now (no
-#   host helper).
-# - `jsAdd/jsSub/jsMul/jsMod/jsEq/jsNe/jsLt/jsLe/jsGt/jsGe`: the same
-#   operators under distinct names for explicit dynamic dispatch (the
-#   parser emits them when an operand is statically `any`, where the
-#   int-family substitution would miscompile floats), plus
-#   `arrPush`/`arrPop` (`Array.push/pop` desugar targets)
+#   < <= > >=` fallbacks under their operator names (the parser's
+#   dynamic path emits core `opcDynOp` directly). Comma sequences are
+#   core `nkTuple` now (no host helper).
+# - `arrPush`/`arrPop` (`Array.push/pop` desugar targets)
 #
 # Type errors in `len` raise a CatchableError (surfaced as CarneError,
 # matching JS TypeError). `process.exit` raises NativeExit (translated to
@@ -126,50 +123,12 @@ proc jsTruthy(v: Value): bool =  ## JS truthiness: nil, false, 0, "", and NaN ar
   of tyString: v.stringVal != nil and v.stringVal[].len > 0
   else: true
 
-proc toInt32(v: Value): int32 =
-  ## JS ToInt32 (modulo 2^32 into the signed range). NaN/Infinities/zeros
-  ## map to 0; huge magnitudes follow double arithmetic like JS does.
-  let n = jsToNum(v)
-  if n != n or n == Inf or n == -Inf or n == 0.0:
-    return 0
-  var m = n - floor(n / 4294967296.0) * 4294967296.0
-  if m >= 2147483648.0:
-    m -= 4294967296.0
-  m.int32
-
 proc jsPlusImpl(a, b: Value): Value =
-  ## Shared JS `+` core (used by the `+`/`jsAdd` host registrations and
-  ## the `fastAdd` JIT bridge, so all three stay bit-identical): string
-  ## concat when either side is a string, int-preserving numeric add for
-  ## int+int (int64 overflow falls back to the float path, matching JS
-  ## doubles that never wrap), float numeric add otherwise. May raise on
-  ## unexpected defects (callers map that to "undefined").
-  let aStr = a != nil and a.typeId == tyString
-  let bStr = b != nil and b.typeId == tyString
-  if aStr or bStr:
-    result = initValue(jsToDisplayString(a) & jsToDisplayString(b))
-    # Propagate cached length/ascii when both sides are plain strings
-    # (display of a string is its buffer, so counts add and ASCII-ness
-    # conjoins); mixed/stringified operands stay lazy.
-    if aStr and bStr:
-      strCombineMeta(result, a, b)
-  elif a != nil and b != nil and a.typeId == tyInt and
-      b.typeId == tyInt:
-    # JSC Int32-shape analog: pure-int adds stay ints so field/array
-    # fast paths keep hitting; overflow falls back to the float path
-    # (JS doubles lose precision, never wrap).
-    let ai = a.intVal
-    let bi = b.intVal
-    if (bi > 0 and ai > high(int64) - bi) or
-        (bi < 0 and ai < low(int64) - bi):
-      result = initValue(float(ai) + float(bi))
-    else:
-      result = initValue(ai + bi)
-  else:
-    # numeric add as float (declared ttyString, but this path only
-    # runs for dynamic/static-mixed operands; a float mistyped as
-    # string fails loudly downstream instead of silently)
-    result = initValue(jsToNum(a) + jsToNum(b))
+  ## Shared JS `+` core for the remaining generic `+` fallback
+  ## overloads: delegates to the core dynamic operator so both paths
+  ## stay bit-identical (the parser's dynamic path emits `opcDynOp`
+  ## directly; the fast bridge that also used this is gone).
+  dynBinaryOp(dopAdd, a, b)
 
 proc jsonEntries(j: JsonNode): seq[tuple[k: string, v: Value]] =
   ## Object fields / array items as (key, value) pairs (indices as
@@ -367,13 +326,6 @@ proc isBuiltinMeta*(v: Value): bool =
   let c = classField(v, "cid")
   c != nil and c.typeId == tyInt and c.intVal > 0 and c.intVal < 1_000_000
 
-proc toUint32(v: Value): uint32 =
-  ## JS ToUint32 (modulo 2^32, unsigned).
-  let n = jsToNum(v)
-  if n != n or n == Inf or n == -Inf or n == 0.0:
-    return 0
-  uint32(n - floor(n / 4294967296.0) * 4294967296.0)
-
 proc idxToArrayPos(idx: Value): tuple[ok: bool, n: int64] =
   ## Normalize a subscript for array indexing (JS semantics): ints
   ## directly, integral floats that fit (`a[a.length - 1]` is float
@@ -506,75 +458,35 @@ proc jsValueToJson(v: Value): JsonNode =
     result = ojson.newJNull()
 
 proc makeArith(op: string): ForeignProc =
-  ## Dynamic arithmetic fallback (`- * %` for non-statically-numeric
-  ## pairs; `/` always desugars to `jsDiv`). Always returns float (the
-  ## declared type): a runtime int under a float static type crashes
-  ## float opcodes downstream. Integral results print without decimals
-  ## via jsToDisplayString. Builtins still win for statically numeric pairs.
+  ## Dynamic arithmetic fallback (`- * %` generic `(any,any)`
+  ## overloads for codegen's stranded-operand paths; the parser's
+  ## dynamic path emits `opcDynOp`). Delegates to the shared core
+  ## semantics so both paths stay bit-identical. Always returns
+  ## float-typed values (the declared type).
+  let dop = case op
+    of "-": dopSub
+    of "*": dopMul
+    else: dopMod
   result = proc (args: StackView, argc: int): Value =
     if argc < 2:
       return initValue(0.0/0.0)
-    let a = args[0]
-    let b = args[1]
     try:
-      case op
-      of "-":
-        result = initValue(jsToNum(a) - jsToNum(b))
-      of "*":
-        result = initValue(jsToNum(a) * jsToNum(b))
-      else:
-        let fa = jsToNum(a)
-        let fb = jsToNum(b)
-        # truncated remainder (sign of dividend), like JS
-        if fb == 0.0:
-          result = initValue(0.0/0.0)
-        else:
-          result = initValue(fa - trunc(fa / fb) * fb)
+      result = dynBinaryOp(dop, args[0], args[1])
     except CatchableError:
       result = initValue(0.0/0.0)
 
-proc makeBitOp(name: string): ForeignProc =
-  ## Bitwise ops (all 32-bit in JS). Dispatched by name so one factory
-  ## covers `& | ^ << >> >>>` (see the `registerJsOperators` section).
-  result = proc (args: StackView, argc: int): Value =
-    try:
-      if argc < 2:
-        return initValue(0'i64)
-      let a = toInt32(args[0])
-      let b = toInt32(args[1])
-      case name
-      of "jsBitAnd": result = initValue((a and b).int64)
-      of "jsBitOr": result = initValue((a or b).int64)
-      of "jsBitXor": result = initValue((a xor b).int64)
-      of "jsShl": result = initValue((a shl (b and 31)).int64)
-      of "jsShr": result = initValue((a shr (b and 31)).int64)
-      else:
-        let au = toUint32(args[0])
-        result = initValue(int64(au shr (b and 31).uint32))
-    except CatchableError:
-      result = initValue(0'i64)
-
 proc cmpValues(op: string, a, b: Value): Value =
   ## Shared JS relational core (both-strings lexicographic, otherwise
-  ## ToNumber; NaN comparisons are false, per JS). Used by the
-  ## `jsLt/jsLe/jsGt/jsGe` fallbacks and `arrCmp` (compare idiom).
+  ## ToNumber; NaN comparisons are false, per JS). Delegates to the
+  ## core dynamic operator; used by the `< <= > >=` fallbacks and
+  ## `arrCmp` (compare idiom).
   try:
-    if a != nil and b != nil and a.typeId == tyString and
-        b.typeId == tyString and a.stringVal != nil and
-        b.stringVal != nil:
-      case op
-      of "<": result = initValue(a.stringVal[] < b.stringVal[])
-      of "<=": result = initValue(a.stringVal[] <= b.stringVal[])
-      of ">": result = initValue(a.stringVal[] > b.stringVal[])
-      else: result = initValue(a.stringVal[] >= b.stringVal[])
-    else:
-      let fa = jsToNum(a)
-      let fb = jsToNum(b)
-      case op
-      of "<": result = initValue(fa < fb)
-      of "<=": result = initValue(fa <= fb)
-      of ">": result = initValue(fa > fb)
-      else: result = initValue(fa >= fb)
+    let dop = case op
+      of "<": dopLt
+      of "<=": dopLe
+      of ">": dopGt
+      else: dopGe
+    result = dynBinaryOp(dop, a, b)
   except CatchableError:
     result = initValue(false)
 
@@ -788,129 +700,6 @@ proc fastArrCmp*(procId: int32, flatArgs: ptr int64, argc: int32,
   except CatchableError:
     return 0
 
-
-proc fastAdd*(procId: int32, flatArgs: ptr int64, argc: int32,
-    argTypes: ptr int32): int64 {.cdecl, exportc.} =
-  ## Fast bridge for `jsAdd` (dynamic `+`): two allocation-free inline
-  ## paths plus an exact slow fallback, all packing like the generic
-  ## bridge (`tagAll`, since `jsAdd` is `ttyString`-declared).
-  ## - int+int (raw with int-compatible kind, or tagged tyInt): exact
-  ##   int64 add; overflow computes the float fallback inline.
-  ## - any other non-string pair: numeric add via the host's ToNumber
-  ##   mapping (no boxing, no string parsing); strings concatenate via
-  ##   the shared `jsPlusImpl` core with FillTmpBuf-identical boxing.
-  try:
-    if argc < 2:
-      return jitPackResult(initValue("undefined"), true)
-    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
-    let tys = cast[ptr UncheckedArray[int32]](argTypes)
-    let k0 = if argTypes == nil: tyAny.int32 else: tys[0]
-    let k1 = if argTypes == nil: tyAny.int32 else: tys[1]
-    # Resolve-first without boxing (mirrors `fastBridgeArg`, but stays
-    # allocation-free): tagged ints read out directly, raw slots count
-    # as int only for tyInt/tyAny (bool/float raw go slow, exactly like
-    # the host's `both tyInt` gate).
-    var ai, bi: int64
-    var okA, okB: bool
-    block resolveA:
-      let (rv, rok) = jitTryUnroot(arr[0])
-      if rok:
-        if rv != nil and rv.typeId == tyInt:
-          ai = rv.intVal
-          okA = true
-      elif k0 == tyInt.int32 or k0 == tyAny.int32:
-        ai = arr[0]
-        okA = true
-    block resolveB:
-      let (rv, rok) = jitTryUnroot(arr[1])
-      if rok:
-        if rv != nil and rv.typeId == tyInt:
-          bi = rv.intVal
-          okB = true
-      elif k1 == tyInt.int32 or k1 == tyAny.int32:
-        bi = arr[1]
-        okB = true
-    if okA and okB:
-      # Same overflow rule as the host: wrap-free int64 add stays int,
-      # overflow computes the float fallback inline (identical bits).
-      if (bi > 0 and ai > high(int64) - bi) or
-          (bi < 0 and ai < low(int64) - bi):
-        return jitPackResult(initValue(float(ai) + float(bi)), true)
-      return jitPackResult(initValue(ai + bi), true)
-    # Numeric float path without boxing (strings excluded — they
-    # concatenate via the slow path, exactly like the host). Converts
-    # with the same ToNumber mapping (ints/bools convert, floats pass,
-    # nil and exotics are NaN); strings fall through to the host.
-    var fa, fb: float64
-    var flA, flB: bool
-    block floatA:
-      let (rv, rok) = jitTryUnroot(arr[0])
-      if rok:
-        if rv == nil:
-          fa = 0.0/0.0
-          flA = true
-        else:
-          case rv.typeId
-          of tyString:
-            discard  # slow: concat
-          of tyInt:
-            fa = float(rv.intVal)
-            flA = true
-          of tyFloat:
-            fa = rv.floatVal
-            flA = true
-          of tyBool:
-            fa = if rv.boolVal: 1.0 else: 0.0
-            flA = true
-          else:
-            fa = 0.0/0.0  # nil and exotics are NaN, like jsToNum
-            flA = true
-      elif k0 == tyInt.int32 or k0 == tyAny.int32:
-        fa = arr[0].float
-        flA = true
-      elif k0 == tyFloat.int32:
-        fa = cast[float64](arr[0])
-        flA = true
-      elif k0 == tyBool.int32:
-        fa = if arr[0] != 0: 1.0 else: 0.0
-        flA = true
-    block floatB:
-      let (rv, rok) = jitTryUnroot(arr[1])
-      if rok:
-        if rv == nil:
-          fb = 0.0/0.0
-          flB = true
-        else:
-          case rv.typeId
-          of tyString:
-            discard  # slow: concat
-          of tyInt:
-            fb = float(rv.intVal)
-            flB = true
-          of tyFloat:
-            fb = rv.floatVal
-            flB = true
-          of tyBool:
-            fb = if rv.boolVal: 1.0 else: 0.0
-            flB = true
-          else:
-            fb = 0.0/0.0  # nil and exotics are NaN, like jsToNum
-            flB = true
-      elif k1 == tyInt.int32 or k1 == tyAny.int32:
-        fb = arr[1].float
-        flB = true
-      elif k1 == tyFloat.int32:
-        fb = cast[float64](arr[1])
-        flB = true
-      elif k1 == tyBool.int32:
-        fb = if arr[1] != 0: 1.0 else: 0.0
-        flB = true
-    if flA and flB:
-      return jitPackResult(initValue(fa + fb), true)
-    return jitPackResult(jsPlusImpl(fastBridgeArg(arr[0], k0),
-      fastBridgeArg(arr[1], k1)), true)
-  except CatchableError:
-    return jitPackResult(initValue("undefined"), true)
 
 proc makeMath1(op: string): ForeignProc =
   result = proc (args: StackView, argc: int): Value =
@@ -1947,10 +1736,11 @@ proc registerJsBase*(script: Script, module: Module, argv: seq[string]) =
   )
 
 proc registerJsOperators*(script: Script, module: Module) =
-  ## JS operators for dynamic operands and static/dynamic mixes
-  ## (`+`, strict `==`/`!=`, arithmetic fallbacks, `jsDiv`, `jsTypeof`,
-  ## unary `jsNeg`/`jsPos`, relational fallbacks, `jsNot`,
-  ## bitwise ops, `**`, and `len`).
+  ## Operator-name overloads for dynamic operands and
+  ## static/dynamic mixes (`+`, strict `==`/`!=`, arithmetic and
+  ## relational generic fallbacks, `**`, and `len`). The parser's
+  ## dynamic path emits core `opcDynOp` directly; these registrations
+  ## are the safety net for codegen's own operator lowering.
   # JS `+`: string concat when either side is a string, numeric add
   # otherwise (bool/nil coerce via ToNumber). Builtins cover statically
   # numeric pairs; this is the dynamic/static-mixed path.
@@ -1972,43 +1762,13 @@ proc registerJsOperators*(script: Script, module: Module) =
   forceAddProc(script, module, "+",
     @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyString,
     impl = jsPlus)
-  # `jsAdd`: the same `+` under a distinct host name so the parser can
-  # force dynamic dispatch for statically-`any` operands. The infix
-  # path substitutes the int family for `any` and miscompiles floats
-  # (vancode gap); an explicit host call always runs jsPlus.
-  script.addProc(module, "jsAdd",
-    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyString,
-    impl = jsPlus)
 
   # JS `==`/`!=` Phase 0: strict (no coercion except int<->float numeric).
   let jsEq = proc (args: StackView, argc: int): Value =
     try:
       if argc < 2:
         return initValue(false)
-      let a = args[0]
-      let b = args[1]
-      # nil identity first: Nim-nil (missing/foreign) and tyNil (null /
-      # undefined literals) are the same JS nullish for `==` purposes
-      let aNil = a == nil or (a.typeId == tyNil)
-      let bNil = b == nil or (b.typeId == tyNil)
-      if aNil and bNil:
-        return initValue(true)
-      if aNil or bNil:
-        return initValue(false)
-      if a.typeId != b.typeId:
-        # int <-> float numeric bridge
-        if a.typeId == tyInt and b.typeId == tyFloat:
-          return initValue(float(a.intVal) == b.floatVal)
-        if a.typeId == tyFloat and b.typeId == tyInt:
-          return initValue(a.floatVal == float(b.intVal))
-        return initValue(false)
-      case a.typeId
-      of tyBool: result = initValue(a.boolVal == b.boolVal)
-      of tyInt: result = initValue(a.intVal == b.intVal)
-      of tyFloat: result = initValue(a.floatVal == b.floatVal)
-      of tyString: result = initValue(a.stringVal[] == b.stringVal[])
-      of tyNil: result = initValue(true)
-      else: result = initValue(false)
+      result = initValue(dynStrictEq(args[0], args[1]))
     except CatchableError:
       result = initValue(false)
   let jsNe = proc (args: StackView, argc: int): Value =
@@ -2028,138 +1788,20 @@ proc registerJsOperators*(script: Script, module: Module) =
     @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool, impl = jsEq)
   forceAddProc(script, module, "!=",
     @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool, impl = jsNe)
-  # `jsEq`/`jsNe`: the same strict equality under distinct host names
-  # so the parser can force dynamic dispatch for statically-`any`
-  # operands (same int-family substitution gap as arithmetic).
-  script.addProc(module, "jsEq",
-    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool, impl = jsEq)
-  script.addProc(module, "jsNe",
-    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool, impl = jsNe)
 
-  # Dynamic arithmetic fallbacks (`- * %` for non-statically-numeric
-  # pairs; `/` always desugars to `jsDiv`). Without these, operations
-  # like `nilVal - 1` degrade to stranded stack values (silent wrong
-  # results).
+  # Dynamic arithmetic fallbacks (`- * %` generic overloads). Without
+  # these, operations like `nilVal - 1` on codegen's own infix path
+  # degrade to stranded stack values (silent wrong results).
   for op in ["-", "*", "%"]:
     forceAddProc(script, module, op,
       @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
       impl = makeArith(op))
-  # `jsSub`/`jsMul`/`jsMod`: the same arithmetic under distinct host
-  # names so the parser can force dynamic dispatch for
-  # statically-`any` operands (always float, like the fallbacks).
-  for (nm, op) in [("jsSub", "-"), ("jsMul", "*"), ("jsMod", "%")]:
-    script.addProc(module, nm,
-      @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
-      impl = makeArith(op))
-
-  # JS `/` is always float division (7/2 is 3.5, not 3), so the parser
-  # desugars every `/` to this host proc instead of the int-division
-  # builtin. Always returns float (declared ttyFloat): integral values
-  # print without decimals via jsToDisplayString.
-  script.addProc(module, "jsDiv",
-    @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 2:
-          return initValue(0.0/0.0)
-        result = initValue(jsToNum(args[0]) / jsToNum(args[1]))
-      except CatchableError:
-        result = initValue(0.0/0.0)
-  )
-
-  # `typeof x`: vancode's prefix form evaluates and discards (a JS-fidelity
-  # stub that pushes nothing), so the parser desugars to this runtime
-  # dispatch instead. null/undefined conflate to "undefined" (single nil).
-  script.addProc(module, "jsTypeof", @[paramDef("v", ttyAny)], ttyString,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 1 or args[0] == nil:
-          return initValue("undefined")
-        # Class objects (user and builtin metas) are functions, like JS
-        # (`typeof Array` is "function", `typeof class C {}` too).
-        if isClassMeta(args[0]):
-          return initValue("function")
-        case args[0].typeId
-        of tyNil: result = initValue("undefined")
-        of tyBool: result = initValue("boolean")
-        of tyInt, tyFloat: result = initValue("number")
-        of tyString: result = initValue("string")
-        of tyProc: result = initValue("function")
-        else: result = initValue("object")
-      except CatchableError:
-        result = initValue("undefined")
-  )
-
-  # `jsNeg`/`jsPos`: unary `-`/`+` via ToNumber. The parser desugars every
-  # unary minus/plus to these (vancode's prefix form only handles bools
-  # for `!` and has a dead noBuiltin path for other prefix/matrix combos).
-  # Distinct names keep them clear of syslib's impl-less unary overloads.
-  script.addProc(module, "jsNeg", @[paramDef("v", ttyAny)], ttyFloat,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 1:
-          return initValue(0.0/0.0)
-        result = initValue(-jsToNum(args[0]))
-      except CatchableError:
-        result = initValue(0.0/0.0)
-  )
-  script.addProc(module, "jsPos", @[paramDef("v", ttyAny)], ttyFloat,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 1:
-          return initValue(0.0/0.0)
-        result = initValue(jsToNum(args[0]))
-      except CatchableError:
-        result = initValue(0.0/0.0)
-  )
 
   # Dynamic relational fallbacks (same stranded-stack hazard).
   for op in ["<", "<=", ">", ">="]:
     forceAddProc(script, module, op,
       @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool,
       impl = makeCmp(op))
-  # `jsLt`/`jsLe`/`jsGt`/`jsGe`: the same comparisons under distinct
-  # host names so the parser can force dynamic dispatch for
-  # statically-`any` operands.
-  for (nm, op) in [("jsLt", "<"), ("jsLe", "<="),
-      ("jsGt", ">"), ("jsGe", ">=")]:
-    script.addProc(module, nm,
-      @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyBool,
-      impl = makeCmp(op))
-
-  # Dynamic `not`: the parser desugars every `!x` to a `jsNot` runtime
-  # call (vancode's `not` prefix only handles bools; anything else hits
-  # an early return that emits nothing). Separate name on purpose:
-  # syslib's impl-less `(bool) not` overload would otherwise shadow the
-  # call or crash it (nil foreign proc).
-  let jsNot = proc (args: StackView, argc: int): Value =
-    try:
-      if argc < 1:
-        return initValue(true)
-      result = initValue(not jsTruthy(args[0]))
-    except CatchableError:
-      result = initValue(false)
-  script.addProc(module, "jsNot",
-    @[paramDef("x", ttyAny)], ttyBool, impl = jsNot)
-
-  # Bitwise ops are all 32-bit in JS (ToInt32/ToUint32). The parser routes
-  # every `& | ^ << >> >>> ~` (and compounds) through these host procs,
-  # dodging both the missing builtins and the `&`-as-string-concat
-  # special case for statically-string operands.
-  for opName in ["jsBitAnd", "jsBitOr", "jsBitXor",
-      "jsShl", "jsShr", "jsUShr"]:
-    script.addProc(module, opName,
-      @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyInt,
-      impl = makeBitOp(opName))
-  script.addProc(module, "jsBitNot", @[paramDef("x", ttyAny)], ttyInt,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 1:
-          return initValue(0'i64)
-        result = initValue((not toInt32(args[0])).int64)
-      except CatchableError:
-        result = initValue(0'i64)
-  )
 
   # `len(a: any) -> int`: array length for the for-of desugar.
   script.addProc(module, "len", @[paramDef("a", ttyAny)], ttyInt,
@@ -2170,27 +1812,12 @@ proc registerJsOperators*(script: Script, module: Module) =
       raise newException(CatchableError, "len() expects an array")
   )
 
-  # `**`: JS exponentiation for dynamically-typed operand combinations
-  # (statically numeric pairs stay on the builtin path... which does not
-  # exist for `**`, so every `**` lands here).
+  # `**`: JS exponentiation overloads (the parser's dynamic path
+  # emits `opcDynOp`; these cover codegen's own infix lowering).
   let jsPow = proc (args: StackView, argc: int): Value =
     if argc < 2:
       return initValue(0.0/0.0)
-    let a = args[0]
-    let b = args[1]
-    if a != nil and b != nil and a.typeId == tyInt and b.typeId == tyInt and
-        b.intVal >= 0:
-      # exact path for 0/1/-1 bases (result still float: the declared
-      # return type is ttyFloat, and a runtime int under a float static
-      # type crashes float opcodes downstream)
-      if a.intVal == 0:
-        return initValue(if b.intVal == 0: 1.0 else: 0.0)
-      if a.intVal == 1:
-        return initValue(1.0)
-      if a.intVal == -1:
-        return initValue(if b.intVal mod 2 == 0: 1.0 else: -1.0)
-    result = initValue(pow(jsToNum(a), jsToNum(b)))
-    # integral floats that fit print like ints downstream; keep the float
+    result = dynBinaryOp(dopPow, args[0], args[1])
   for (ta, tb) in [(ttyInt, ttyInt), (ttyFloat, ttyFloat),
       (ttyInt, ttyFloat), (ttyFloat, ttyInt)]:
     script.addProc(module, "**", @[paramDef("a", ta), paramDef("b", tb)],

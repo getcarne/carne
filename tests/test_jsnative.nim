@@ -213,6 +213,35 @@ test "native: bitwise ops (32-bit)":
 
 test "native: comma sequences in parens":
   check runCodeEx("(1, 2, 3);", engine = ekNative).output == "3"
+
+test "native: dynamic operators (opcDynOp)":
+  # statically-`any` operands (params) take the core dynamic operator
+  # with JS-shaped coercions; statically-numeric pairs stay infix.
+  check runCodeEx("function f(a) { return a + 1; } f(2);", engine = ekNative).output == "3"
+  check runCodeEx("function f(a) { return a + 1; } f(2.5);", engine = ekNative).output == "3.5"
+  check runCodeEx("function f(a) { return a + 1; } f(\"s\");", engine = ekNative).output == "s1"
+  check runCodeEx("function f(a, b) { return a - b; } f(\"7\", 2);", engine = ekNative).output == "5"
+  check runCodeEx("function f(a, b) { return a / b; } f(7, 2);", engine = ekNative).output == "3.5"
+  check runCodeEx("function f(a) { return a % 2; } f(-7);", engine = ekNative).output == "-1"
+  check runCodeEx("function f(a) { return a ** 2; } f(9);", engine = ekNative).output == "81"
+  check runCodeEx("function f(a, b) { return a === b; } f(1, 1.0);", engine = ekNative).output == "true"
+  check runCodeEx("function f(a, b) { return a === b; } f(1, \"1\");", engine = ekNative).output == "false"
+  check runCodeEx("function f(a, b) { return a < b; } f(\"a\", \"b\");", engine = ekNative).output == "true"
+  check runCodeEx("function f(a, b) { return a & b; } f(6, 3);", engine = ekNative).output == "2"
+  check runCodeEx("function f(a) { return -a; } f(\"2.5\");", engine = ekNative).output == "-2.5"
+  check runCodeEx("function f(a) { return +a; } f(\"4\");", engine = ekNative).output == "4"
+  check runCodeEx("function f(a) { return !a; } f(0);", engine = ekNative).output == "true"
+  check runCodeEx("function f(a) { return !a; } f(\"x\");", engine = ekNative).output == "false"
+  check runCodeEx("function f(a) { return ~a; } f(5);", engine = ekNative).output == "-6"
+  check runCodeEx("typeof Array;", engine = ekNative).output == "function"
+  check runCodeEx("let x = 7; x %= 4; x;", engine = ekNative).output == "3"
+  check runCodeEx("let x = 2; x **= 3; x;", engine = ekNative).output == "8"
+  check runCodeEx("let o = {n: 1}; o.n *= 7; o.n;", engine = ekNative).output == "7"
+  check runCodeEx("function f(x) { switch (x) { case 1.5: return \"half\"; default: return \"other\"; } } f(1.5);",
+    engine = ekNative).output == "half"
+  # hot-loop exactness pins the JIT bridge (dynop inside a trace)
+  check runCodeEx("let s = 0; for (let i = 0; i < 200; i++) { s = s + i * 2; } s;",
+    engine = ekNative, jit = true).output == "39800"
   check runCodeEx("(1 + 1, 2 + 2);", engine = ekNative).output == "4"
   check runCodeEx("let x = (1, 2); x;", engine = ekNative).output == "2"
 

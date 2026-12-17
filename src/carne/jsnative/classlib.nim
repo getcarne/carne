@@ -11,8 +11,9 @@
 # parity), so adding a builtin means adding a row, not a branch.
 #
 # Out of scope (kept where they are): global functions (`parseInt`,
-# `Number`, `isNaN`, ...), operators and pattern helpers (`jsAdd`,
-# `patRoot`, ...), `console`/`process` namespaces, and the
+# `Number`, `isNaN`, ...), operators (core `opcDynOp` plus the
+# generic fallbacks in `registerJsOperators`) and pattern helpers
+# (`patRoot`, ...), `console`/`process` namespaces, and the
 # `Error` constructors (already data-driven through the host's
 # `makeJsError` loop; the family names live here for `instanceof`).
 #

@@ -82,9 +82,9 @@
 #   labels on other statements stay unsupported)
 # - int fast path with dynamic fallback: both sides statically numeric
 #   stays on int/float opcodes; anything statically-`any` (params,
-#   calls, subscripts) routes through `jsAdd/jsSub/jsMul/jsMod/jsEq/
-#   jsNe/jsLt/jsLe/jsGt/jsGe` host procs (vancode substitutes the int
-#   family for `any` and miscompiles floats otherwise)
+#   calls, subscripts) routes through the core dynamic operator
+#   (`opcDynOp` via `nkDynOp`; vancode substitutes the int family for
+#   `any` and miscompiles floats otherwise)
 # - literals: ints (decimal, `0x`/`0b`/`0o`, separators, legacy sloppy
 #   octal), floats incl. exponents, "str", 'str', true/false, null,
 #   undefined (-> nil). No BigInt literals (clear error).
@@ -577,7 +577,7 @@ proc readTok(p: var Parser): Tok =
     return Tok(kind: tkOp, s: three, ln: startLn, col: startCol)
   let two = if p.pos + 1 < p.src.len: p.src[p.pos .. p.pos+1] else: ""
   if two in ["==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=",
-      "++", "--", "**", "<<", ">>", "=>", "??", "&=", "|=", "^="]:
+      "%=", "++", "--", "**", "<<", ">>", "=>", "??", "&=", "|=", "^="]:
     inc p.pos, 2
     inc p.col, 2
     return Tok(kind: tkOp, s: two, ln: startLn, col: startCol)
@@ -1124,10 +1124,7 @@ proc isPureHostCall*(name: string): bool =
     return true
   case lowered
   of "echo", "echoerr", "processargv", "processexit",
-      "processenv", "jsadd", "jssub", "jsmul", "jsmod", "jsdiv",
-      "jseq", "jsne", "jslt", "jsle", "jsgt", "jsge", "jsnot",
-      "jsneg", "jspos", "jstypeof", "jsbitand", "jsbitor",
-      "jsbitxor", "jsshl", "jsshr", "jsushr", "jsbitnot", "len",
+      "processenv", "len",
       "arrswap", "arrcmp",
       "patroot", "patrootarr",
       "arrspread", "arrtail", "objrest", "jsdelete",
@@ -1215,6 +1212,24 @@ proc inferTy(p: Parser, n: Node): JsTy =
     if op in ["==", "!=", "<", "<=", ">", ">=", "and", "or"]:
       return jtBool
     jtUnknown
+  of nkDynOp:
+    # Mirrors the old host-call classifications: arithmetic results
+    # are float (`+` stays unknown: string concat is possible),
+    # comparisons bool, `typeof` string; bitwise stays unknown.
+    if n.len == 3:
+      case n[0].ident
+      of "+", "&", "|", "^", "<<", ">>", ">>>": jtUnknown
+      of "-", "*", "/", "%", "**": jtFloat
+      of "==", "!=", "<", "<=", ">", ">=": jtBool
+      else: jtUnknown
+    elif n.len == 2:
+      case n[0].ident
+      of "-", "+": jtFloat
+      of "!", "not": jtBool
+      of "typeof": jtString
+      else: jtUnknown
+    else:
+      jtUnknown
   of nkCall:
     if n.len == 0 or n[0].kind != nkIdent:
       return jtUnknown
@@ -1229,13 +1244,11 @@ proc inferTy(p: Parser, n: Node): JsTy =
     of classlib.retInt: return jtInt
     else: discard
     case lowered
-    of "jsdiv", "jsneg", "jspos", "jssub", "jsmul", "jsmod",
-        "parseint", "parsefloat", "number":
+    of "parseint", "parsefloat", "number":
       jtFloat
-    of "jsnot", "jseq", "jsne", "jslt", "jsle", "jsgt", "jsge",
-        "boolean", "isnan", "isfinite":
+    of "boolean", "isnan", "isfinite":
       jtBool
-    of "tostr", "jstypeof":
+    of "tostr":
       jtString
     of "len":
       jtInt
@@ -1248,11 +1261,21 @@ proc inferTy(p: Parser, n: Node): JsTy =
   else:
     jtUnknown
 
+proc dynOpNode(op: string, a, b: Node): Node =
+  ## Core dynamic binary operator (`nkDynOp` -> `opcDynOp`): JS-shaped
+  ## semantics for statically-`any` operands, replacing the old
+  ## `jsAdd`/`jsSub`/... host calls.
+  ast.newTree(nkDynOp, ast.newIdent(op), a, b)
+
+proc dynUnNode(op: string, a: Node): Node =
+  ## Core dynamic unary operator (`nkDynOp` with one operand).
+  ast.newTree(nkDynOp, ast.newIdent(op), a)
+
 proc dynOp(p: Parser, op: string, a, b: Node): Node =
   ## Arithmetic/comparison with int-fast-path gating: both sides known
   ## numeric (or both bool / both string for `==`/`!=`) stays infix
   ## (int/float opcodes, correct for actual numbers); anything
-  ## statically-`any` goes through explicit host dispatch, dodging
+  ## statically-`any` goes through the core dynamic operator, dodging
   ## vancode's int-family substitution for `any` (loud FieldDefect on
   ## floats at runtime).
   let ta = p.inferTy(a)
@@ -1263,18 +1286,19 @@ proc dynOp(p: Parser, op: string, a, b: Node): Node =
   of "+":
     if numA and numB:
       return ast.newTree(nkInfix, ast.newIdent("+"), a, b)
-    return ast.newTree(nkCall, ast.newIdent("jsAdd"), a, b)
+    return dynOpNode("+", a, b)
   of "-", "*", "%":
     if numA and numB:
       return ast.newTree(nkInfix, ast.newIdent(op), a, b)
-    let hn = if op == "-": "jsSub" elif op == "*": "jsMul" else: "jsMod"
-    return ast.newTree(nkCall, ast.newIdent(hn), a, b)
+    return dynOpNode(op, a, b)
+  of "**":
+    # no builtin exponent opcodes exist; always dynamic (float pow)
+    return dynOpNode("**", a, b)
   of "==", "!=":
-    let hn = if op == "==": "jsEq" else: "jsNe"
     if (numA and numB) or (ta == jtBool and tb == jtBool) or
         (ta == jtString and tb == jtString):
       return ast.newTree(nkInfix, ast.newIdent(op), a, b)
-    return ast.newTree(nkCall, ast.newIdent(hn), a, b)
+    return dynOpNode(op, a, b)
   else: # < <= > >=
     # Compare idiom `X[i] <op> X[j]` (same base): one `arrCmp` host
     # call instead of two dynamic reads plus a comparison. Same
@@ -1288,14 +1312,9 @@ proc dynOp(p: Parser, op: string, a, b: Node): Node =
         else: 3'i64
       return ast.newTree(nkCall, ast.newIdent("arrCmp"),
         a[0], a[1], b[1], ast.newIntLit(flag))
-    let hn =
-      if op == "<": "jsLt"
-      elif op == "<=": "jsLe"
-      elif op == ">": "jsGt"
-      else: "jsGe"
     if numA and numB:
       return ast.newTree(nkInfix, ast.newIdent(op), a, b)
-    return ast.newTree(nkCall, ast.newIdent(hn), a, b)
+    return dynOpNode(op, a, b)
 
 proc cookTemplateChunk(s: string, ln, col: int): string =
   ## Process backslash escapes in a cooked template chunk.
@@ -1702,8 +1721,8 @@ proc parsePrimary(p: var Parser): Node =
   of tkTypeof:
     discard p.next()
     # vancode's `typeof` prefix evaluates and discards (pushes nothing),
-    # so desugar to the runtime `jsTypeof` dispatch instead.
-    result = ast.newTree(nkCall, ast.newIdent("jsTypeof"), p.parseExpr(13))
+    # so route through the core dynamic operator instead.
+    result = dynUnNode("typeof", p.parseExpr(13))
   of tkNew:
     # `new F(...)`: declaration AST only. Codegen resolves user classes
     # to their lowered constructor (`__cls<cid>_new`); anything else
@@ -1963,23 +1982,39 @@ proc parsePrimary(p: var Parser): Node =
   of tkOp:
     discard p.next()
     if t.s == "!":
-      # `!x` desugars to a `jsNot` runtime call: vancode's `not` prefix
-      # only handles bools (anything else hits an early return that
-      # emits nothing, leaving the operand un-negated on the stack).
-      result = ast.newTree(nkCall, ast.newIdent("jsNot"),
-        p.parseExpr(13))
+      # `!x`: vancode's `not` prefix only handles bools; statically-bool
+      # operands stay on it, everything else takes the core dynamic
+      # operator (truthiness dispatch).
+      let operand = p.parseExpr(13)
+      result =
+        if p.inferTy(operand) == jtBool:
+          ast.newTree(nkPrefix, ast.newIdent("not"), operand)
+        else:
+          dynUnNode("!", operand)
     elif t.s == "~":
-      # bitwise NOT is 32-bit (ToInt32); desugar like the other unaries.
-      result = ast.newTree(nkCall, ast.newIdent("jsBitNot"), p.parseExpr(13))
+      # bitwise NOT is 32-bit (ToInt32); always dynamic.
+      result = dynUnNode("~", p.parseExpr(13))
     elif t.s == "-":
-      # unary minus desugars to `jsNeg` (ToNumber, always float): the
-      # prefix form is unreliable for dynamic/static-mixed operands.
+      # unary minus: ToNumber, always float. Statically-numeric
+      # operands stay on the prefix form (NegI/NegF); anything else
+      # takes the core dynamic operator.
       # Operand level 13: binds looser than `**` prec 13 only via the
       # strict `<` cutoff (`-2 ** 2` is `-(2 ** 2)`), tighter than `*`.
-      result = ast.newTree(nkCall, ast.newIdent("jsNeg"), p.parseExpr(13))
+      let operand = p.parseExpr(13)
+      result =
+        if p.inferTy(operand) in {jtInt, jtFloat}:
+          ast.newTree(nkPrefix, ast.newIdent("-"), operand)
+        else:
+          dynUnNode("-", operand)
     elif t.s == "+":
-      # unary plus is ToNumber in JS (the prefix form is a noop stub).
-      result = ast.newTree(nkCall, ast.newIdent("jsPos"), p.parseExpr(13))
+      # unary plus is ToNumber in JS (the prefix form is a noop stub
+      # for statics, exact only for known numerics).
+      let operand = p.parseExpr(13)
+      result =
+        if p.inferTy(operand) in {jtInt, jtFloat}:
+          ast.newTree(nkPrefix, ast.newIdent("+"), operand)
+        else:
+          dynUnNode("+", operand)
     elif t.s in ["++", "--"]:
       # prefix inc/dec -> `x = x +/- 1` (void; valid as a statement only,
       # like the postfix form: misuse as a value is a compile error).
@@ -1990,14 +2025,9 @@ proc parsePrimary(p: var Parser): Node =
       if not okTarget:
         raise err(t, "'" & t.s & "' needs an assignable target")
       let baseOp = if t.s == "++": "+" else: "-"
-      let tTy = if target.kind == nkIdent: p.lookupTy(target.ident)
-        else: jtUnknown
-      let incVal =
-        if tTy == jtInt:
-          ast.newTree(nkInfix, ast.newIdent(baseOp), target, ast.newIntLit(1))
-        else:
-          let hn = if t.s == "++": "jsAdd" else: "jsSub"
-          ast.newTree(nkCall, ast.newIdent(hn), target, ast.newIntLit(1))
+      # `dynOp` keeps the int infix fast path for jtInt targets and
+      # routes everything else through the core dynamic operator.
+      let incVal = p.dynOp(baseOp, target, ast.newIntLit(1))
       if target.kind == nkIdent:
         p.recordTy(target.ident, p.inferTy(incVal))
       result = assignDesugar(target, incVal)
@@ -2099,10 +2129,9 @@ proc desugarBuiltinStatic(recv: Node, st: JsStatic, args: seq[Node],
       "native engine (run without --native to use JavaScriptCore)")
   of skFold:
     if args.len == 0:
-      let inf = ast.newTree(nkCall, ast.newIdent("jsDiv"),
-        ast.newIntLit(1), ast.newIntLit(0))
+      let inf = dynOpNode("/", ast.newIntLit(1), ast.newIntLit(0))
       call = if st.impl == "Math_max":
-        ast.newTree(nkCall, ast.newIdent("jsNeg"), inf)
+        dynUnNode("-", inf)
       else:
         inf
     elif args.len == 1:
@@ -2166,10 +2195,9 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     # variadic via left fold: max(a, b, c) -> max(max(a, b), c)
     if args.len == 0:
       # max() is -Infinity, min() is +Infinity
-      let inf = ast.newTree(nkCall, ast.newIdent("jsDiv"),
-        ast.newIntLit(1), ast.newIntLit(0))
+      let inf = dynOpNode("/", ast.newIntLit(1), ast.newIntLit(0))
       if callee.ident == "Math_max":
-        return ast.newTree(nkCall, ast.newIdent("jsNeg"), inf)
+        return dynUnNode("-", inf)
       return inf
     if args.len == 1:
       return args[0]
@@ -2431,14 +2459,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       let okTarget = result.kind in {nkIdent, nkDot, nkBracket}
       if not okTarget:
         raise err(t, "'" & t.s & "' needs an assignable target")
-      let rTy = if result.kind == nkIdent: p.lookupTy(result.ident)
-        else: jtUnknown
-      let postVal =
-        if rTy == jtInt:
-          ast.newTree(nkInfix, ast.newIdent(baseOp), result, ast.newIntLit(1))
-        else:
-          let hn = if t.s == "++": "jsAdd" else: "jsSub"
-          ast.newTree(nkCall, ast.newIdent(hn), result, ast.newIntLit(1))
+      let postVal = p.dynOp(baseOp, result, ast.newIntLit(1))
       if result.kind == nkIdent:
         p.recordTy(result.ident, p.inferTy(postVal))
       result = assignDesugar(result, postVal)
@@ -2497,27 +2518,28 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
       lhs = assignDesugar(lhs, rhs)
     elif op in ["+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=",
         "<<=", ">>=", ">>>="]:
-      # x OP= e  ->  x = x OP e. Bitwise and `/` go through host calls
-      # (JS 32-bit/float semantics the builtins do not provide).
+      # x OP= e  ->  x = x OP e. Bitwise and `/` go through the core
+      # dynamic operator (JS 32-bit/float semantics the builtins do
+      # not provide).
       var val: Node
       case op
       of "/=":
-        val = ast.newTree(nkCall, ast.newIdent("jsDiv"), lhs, rhs)
+        val = dynOpNode("/", lhs, rhs)
       of "&=":
-        val = ast.newTree(nkCall, ast.newIdent("jsBitAnd"), lhs, rhs)
+        val = dynOpNode("&", lhs, rhs)
       of "|=":
-        val = ast.newTree(nkCall, ast.newIdent("jsBitOr"), lhs, rhs)
+        val = dynOpNode("|", lhs, rhs)
       of "^=":
-        val = ast.newTree(nkCall, ast.newIdent("jsBitXor"), lhs, rhs)
+        val = dynOpNode("^", lhs, rhs)
       of "<<=":
-        val = ast.newTree(nkCall, ast.newIdent("jsShl"), lhs, rhs)
+        val = dynOpNode("<<", lhs, rhs)
       of ">>=":
-        val = ast.newTree(nkCall, ast.newIdent("jsShr"), lhs, rhs)
+        val = dynOpNode(">>", lhs, rhs)
       of ">>>=":
-        val = ast.newTree(nkCall, ast.newIdent("jsUShr"), lhs, rhs)
+        val = dynOpNode(">>>", lhs, rhs)
       else:
         let baseOp = if op == "**=": "**" else: $op[0]
-        if baseOp in ["+", "-", "*", "%"]:
+        if baseOp in ["+", "-", "*", "%", "**"]:
           val = p.dynOp(baseOp, lhs, rhs)
         else:
           val = ast.newTree(nkInfix, ast.newIdent(baseOp), lhs, rhs)
@@ -2525,32 +2547,31 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
         p.recordTy(lhs.ident, p.inferTy(val))
       lhs = assignDesugar(lhs, val)
     else:
-      # JS `/` is float division; route every `/` through `jsDiv`
-      # (the int-division builtin would truncate). Bitwise ops route
-      # through 32-bit host impls (also dodging the `&`-as-concat
-      # special case for statically-string operands).
+      # JS `/` is float division; route every `/` through the core
+      # dynamic operator (the int-division builtin would truncate).
+      # Bitwise ops route through the same (32-bit semantics, also
+      # dodging the `&`-as-concat special case for statically-string
+      # operands).
       case op
       of "/":
-        lhs = ast.newTree(nkCall, ast.newIdent("jsDiv"), lhs, rhs)
+        lhs = dynOpNode("/", lhs, rhs)
       of "&":
-        lhs = ast.newTree(nkCall, ast.newIdent("jsBitAnd"), lhs, rhs)
+        lhs = dynOpNode("&", lhs, rhs)
       of "|":
-        lhs = ast.newTree(nkCall, ast.newIdent("jsBitOr"), lhs, rhs)
+        lhs = dynOpNode("|", lhs, rhs)
       of "^":
-        lhs = ast.newTree(nkCall, ast.newIdent("jsBitXor"), lhs, rhs)
+        lhs = dynOpNode("^", lhs, rhs)
       of "<<":
-        lhs = ast.newTree(nkCall, ast.newIdent("jsShl"), lhs, rhs)
+        lhs = dynOpNode("<<", lhs, rhs)
       of ">>":
-        lhs = ast.newTree(nkCall, ast.newIdent("jsShr"), lhs, rhs)
+        lhs = dynOpNode(">>", lhs, rhs)
       of ">>>":
-        lhs = ast.newTree(nkCall, ast.newIdent("jsUShr"), lhs, rhs)
+        lhs = dynOpNode(">>>", lhs, rhs)
       else:
-        # `+ - * % == != < <= > >=` go through int-fast-path gating
-        # (both sides known numeric stays infix; anything `any` forces
-        # explicit host dispatch). `**` stays infix: no builtin
-        # opcodes exist, so overload resolution (not the int-family
-        # substitution) picks the host `**` impl.
-        if op in ["+", "-", "*", "%", "==", "!=", "<", "<=", ">", ">="]:
+        # `+ - * % ** == != < <= > >=` go through int-fast-path gating
+        # (both sides known numeric stays infix; anything `any` takes
+        # the core dynamic operator).
+        if op in ["+", "-", "*", "%", "**", "==", "!=", "<", "<=", ">", ">="]:
           lhs = p.dynOp(op, lhs, rhs)
         else:
           lhs = ast.newTree(nkInfix, ast.newIdent(op), lhs, rhs)
@@ -3032,11 +3053,11 @@ proc patThrow(msg: string, pos: Tok): Node =
 
 proc patNilGuard(src: Node, pos: Tok): Node =
   ## `if (src == nil) throw`: destructuring null/undefined throws, like JS.
-  ## `jsEq` host dispatch, like the parser's own `dynOp` emits for
+  ## Core dynamic `==`, like the parser's own `dynOp` emits for
   ## statically-unknown operands (raw `==` risks the int-family
   ## substitution gap).
   ast.newTree(nkIf,
-    ast.newTree(nkCall, ast.newIdent("jsEq"), src, ast.newNil()),
+    dynOpNode("==", src, ast.newNil()),
     ast.newTree(nkBlock, patThrow(
       "cannot destructure null or undefined", pos)))
 
@@ -3047,7 +3068,7 @@ proc patArrGuard(src: Node, pos: Tok): Node =
     ast.newTree(nkInfix, ast.newIdent("or"),
       ast.newTree(nkCall, ast.newIdent("jsIsArray"), src),
       ast.newTree(nkInfix, ast.newIdent("=="),
-        ast.newTree(nkCall, ast.newIdent("jsTypeof"), src),
+        dynUnNode("typeof", src),
         ast.newStringLit("string"))),
     ast.newTree(nkBlock),
     ast.newTree(nkBlock, patThrow(
@@ -3787,11 +3808,11 @@ proc parseStmt(p: var Parser): Node =
     outer.add(letDecl(dTmp, disc))
     # Dynamic discriminant (`any`-typed, e.g. a function param holding
     # a float) would hit the int-family substitution gap through infix
-    # `==`; compare through the `jsEq` host proc instead.
+    # `==`; compare through the core dynamic operator instead.
     let dynDisc = p.inferTy(disc) == jtUnknown
     proc discEq(a, b: Node): Node =
       if dynDisc:
-        ast.newTree(nkCall, ast.newIdent("jsEq"), a, b)
+        dynOpNode("==", a, b)
       else:
         ast.newTree(nkInfix, ast.newIdent("=="), a, b)
     var anyExpr: Node = ast.newBoolLit(false)

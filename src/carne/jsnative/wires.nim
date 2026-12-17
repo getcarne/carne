@@ -83,6 +83,15 @@ block extendVancodeForJs:
     of nkClassDef:
       discard gen.genClassDef(node)
 
+  # Admit the core dynamic-operator opcode to the pure-Nim method
+  # compiler (its `opcDynOp` arm lives in VanCode). Other backends
+  # keep bailing on procs that contain it. `opcGetDyn`/`opcSetDyn`
+  # stay unadmitted (trace-only, as before).
+  extendCaseStmt "vmJitNimAllowCase":
+    case oc
+    of opcDynOp:
+      result = true
+
   # `genTypeDef` only knows `nkObject`; class types are registered by
   # `genClassDef` itself (it also emits the runtime object), so this
   # anchor only needs the statement hook above.
@@ -390,11 +399,14 @@ block extendVancodeForJs:
         ctorCall.add(jsMkIdent(ctorFormal[i][0].ident))
       newBody.add(jsMkLet("__r", ctorCall))
       let objRet = ast.newTree(nkInfix, ast.newIdent("and"),
-        jsMkCall("jsNe", jsMkIdent("__r"), ast.newNil()),
+        ast.newTree(nkDynOp, ast.newIdent("!="),
+          jsMkIdent("__r"), ast.newNil()),
         ast.newTree(nkInfix, ast.newIdent("or"),
-          jsMkCall("jsEq", jsMkCall("jsTypeof", jsMkIdent("__r")),
+          ast.newTree(nkDynOp, ast.newIdent("=="),
+            ast.newTree(nkDynOp, ast.newIdent("typeof"), jsMkIdent("__r")),
             ast.newStringLit("object")),
-          jsMkCall("jsEq", jsMkCall("jsTypeof", jsMkIdent("__r")),
+          ast.newTree(nkDynOp, ast.newIdent("=="),
+            ast.newTree(nkDynOp, ast.newIdent("typeof"), jsMkIdent("__r")),
             ast.newStringLit("function"))))
       newBody.add(ast.newTree(nkIf, objRet,
         ast.newTree(nkBlock, ast.newTree(nkReturn, jsMkIdent("__r")))))
