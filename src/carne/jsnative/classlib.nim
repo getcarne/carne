@@ -12,8 +12,8 @@
 #
 # Out of scope (kept where they are): global functions (`parseInt`,
 # `Number`, `isNaN`, ...), operators (core `opcDynOp` plus the
-# generic fallbacks in `registerJsOperators`) and pattern helpers
-# (`patRoot`, ...), `console`/`process` namespaces, and the
+# generic fallbacks in `registerJsOperators`), pattern/spread shape
+# ops (core `opcPatOp`), `console`/`process` namespaces, and the
 # `Error` constructors (already data-driven through the host's
 # `makeJsError` loop; the family names live here for `instanceof`).
 #

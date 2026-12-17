@@ -62,15 +62,9 @@ proc loadLibrary*(script: Script, sourceURL: string,
   result = newModule("jsnative", some(sourceURL))
   result.initSystemTypes()
   script.initSystemOps(result)
-  # JIT fast bridges (bodies in `host.nim`): keyed by (name, arity),
-  # both the registration spelling and the lowered runtime name.
-  for (nm, ar, fn) in [("arrCmp", 4, fastArrCmp), ("arrcmp", 4, fastArrCmp)]:
-    registerJitForeignFast(nm, JitForeignFast(arity: ar,
-      bridgeFn: cast[pointer](fn)))
   randomize()
   registerJsBase(script, result, argv)
   registerJsOperators(script, result)
-  registerJsPatterns(script, result)
   registerJsGlobals(script, result)
   registerJsMutators(script, result)
   registerJsBuiltins(script, result)

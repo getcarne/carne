@@ -41,9 +41,9 @@
 #   method twins below (all resolved through the `classlib` builtin
 #   class table — `Object`/`Array`/`String`/`Math`/`JSON` statics plus
 #   prototype members; callbacks rejected, comparators unsupported).
-#   `[...a, b]` array spread folds through `jsConcat` with `arrSpread`
-#   sources (arrays spread one level, strings by rune, parsed JSON
-#   arrays copy; anything else raises, like JS)
+#   `[...a, b]` array spread folds through `jsConcat` with core
+#   `arrSpread` sources (arrays spread one level, strings by rune,
+#   parsed JSON arrays copy; anything else raises, like JS)
 # - `String` methods: `charAt`, `charCodeAt`, `slice`, `substring`,
 #   `substr`, `split`, `toUpperCase`, `toLowerCase`, `trim` (+Start/End,
 #   Left/Right aliases), `startsWith`, `endsWith`, `includes`,
@@ -56,9 +56,9 @@
 #   `Object.hasOwn`, `Object.fromEntries`, `Object.keys/values/entries`,
 #   `void e` (yields undefined), `delete o.k` / `delete o[k]` (nil holes for
 #   arrays), `new F(...)` as a plain call, `{...a, b}` object spread
-#   (via `objAssign`, nil-safe) and `{[k]: v}` computed keys (via core
-#   stores, receiver threaded through a tmp tuple), both folding left
-#   in evaluation order; methods
+#   (via core `objSpread`, nil-safe) and `{[k]: v}` computed keys (via
+#   core stores, receiver threaded through a tmp tuple), both folding
+#   left in evaluation order; methods
 #   `m() {}` (also `"m"()`, `[k]()`, `async m()`) hoist a named proc
 #   stored as the value — readable and `typeof`-able, but calling one
 #   needs indirect calls (clear error at the call site),
@@ -684,9 +684,17 @@ proc arrLit(items: seq[Node]): Node =
   result = ast.newTree(nkArray)
   for i in items: result.add(i)
 
+proc patOpNode(op: string, operands: varargs[Node]): Node =
+  ## Core pattern/spread shape operation (`nkPatOp` -> `opcPatOp`):
+  ## destructuring roots, spread sources, array tails, object rest,
+  ## single-source object spread, is-array.
+  result = ast.newTree(nkPatOp, ast.newIdent(op))
+  for o in operands:
+    result.add(o)
+
 proc objMergeFlush(pending: var seq[Node], acc: var Node) =
   ## Fold one static colon-run of an object literal into the merge chain
-  ## (`objAssign(acc, [lit])`), or start it when this is the first run.
+  ## (`objSpread(acc, lit)`), or start it when this is the first run.
   if pending.len == 0:
     return
   let lit = ast.newTree(nkObjectStorage)
@@ -695,16 +703,14 @@ proc objMergeFlush(pending: var seq[Node], acc: var Node) =
   if acc == nil:
     acc = lit
   else:
-    acc = ast.newTree(nkCall, ast.newIdent("objAssign"),
-      acc, arrLit(@[lit]))
+    acc = patOpNode("objSpread", acc, lit)
 
 proc objMergeSpread(acc: var Node, pending: var seq[Node], se: Node) =
-  ## Fold one `...s` spread (`objAssign(acc, [s])`, nil-safe like JS).
+  ## Fold one `...s` spread (`objSpread(acc, s)`, nil-safe like JS).
   objMergeFlush(pending, acc)
   if acc == nil:
     acc = ast.newTree(nkObjectStorage)
-  acc = ast.newTree(nkCall, ast.newIdent("objAssign"),
-    acc, arrLit(@[se]))
+  acc = patOpNode("objSpread", acc, se)
 
 proc objMergeDyn(p: var Parser, acc: var Node, pending: var seq[Node],
     k, v: Node) =
@@ -1056,8 +1062,9 @@ proc desugarOptCall(callee: Node, args: seq[Node]): Node =
     ast.newTree(nkBlock, desugarCall(callee, args)))
 
 proc isDynSubscript(n: Node): bool =
-  ## Whether `n` is a dynamic subscript read (`a[i]`, always safe to
-  ## re-read through `arrCmp`/`arrSwap`: pure, single evaluation).
+  ## Whether `n` is a dynamic subscript read (`a[i]`). The compare
+  ## peephole threads a shared base through a tmp, so re-reading the
+  ## base is never needed: pure, single evaluation either way.
   n.kind == nkBracket and n.len == 2
 
 proc sameTree(a, b: Node): bool =
@@ -1125,9 +1132,7 @@ proc isPureHostCall*(name: string): bool =
   case lowered
   of "echo", "echoerr", "processargv", "processexit",
       "processenv", "len",
-      "arrswap", "arrcmp",
-      "patroot", "patrootarr",
-      "arrspread", "arrtail", "objrest", "jsdelete",
+      "jsdelete",
       "jsinstanceof", "jsgetmethod", "jsallocclass", "jsgetstatic",
       "jsprivget", "jsprivset", "parseint", "parsefloat",
       "number", "boolean", "isnan", "isfinite",
@@ -1230,6 +1235,12 @@ proc inferTy(p: Parser, n: Node): JsTy =
       else: jtUnknown
     else:
       jtUnknown
+  of nkPatOp:
+    # roots pass the source through (unknown here); isArray is bool;
+    # shape copies are unknown (matches the old host declarations).
+    if n.len > 0 and n[0].kind == nkIdent and n[0].ident == "isArray":
+      return jtBool
+    return jtUnknown
   of nkCall:
     if n.len == 0 or n[0].kind != nkIdent:
       return jtUnknown
@@ -1252,10 +1263,6 @@ proc inferTy(p: Parser, n: Node): JsTy =
       jtString
     of "len":
       jtInt
-    of "arrcmp":
-      jtBool
-    of "arrswap":
-      jtUnknown
     else:
       jtUnknown
   else:
@@ -1271,7 +1278,7 @@ proc dynUnNode(op: string, a: Node): Node =
   ## Core dynamic unary operator (`nkDynOp` with one operand).
   ast.newTree(nkDynOp, ast.newIdent(op), a)
 
-proc dynOp(p: Parser, op: string, a, b: Node): Node =
+proc dynOp(p: var Parser, op: string, a, b: Node): Node =
   ## Arithmetic/comparison with int-fast-path gating: both sides known
   ## numeric (or both bool / both string for `==`/`!=`) stays infix
   ## (int/float opcodes, correct for actual numbers); anything
@@ -1300,18 +1307,22 @@ proc dynOp(p: Parser, op: string, a, b: Node): Node =
       return ast.newTree(nkInfix, ast.newIdent(op), a, b)
     return dynOpNode(op, a, b)
   else: # < <= > >=
-    # Compare idiom `X[i] <op> X[j]` (same base): one `arrCmp` host
-    # call instead of two dynamic reads plus a comparison. Same
-    # evaluation count (each side evaluates once either way), so the
-    # base may be any expression, not just idents.
+    # Compare idiom `X[i] <op> X[j]` (same base): thread the base
+    # through a tmp tuple so it still evaluates exactly once (the old
+    # `arrCmp` host call evaluated it once as an argument), then two
+    # dynamic reads and the core comparison. Indices evaluate once
+    # each, in order, after the base.
     if isDynSubscript(a) and isDynSubscript(b) and sameTree(a[0], b[0]):
-      let flag =
-        if op == "<": 0'i64
-        elif op == "<=": 1'i64
-        elif op == ">": 2'i64
-        else: 3'i64
-      return ast.newTree(nkCall, ast.newIdent("arrCmp"),
-        a[0], a[1], b[1], ast.newIntLit(flag))
+      let t = p.freshTmp("cmp")
+      let tId = ast.newIdent(t.ident)
+      let bindStep = ast.newTree(nkInfix, ast.newIdent("="), tId, a[0])
+      let cmp = dynOpNode(op,
+        ast.newTree(nkBracket, ast.newIdent(t.ident), a[1]),
+        ast.newTree(nkBracket, ast.newIdent(t.ident), b[1]))
+      var step = ast.newTree(nkTuple)
+      step.add(bindStep)
+      step.add(cmp)
+      return step
     if numA and numB:
       return ast.newTree(nkInfix, ast.newIdent(op), a, b)
     return dynOpNode(op, a, b)
@@ -1836,8 +1847,7 @@ proc parsePrimary(p: var Parser): Node =
               for e in run: lit.add(e)
               parts.add(lit)
               run = @[]
-            parts.add(ast.newTree(nkCall, ast.newIdent("arrSpread"),
-              p.parseExpr()))
+            parts.add(patOpNode("arrSpread", p.parseExpr()))
             if p.atPunct(","):
               discard p.next()
               continue
@@ -2728,7 +2738,7 @@ proc forPatPrefix(p: var Parser, declKind: NodeKind):
   ## declaration keyword; opener not yet consumed) into per-iteration
   ## binding statements over the current element. The declaration kind
   ## selects the binding mode (bare targets assign); the element check
-  ## (`patRoot`/`patRootArr`) throws on null/undefined (and
+  ## (core `patRoot`/`patRootArr`) throws on null/undefined (and
   ## non-iterables for arrays), like JS. Callers then parse the
   ## `of`/`in` keyword, the iterable, and the body.
   let isObj = p.atPunct("{")
@@ -2752,8 +2762,7 @@ proc forPatPrefix(p: var Parser, declKind: NodeKind):
   let elemTmp = p.freshTmp("elt")
   let elemId = ast.newIdent(elemTmp.ident, popen.ln, popen.col)
   let check = if isObj: "patRoot" else: "patRootArr"
-  prefix.add(bindNode(pbLet, elemId,
-    ast.newTree(nkCall, ast.newIdent(check), src)))
+  prefix.add(bindNode(pbLet, elemId, patOpNode(check, src)))
   for b in bindings: prefix.add(b)
   if declKind != nkEmpty:
     p.recordPatNames(prefix)
@@ -2970,7 +2979,7 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
   while true:
     if p.atPunct("{") or p.atPunct("["):
       # destructuring declaration: bind the init value to a temp
-      # (checked by patRoot/patRootArr, which throw on
+      # (checked by core patRoot/patRootArr, which throw on
       # null/undefined like JS), then unwrap the pattern bindings
       # into this declarator list. Everything merges into one
       # `let|const|var` statement, so bound names stay visible in
@@ -2993,7 +3002,7 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
       let init = p.parseExpr()
       let check = if isObj: "patRoot" else: "patRootArr"
       letBlk.add(ast.newTree(nkIdentDefs, tmpId, ast.newEmpty(),
-        ast.newTree(nkCall, ast.newIdent(check), init)))
+        patOpNode(check, init)))
       p.recordPatNames(bindings)
       for b in bindings:
         for d in b[0]:
@@ -3066,7 +3075,7 @@ proc patArrGuard(src: Node, pos: Tok): Node =
   ## rune); anything else throws, like JS. `or` over two total calls.
   ast.newTree(nkIf,
     ast.newTree(nkInfix, ast.newIdent("or"),
-      ast.newTree(nkCall, ast.newIdent("jsIsArray"), src),
+      patOpNode("isArray", src),
       ast.newTree(nkInfix, ast.newIdent("=="),
         dynUnNode("typeof", src),
         ast.newStringLit("string"))),
@@ -3114,7 +3123,7 @@ proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
       let kl = ast.newTree(nkArray)
       for k in keys: kl.add(k)
       stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col),
-        ast.newTree(nkCall, ast.newIdent("objRest"), src, kl)))
+        patOpNode("objRest", src, kl)))
       restSeen = true
       if p.atPunct(","):
         discard p.next()
@@ -3204,8 +3213,7 @@ proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
       if rt.kind != tkIdent:
         raise err(rt, "expected identifier after '...' in pattern")
       stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col),
-        ast.newTree(nkCall, ast.newIdent("arrTail"), src,
-          ast.newIntLit(idx.int64))))
+        patOpNode("arrTail", src, ast.newIntLit(idx.int64))))
       restSeen = true
       if p.atPunct(","):
         discard p.next()
@@ -3299,7 +3307,7 @@ proc tryParsePatAssign(p: var Parser): Node =
     var blk = ast.newTree(nkBlock)
     let check = if isObj: "patRoot" else: "patRootArr"
     blk.add(bindNode(pbLet, tmpId(popen.ln, popen.col),
-      ast.newTree(nkCall, ast.newIdent(check), rhs)))
+      patOpNode(check, rhs)))
     for b in bindings: blk.add(b)
     # NOTE: no trailing tmp read — a trailing ident read of a
     # call-initialized temp skips the file-mode discard upstream

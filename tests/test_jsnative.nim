@@ -553,6 +553,32 @@ test "native: assignment destructuring":
   expect CarneError:
     discard runCodeEx("let a = 0; ({a} = undefined);", engine = ekNative)
 
+test "native: pattern ops (opcPatOp)":
+  # destructuring roots, rest/tail, spreads, and the compare idiom go
+  # through the core pattern opcode now (was host helpers).
+  check runCodeEx("let [h, ...t] = \"abc\"; h + \":\" + t.length + \":\" + t[1];",
+    engine = ekNative).output == "a:2:c"
+  check runCodeEx("let {a, ...r} = {a: 1, b: 2, c: 3}; a + \":\" + r.b + \":\" + r.c;",
+    engine = ekNative).output == "1:2:3"
+  check runCodeEx("let {...r} = [7, 8]; r[\"0\"] + \",\" + r[\"1\"];",
+    engine = ekNative).output == "7,8"
+  check runCodeEx("let a = [...\"ab\"]; a.length + \":\" + a[1];",
+    engine = ekNative).output == "2:b"
+  check runCodeEx("let o = {...null, a: 1}; o.a;", engine = ekNative).output == "1"
+  check runCodeEx("let c = 0; function getA() { c = c + 1; return [5, 9]; } let r = getA()[0] < getA()[1]; r + \",\" + c;",
+    engine = ekNative).output == "true,1"
+  check runCodeEx("let a = [3, 1, 2]; for (let i = 0; i < 3; i++) { for (let j = 0; j < 2; j++) { if (a[j] > a[j + 1]) { let t = a[j]; a[j] = a[j + 1]; a[j + 1] = t; } } } a[0] + \",\" + a[1] + \",\" + a[2];",
+    engine = ekNative).output == "1,2,3"
+  check runCodeEx("let s = 0; for (const [k, v] of [[\"a\", 1], [\"b\", 2]]) { s = s + v; } s;",
+    engine = ekNative, jit = true).output == "3"
+  expect CarneError:
+    discard runCodeEx("let {a} = null;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let [x] = 5;", engine = ekNative)
+  expect CarneError:
+    discard runCodeEx("let a = [...5];", engine = ekNative)
+
+
 test "native: Object.hasOwn/fromEntries":
   check runCodeEx("Object.hasOwn({a: 1}, \"a\");", engine = ekNative).output == "true"
   check runCodeEx("Object.hasOwn({a: 1}, \"b\");", engine = ekNative).output == "false"

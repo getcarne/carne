@@ -89,7 +89,7 @@ block extendVancodeForJs:
   # stay unadmitted (trace-only, as before).
   extendCaseStmt "vmJitNimAllowCase":
     case oc
-    of opcDynOp:
+    of opcDynOp, opcPatOp:
       result = true
 
   # `genTypeDef` only knows `nkObject`; class types are registered by

@@ -197,7 +197,7 @@ proc optIdxRead(o, idx: Value): Value =
   return nil
 
 proc optSetWrite(o, idx, val: Value): Value =
-  ## Shared element/field store (`arrSwap`, class/JSON builders): arrays grow with
+  ## Shared element/field store (class/JSON builders): arrays grow with
   ## nil holes like JS (capped against OOM); objects gain keys; parsed
   ## JSON stays immutable. Always returns the assigned value.
   ## Nil base is a no-op returning the value (callers map nil to their
@@ -478,8 +478,7 @@ proc makeArith(op: string): ForeignProc =
 proc cmpValues(op: string, a, b: Value): Value =
   ## Shared JS relational core (both-strings lexicographic, otherwise
   ## ToNumber; NaN comparisons are false, per JS). Delegates to the
-  ## core dynamic operator; used by the `< <= > >=` fallbacks and
-  ## `arrCmp` (compare idiom).
+  ## core dynamic operator; used by the `< <= > >=` fallbacks.
   try:
     let dop = case op
       of "<": dopLt
@@ -625,7 +624,7 @@ proc strOf(v: Value): string =
 # bridge resolves args exactly like `jitFillTmpBuf` (resolve-first: a
 # live tag wins, untagged slots box by kind) and packs the result
 # exactly like the generic bridge (`jitPackResult` with the callee's
-# tagAll: tagged for the `ttyAny` trio, raw 0/1 for `ttyBool` arrCmp).
+# tagAll: tagged for the `ttyAny` trio, raw 0/1 for `ttyBool` results).
 # The fast paths only skip Value boxing, the shared tmpbuf, and the
 # ForeignProc dispatch; exotic shapes run the real host helpers above,
 # so semantics stay identical by construction.
@@ -641,64 +640,6 @@ proc fastBridgeArg(slot: int64, kind: int32): Value {.inline.} =
     of tyBool: Value(typeId: tyBool, boolVal: slot != 0)
     of tyFloat: initValue(cast[float64](slot))
     else: initValue(slot)
-
-
-proc fastArrCmp*(procId: int32, flatArgs: ptr int64, argc: int32,
-    argTypes: ptr int32): int64 {.cdecl, exportc.} =
-  ## Fast bridge for `arrCmp(a, i, j, op)`: the compare-idiom desugar
-  ## target. Zero-alloc fast path for plain arrays with int indices and
-  ## int/float elements (float64 comparison, exactly like `cmpValues`
-  ## via `jsToNum`); everything else runs the real helpers.
-  try:
-    if argc < 4:
-      return 0
-    let arr = cast[ptr UncheckedArray[int64]](flatArgs)
-    let tys = cast[ptr UncheckedArray[int32]](argTypes)
-    let k0 = if argTypes == nil: tyAny.int32 else: tys[0]
-    let k1 = if argTypes == nil: tyAny.int32 else: tys[1]
-    let k2 = if argTypes == nil: tyAny.int32 else: tys[2]
-    let k3 = if argTypes == nil: tyAny.int32 else: tys[3]
-    let a = fastBridgeArg(arr[0], k0)
-    if a != nil and a.typeId == tyArrayObject and a.objectVal != nil and
-        not a.objectVal.isForeign and argTypes != nil and
-        tys[1] == tyInt.int32 and tys[2] == tyInt.int32 and
-        tys[3] == tyInt.int32 and
-        (arr[1].uint64 shr 32) == 0 and (arr[2].uint64 shr 32) == 0 and
-        (arr[3].uint64 shr 32) == 0:
-      # Direct indexing, no `let f` bind (the bind duplicates the
-      # seq element-wise under ARC).
-      let i = arr[1]
-      let j = arr[2]
-      if i >= 0 and j >= 0 and i < a.objectVal.fields.len and
-          j < a.objectVal.fields.len:
-        let ei = a.objectVal.fields[i].typeId
-        let ej = a.objectVal.fields[j].typeId
-        if ei in {tyInt, tyFloat} and ej in {tyInt, tyFloat}:
-          let fa = if ei == tyInt: float(a.objectVal.fields[i].intVal)
-            else: a.objectVal.fields[i].floatVal
-          let fb = if ej == tyInt: float(a.objectVal.fields[j].intVal)
-            else: a.objectVal.fields[j].floatVal
-          let r = case arr[3]
-            of 0: fa < fb
-            of 1: fa <= fb
-            of 2: fa > fb
-            else: fa >= fb
-          return if r: 1 else: 0
-    let v1 = fastBridgeArg(arr[1], k1)
-    let v2 = fastBridgeArg(arr[2], k2)
-    let v3 = fastBridgeArg(arr[3], k3)
-    let ti = optIdxRead(a, v1)
-    let tj = optIdxRead(a, v2)
-    if v3 == nil or v3.typeId != tyInt:
-      return 0
-    let opStr = case v3.intVal
-      of 0: "<"
-      of 1: "<="
-      of 2: ">"
-      else: ">="
-    return jitPackResult(cmpValues(opStr, ti, tj), false)
-  except CatchableError:
-    return 0
 
 
 proc makeMath1(op: string): ForeignProc =
@@ -1200,8 +1141,9 @@ let jsonStringifyImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
 let objAssignImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
   ## `Object.assign(target, ...sources)`: parser packs sources into
   ## an array, so arity stays exact. Own string keys (array indices
-  ## count) copy over; nil sources are skipped, like JS.
-  ## Non-object targets raise (mirroring TypeError).
+  ## count) copy over; nil sources are skipped, like JS (the core
+  ## single-source fold handles each). Non-object targets raise
+  ## (mirroring TypeError).
   try:
     if argc < 2 or args[0] == nil:
       raise newException(CatchableError, "assign of nil target")
@@ -1211,26 +1153,7 @@ let objAssignImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
     if args[1] != nil and args[1].typeId == tyArrayObject and
         args[1].objectVal != nil:
       for src in args[1].objectVal.fields:
-        let s = src.toValue()
-        if s == nil:
-          continue
-        if s.typeId == tyObjectStorage and s.objectVal != nil:
-          for i, key in s.objectVal.keys.pairs:
-            if i < s.objectVal.fields.len:
-              discard optSetWrite(t, initValue(key), s.objectVal.fields[i].toValue())
-        elif s.typeId == tyArrayObject and s.objectVal != nil:
-          for i, f in s.objectVal.fields:
-            discard optSetWrite(t, initValue(i.int64), f.toValue())
-        elif s.typeId == tyString and s.stringVal != nil:
-          # `Object.assign({}, "ab")` copies indices, like JS (also
-          # serving `{..."ab"}` spread, which shares this path).
-          var si = 0'i64
-          for r in s.stringVal[].runes():
-            discard optSetWrite(t, initValue(si), initValue($r))
-            inc si
-        elif s.typeId == tyJsonStorage:
-          for (key, v) in jsonEntries(s.jsonVal):
-            discard optSetWrite(t, initValue(key), v)
+        discard dynObjSpread(t, src.toValue())
     result = t
   except CatchableError as e:
     raise e
@@ -1827,99 +1750,6 @@ proc registerJsOperators*(script: Script, module: Module) =
     @[paramDef("a", ttyAny), paramDef("b", ttyAny)], ttyFloat,
     impl = jsPow)
 
-proc registerJsPatterns*(script: Script, module: Module) =
-  ## Dynamic access and shape helpers (`arrSwap`, `patRoot`/
-  ## `patRootArr`, `arrCmp`). Reads go through core `nkDot`/`nkBracket`
-  ## (nil-safe `opcGetDyn`); stores go through core `=` (nil-throwing
-  ## `opcSetDyn`).
-  # `arrSwap(a, i, j)`: swap-idiom desugar target (`tmp = a[i];
-  # `a[i] = a[j]; a[j] = tmp` in one call). Reads/writes use
-  # dynamic read/write semantics exactly (JS order: read both, then write
-  # both; nil holes, growth, index normalization); returns the old
-  # `a[i]`, matching the last statement's value. Each index evaluates
-  # once (the naive idiom evaluates them twice: documented caveat).
-  script.addProc(module, "arrSwap",
-    @[paramDef("a", ttyAny), paramDef("i", ttyAny),
-      paramDef("j", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 3 or args[0] == nil:
-          return nil
-        let o = args[0]
-        let ti = optIdxRead(o, args[1])
-        let tj = optIdxRead(o, args[2])
-        discard optSetWrite(o, args[1], tj)
-        discard optSetWrite(o, args[2], ti)
-        return ti
-      except CatchableError:
-        return nil
-  )
-
-  # `patRoot(v)`: destructuring source check for object patterns
-  # (declarations and for-targets): nil throws, like JS. Anything else
-  # passes through. Total except for the throw.
-  script.addProc(module, "patRoot",
-    @[paramDef("v", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 1 or args[0] == nil or args[0].typeId == tyNil:
-          raise newException(CatchableError,
-            "cannot destructure null or undefined")
-        result = args[0]
-      except CatchableError as e:
-        raise e
-  )
-
-  # `patRootArr(v)`: destructuring source check for array patterns:
-  # nil throws, and so does anything but arrays, strings (which
-  # iterate by rune), and parsed JSON arrays. Total except for the
-  # throw (mirrors the catch-pattern guard).
-  script.addProc(module, "patRootArr",
-    @[paramDef("v", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 1 or args[0] == nil or args[0].typeId == tyNil:
-          raise newException(CatchableError,
-            "cannot destructure null or undefined")
-        let v = args[0]
-        if v.typeId == tyArrayObject and v.objectVal != nil:
-          return v
-        if v.typeId == tyString and v.stringVal != nil:
-          return v
-        if v.typeId == tyJsonStorage and v.jsonVal != nil and
-            v.jsonVal.kind == JArray:
-          return v
-        raise newException(CatchableError, "array pattern is not iterable")
-      except CatchableError as e:
-        raise e
-  )
-
-  # `arrCmp(a, i, j, op)`: compare-idiom desugar target (`a[i] <op>
-  # `a[j]` in one call; op is 0=`<`, 1=`<=`, 2=`>`, 3=`>=`). Reads use
-  # dynamic read semantics (nil on miss); the comparison is `cmpValues` (strings
-  # lexicographic, else ToNumber).
-  script.addProc(module, "arrCmp",
-    @[paramDef("a", ttyAny), paramDef("i", ttyAny),
-      paramDef("j", ttyAny), paramDef("op", ttyInt)], ttyBool,
-    proc (args: StackView, argc: int): Value =
-      try:
-        if argc < 4 or args[0] == nil:
-          return initValue(false)
-        let ti = optIdxRead(args[0], args[1])
-        let tj = optIdxRead(args[0], args[2])
-        if args[3] == nil or args[3].typeId != tyInt:
-          return initValue(false)
-        let opStr =
-          case args[3].intVal
-          of 0: "<"
-          of 1: "<="
-          of 2: ">"
-          else: ">="
-        cmpValues(opStr, ti, tj)
-      except CatchableError:
-        return initValue(false)
-  )
-
 proc registerJsGlobals*(script: Script, module: Module) =
   ## Global coercions and predicates (`parseInt`, `Number`, `isArray`,
   ## ...) — plain calls with no desugar shape.
@@ -2046,10 +1876,10 @@ proc registerJsGlobals*(script: Script, module: Module) =
   )
 
 proc registerJsMutators*(script: Script, module: Module) =
-  ## Element/field mutation and spread/rest helpers (`jsDelete`,
-  ## `arrSpread`, `arrTail`, `objRest`). Reads go through core
-  ## `nkDot`/`nkBracket` (nil-safe `opcGetDyn`); stores go through
-  ## core `=` (nil-throwing `opcSetDyn`).
+  ## Element/field mutation helper (`jsDelete`). Reads go through
+  ## core `nkDot`/`nkBracket` (nil-safe `opcGetDyn`); stores go
+  ## through core `=` (nil-throwing `opcSetDyn`); pattern/spread
+  ## shape ops go through core `opcPatOp`.
   script.addProc(module, "jsDelete",
     @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyBool,
     proc (args: StackView, argc: int): Value =
@@ -2085,117 +1915,8 @@ proc registerJsMutators*(script: Script, module: Module) =
         return initValue(false)
   )
 
-  script.addProc(module, "arrSpread",
-    @[paramDef("x", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      ## Array-spread element source (`[...x]` joints): arrays pass
-      ## through (the `jsConcat` fold spreads one level), strings become
-      ## rune arrays, anything else raises (JS: not iterable).
-      try:
-        if argc < 1 or args[0] == nil:
-          raise newException(CatchableError,
-            "array spread of nil is not iterable")
-        let x = args[0]
-        if x.typeId == tyArrayObject and x.objectVal != nil:
-          return x
-        if x.typeId == tyJsonStorage and x.jsonVal != nil and
-            x.jsonVal.kind == JArray:
-          # parsed JSON arrays spread like arrays (copy into one so
-          # the immutable JSON stays untouched by later stores).
-          result = initArray(x.jsonVal.len)
-          for i in 0 ..< x.jsonVal.len:
-            result.objectVal.fields[i] = initValue(x.jsonVal[i]).toStorage()
-          return result
-        if x.typeId == tyString and x.stringVal != nil:
-          let rs = x.stringVal[].toRunes()
-          result = initArray(rs.len)
-          for i, r in rs:
-            result.objectVal.fields[i] = initValue($r).toStorage()
-          arrNoteStore(result.objectVal, tyString)
-          return result
-        raise newException(CatchableError, "array spread is not iterable")
-      except CatchableError as e:
-        raise e
-  )
 
-  script.addProc(module, "arrTail",
-    @[paramDef("a", ttyAny), paramDef("n", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      ## Array-pattern rest (`let [h, ...t] = v`): copy from element `n`.
-      ## Strings yield rune arrays; anything else yields nil (lenient:
-      ## binding position, not iteration).
-      try:
-        if argc < 2 or args[0] == nil:
-          return nil
-        let a = args[0]
-        let n = max(toJsInt(args[1]), 0'i64)
-        if a.typeId == tyJsonStorage and a.jsonVal != nil and
-            a.jsonVal.kind == JArray:
-          # parsed JSON arrays rest like arrays (copy; JSON is immutable).
-          if n >= a.jsonVal.len.int64:
-            return initArray(0)
-          result = initArray(a.jsonVal.len - n.int)
-          for i in n ..< a.jsonVal.len.int64:
-            result.objectVal.fields[i - n] =
-              initValue(a.jsonVal[i.int]).toStorage()
-          return result
-        if a.typeId == tyArrayObject and a.objectVal != nil:
-          let f = a.objectVal.fields
-          if n >= f.len.int64:
-            return initArray(0)
-          result = initArray(f.len - n.int)
-          for i in n ..< f.len.int64:
-            result.objectVal.fields[i - n] = f[i]
-          return result
-        if a.typeId == tyString and a.stringVal != nil:
-          let rs = a.stringVal[].toRunes()
-          if n >= rs.len.int64:
-            return initArray(0)
-          result = initArray(rs.len - n.int)
-          for i in n ..< rs.len.int64:
-            result.objectVal.fields[i - n] = initValue($rs[i]).toStorage()
-          arrNoteStore(result.objectVal, tyString)
-          return result
-        return nil
-      except CatchableError:
-        return nil
-  )
 
-  script.addProc(module, "objRest",
-    @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyAny,
-    proc (args: StackView, argc: int): Value =
-      ## Object-pattern rest (`let {a, ...r} = v`): fresh object with own
-      ## keys of `v` minus the `k` string list. Arrays contribute index
-      ## keys, JSON stringifies via entries; non-objects yield `{}`.
-      try:
-        var skip: seq[string] = @[]
-        if argc >= 2 and args[1] != nil and
-            args[1].typeId == tyArrayObject and args[1].objectVal != nil:
-          for f in args[1].objectVal.fields:
-            let fv = f.toValue()
-            if fv != nil and fv.typeId == tyString and fv.stringVal != nil:
-              skip.add(fv.stringVal[])
-        result = initObject(tyObjectStorage, 0)
-        if argc < 1 or args[0] == nil:
-          return result
-        let o = args[0]
-        template keep(key: string, val: Value) =
-          if key notin skip:
-            discard optSetWrite(result, initValue(key), val)
-        if o.typeId == tyObjectStorage and o.objectVal != nil:
-          for i, key in o.objectVal.keys.pairs:
-            if i < o.objectVal.fields.len:
-              keep(key, o.objectVal.fields[i].toValue())
-        elif o.typeId == tyArrayObject and o.objectVal != nil:
-          for i, f in o.objectVal.fields:
-            keep($i, f.toValue())
-        elif o.typeId == tyJsonStorage:
-          for (key, v) in jsonEntries(o.jsonVal):
-            keep(key, v)
-        return result
-      except CatchableError:
-        return initObject(tyObjectStorage, 0)
-  )
 
 proc registerJsClasses*(script: Script, module: Module) =
   ## User-class runtime machinery (`jsAllocClass`, method/static

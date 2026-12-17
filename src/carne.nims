@@ -6,6 +6,7 @@
 --define:features.vancode.dynGetField
 --define:features.vancode.dynSetField
 --define:features.vancode.dynOps
+--define:features.vancode.patOps
 --define:features.vancode.strictUndeclared
 --define:features.vancode.disableUFCS
 --define:features.vancode.discardAny
