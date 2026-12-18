@@ -1119,6 +1119,165 @@ proc lookupTy(p: Parser, name: string): JsTy =
   ## degrade to `any` in gradual mode).
   p.tyEnv.getOrDefault(name, jtUnknown)
 
+# Loop-carried type decay: a condition is parsed (and its static
+# int/float infix choices baked) before the body assigns anything,
+# but it re-executes after those assignments. If the body decays a
+# variable the condition read as int/float (conflicting re-record),
+# the baked choices are unsound, so the condition is re-parsed
+# under the decayed environment (fresh throwaway parser there).
+proc tyEnvSnapshot(p: Parser): Table[string, JsTy]
+
+proc reparseCond(p: var Parser, pos, ln, col: int, ahead: seq[Tok],
+    term: string): tuple[node: Node, ok: bool] =
+  ## Re-parse a loop condition from a saved lexer position on a
+  ## throwaway parser seeded with the current (decayed) type env.
+  ## The main parser is untouched, so no lexer-state restore is
+  ## needed; `ok` requires the terminator token after the expr.
+  var q = Parser(src: p.src, pos: pos, ln: ln, col: col)
+  q.ahead = ahead
+  q.tyEnv = p.tyEnvSnapshot()
+  q.loopDepth = p.loopDepth
+  q.labels = p.labels
+  q.tryDefer = p.tryDefer
+  q.tmpSeq = p.tmpSeq
+  try:
+    let n = q.parseExpr()
+    let t = q.next()
+    if t.kind == tkPunct and t.s == term:
+      p.tmpSeq = q.tmpSeq
+      return (n, true)
+  except Exception:
+    discard
+  (nil, false)
+
+proc tyEnvSnapshot(p: Parser): Table[string, JsTy] =
+  result = initTable[string, JsTy]()
+  for k, v in p.tyEnv:
+    result[k] = v
+
+proc decayedVars(p: Parser, snap: Table[string, JsTy]): seq[string] =
+  ## Names recorded int/float in `snap` whose type has since decayed
+  ## (conflicting re-record during a loop body or update).
+  for k, v in snap:
+    if v in {jtInt, jtFloat} and p.tyEnv.getOrDefault(k, jtUnknown) != v:
+      result.add(k)
+
+proc astReadsAny(n: Node, names: seq[string]): bool =
+  if n == nil:
+    return false
+  if n.kind == nkIdent:
+    return n.ident in names
+  if n.kind in {nkInt, nkFloat, nkString, nkBool, nkNil, nkEmpty}:
+    return false
+  for c in n:
+    if astReadsAny(c, names):
+      return true
+  false
+
+proc prescanLoopDecay(p: var Parser, startDepth: int) =
+  ## Decay int/float-typed variables that the upcoming loop body
+  ## assigns, BEFORE the header condition and body are parsed.
+  ## Loop-carried type changes otherwise bake unsound static
+  ## int ops into both the condition (re-executed after the body)
+  ## and early body statements (executed again next lap after a
+  ## float assignment). Token scan from the current position:
+  ## locate the body (after the header's closing paren), collect
+  ## assignment targets in the body extent, decay those names.
+  ## Conservative over-approximation is sound (unknown only loses
+  ## fast paths); the cond reparse at the loop sites covers any
+  ## assignment the scan's extent heuristic misses. The scan is
+  ## non-consuming (peekAt lookahead only).
+  var all: seq[Tok] = @[]
+  var pd = startDepth
+  var seenParen = startDepth > 0
+  var bodyIdx = -1
+  var braceDepth = 0
+  var totalDepth = 0
+  var overflow = false
+  var peekIdx = 0
+  while true:
+    let t = p.peekAt(peekIdx)
+    inc peekIdx
+    if t.kind == tkEof:
+      break
+    all.add(t)
+    if all.len > 8192:
+      overflow = true
+      break
+    if bodyIdx < 0:
+      if t.kind == tkPunct and t.s == "(":
+        inc pd
+        seenParen = true
+      elif t.kind == tkPunct and t.s == ")":
+        dec pd
+        if seenParen and pd == 0:
+          bodyIdx = all.len
+      continue
+    # In the body: find its extent.
+    if t.kind == tkPunct and t.s in ["{", "[", "("]:
+      inc totalDepth
+      if t.s == "{": inc braceDepth
+    elif t.kind == tkPunct and t.s in ["}", "]", ")"]:
+      dec totalDepth
+      if t.s == "}": dec braceDepth
+    if all[bodyIdx].kind == tkPunct and all[bodyIdx].s == "{":
+      if braceDepth == 0:
+        break
+    elif totalDepth == 0 and t.kind == tkPunct and t.s == ";":
+      break
+  if overflow:
+    for k, v in p.tyEnv:
+      if v in {jtInt, jtFloat}:
+        p.tyEnv[k] = jtUnknown
+    return
+  if bodyIdx < 0 or bodyIdx >= all.len:
+    return
+  let body = all[bodyIdx .. ^1]
+  const assignOps = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=",
+    "^=", "<<=", ">>=", ">>>="]
+  var targets: seq[string] = @[]
+  var incDecOnly: seq[string] = @[]
+  proc addTarget(name: string, incDec: bool) =
+    if name notin targets:
+      targets.add(name)
+      incDecOnly.add(name)
+    if not incDec and name in incDecOnly:
+      incDecOnly.del(incDecOnly.find(name))
+  for j, t in body:
+    if t.kind == tkIdent:
+      if j + 1 < body.len and body[j + 1].kind == tkOp and
+          body[j + 1].s in ["++", "--"]:
+        addTarget(t.s, true)
+      elif j > 0 and body[j - 1].kind == tkOp and
+          body[j - 1].s in ["++", "--"]:
+        addTarget(t.s, true)
+      elif j + 1 < body.len and body[j + 1].kind == tkOp and
+          body[j + 1].s in assignOps:
+        addTarget(t.s, false)
+    elif t.kind == tkPunct and t.s in ["[", "{"]:
+      # Destructuring target group: idents inside a bracket group
+      # whose close is followed by `=`.
+      var depth = 0
+      var k = j
+      while k < body.len:
+        if body[k].kind == tkPunct and body[k].s in ["[", "{", "("]:
+          inc depth
+        elif body[k].kind == tkPunct and body[k].s in ["]", "}", ")"]:
+          dec depth
+          if depth == 0:
+            break
+        inc k
+      if k + 1 < body.len and body[k + 1].kind == tkOp and
+          body[k + 1].s == "=":
+        for m in 0 ..< k:
+          if body[m].kind == tkIdent:
+            addTarget(body[m].s, false)
+  for name in targets:
+    if name in incDecOnly:
+      continue
+    if p.tyEnv.getOrDefault(name, jtUnknown) in {jtInt, jtFloat}:
+      p.tyEnv[name] = jtUnknown
+
 proc isPureHostCall*(name: string): bool =
   ## Whether a call target is a total foreign host proc (safe inside a
   ## JIT trace: no user code runs, no object shapes escape). Anything
@@ -1184,6 +1343,16 @@ proc inferTy(p: Parser, n: Node): JsTy =
       return p.inferTy(last[1])
     return p.inferTy(last)
   of nkIdent: p.lookupTy(n.ident)
+  of nkDot:
+    # `.length` on an array/string receiver is always an int
+    # (synthesized by the core read); other receivers stay unknown
+    # (expando `length` fields can hold anything). Loop-carried
+    # poisoning is handled by prescanLoopDecay at loop sites.
+    if n.len == 2 and n[1].kind == nkIdent and n[1].ident == "length":
+      let tr = p.inferTy(n[0])
+      if tr in {jtArray, jtString}:
+        return jtInt
+    jtUnknown
   of nkPrefix:
     if n[0].kind == nkIdent and n[0].ident == "not": jtBool
     else: jtUnknown
@@ -3556,14 +3725,31 @@ proc parseStmt(p: var Parser): Node =
     return ast.newTree(nkIf, cond, thenB)
   of tkWhile:
     discard p.next()
+    p.prescanLoopDecay(0)
     p.expectPunct("(")
-    let cond = p.parseExpr()
+    let condPos = p.pos
+    let condLn = p.ln
+    let condCol = p.col
+    let condAhead = @(p.ahead)
+    let condSnap = p.tyEnvSnapshot()
+    let hoistsBeforeCond = p.hoists.len
+    var cond = p.parseExpr()
+    let hoistsAfterCond = p.hoists.len
     p.expectPunct(")")
     inc p.loopDepth
     let body =
       if p.atPunct("{"): p.parseBlock()
       else: ast.newTree(nkBlock, p.parseStmt())
     dec p.loopDepth
+    if p.hoists.len == hoistsAfterCond and
+        hoistsAfterCond == hoistsBeforeCond:
+      let decayed = p.decayedVars(condSnap)
+      if decayed.len > 0 and astReadsAny(cond, decayed):
+        # The body decayed a variable this condition reads with a
+        # baked static type: re-parse under the decayed env.
+        let (nc, ok) = p.reparseCond(condPos, condLn, condCol, condAhead, ")")
+        if ok:
+          cond = nc
     return ast.newTree(nkWhile, cond, body)
   of tkDo:
     discard p.next()
@@ -3699,6 +3885,7 @@ proc parseStmt(p: var Parser): Node =
     of 'c':
       if isAwait:
         raise err(t, "'for await' is only valid with 'of' in the native engine")
+      p.prescanLoopDecay(1)
       var initN = ast.newEmpty()
       if not p.atPunct(";"):
         # init may be var decl or expr
@@ -3722,8 +3909,23 @@ proc parseStmt(p: var Parser): Node =
       else:
         discard p.next() # consume `;`
       var condN = ast.newEmpty()
+      var condPos = 0
+      var condLn = 0
+      var condCol = 0
+      var condAhead: seq[Tok] = @[]
+      var condSnap = initTable[string, JsTy]()
+      var hasCond = false
+      var hoistsBeforeCond = 0
       if not p.atPunct(";"):
+        hasCond = true
+        condPos = p.pos
+        condLn = p.ln
+        condCol = p.col
+        condAhead = @(p.ahead)
+        condSnap = p.tyEnvSnapshot()
+        hoistsBeforeCond = p.hoists.len
         condN = p.parseExpr()
+      let hoistsAfterCond = p.hoists.len
       p.expectPunct(";")
       var updN = ast.newEmpty()
       if not p.atPunct(")"):
@@ -3734,6 +3936,15 @@ proc parseStmt(p: var Parser): Node =
         if p.atPunct("{"): p.parseBlock()
         else: ast.newTree(nkBlock, p.parseStmt())
       dec p.loopDepth
+      if hasCond and p.hoists.len == hoistsAfterCond and
+          hoistsAfterCond == hoistsBeforeCond:
+        let decayed = p.decayedVars(condSnap)
+        if decayed.len > 0 and astReadsAny(condN, decayed):
+          # Body/update decayed a condition variable: re-parse the
+          # condition under the decayed environment (see tkWhile).
+          let (nc, ok) = p.reparseCond(condPos, condLn, condCol, condAhead, ";")
+          if ok:
+            condN = nc
       if initN.kind == nkEmpty and condN.kind == nkEmpty and updN.kind == nkEmpty:
         # `for (;;)` -> `while true`
         return ast.newTree(nkWhile, ast.newBoolLit(true), body)

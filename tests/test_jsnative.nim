@@ -1499,6 +1499,26 @@ test "native: method JIT admission (fib detector, dyn get/set)":
     " if (p.x === 1000) { p.x = 0; p.y = 0; c++; } } return c; } churn(10000);",
     engine = ekNative, jit = true).output == "10"
 
+test "native: loop-carried type decay (no stale static int ops)":
+  # A variable assigned a float result inside a loop body must not
+  # keep baked int opcodes from the condition or earlier body
+  # statements: the parser decays loop-assigned names up front and
+  # re-parses the condition if the body decayed a name it reads.
+  check runCodeEx("let x = 27, len = 0;" &
+    " for (let i = 0; i < 2000; i++) { x = 27;" &
+    " while (x > 1) { x = (x % 2 === 0) ? x / 2 : x * 3 + 1; len++; } } len;",
+    engine = ekNative).output == "222000"
+  check runCodeEx("let x = 27, len = 0;" &
+    " for (let i = 0; i < 2000; i++) { x = 27;" &
+    " while (x > 1) { x = (x % 2 === 0) ? x / 2 : x * 3 + 1; len++; } } len;",
+    engine = ekNative, jit = true).output == "222000"
+  check runCodeEx("var a = []; for (var i = 0; i < 2000; i++) a.push(i * 2);" &
+    " function bs(x) { var lo = 0; var hi = 3999;" &
+    " while (lo <= hi) { var mid = (lo + hi) >> 1; var v = a[mid];" &
+    " if (v === x) return mid; if (v < x) lo = mid + 1; else hi = mid - 1; }" &
+    " return -1; } bs(2468);",
+    engine = ekNative, jit = true).output == "1234"
+
 test "native: static field slots with reshape decay":
   # Literal-shaped locals read/write through baked field slots;
   # reshaping reassignment decays the binding to dynamic reads.
