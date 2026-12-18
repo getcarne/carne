@@ -1676,6 +1676,46 @@ test "native jit: string-add lane mixed-type fallbacks":
   check runCodeEx("var s = \"\"; var t = 0; for (var i = 0; i < 4; i++) { s += i; t += s.length; } t;",
     engine = ekNative, jit = true).output == "10"
 
+test "native jit: setDyn runtime-int store lane":
+  # Stores of getDyn results (unknown walk kind) resolve to ints
+  # at runtime in the inline lane; float/string values and growth
+  # stores fall back to the exact bridge semantics.
+  check runCodeEx("function f() { var a = []; for (var i = 5; i > 0; i--) a.push(i); for (var p = 0; p < a.length; p++) { for (var q = 0; q < a.length - 1; q++) { if (a[q] < a[q + 1]) { var t = a[q]; a[q] = a[q + 1]; a[q + 1] = t; } } } return a[0] * 10 + a[a.length - 1]; } f();",
+    engine = ekNative, jit = true).output == "51"
+  check runCodeEx("function f() { var a = []; for (var i = 5; i > 0; i--) a.push(i); for (var p = 0; p < a.length; p++) { for (var q = 0; q < a.length - 1; q++) { if (a[q] < a[q + 1]) { var t = a[q]; a[q] = a[q + 1]; a[q + 1] = t; } } } return a[0] * 10 + a[a.length - 1]; } f();",
+    engine = ekNative).output == "51"
+  check runCodeEx("var a = [0, 0]; a[0] = -7; a[1] = a[0]; a[0] + a[1];",
+    engine = ekNative, jit = true).output == "-14"
+  check runCodeEx("var a = [0]; a[0] = 1.5; a[0];",
+    engine = ekNative, jit = true).output == "1.5"
+  check runCodeEx("var a = [\"x\"]; a[0] = \"yz\"; a[0].length;",
+    engine = ekNative, jit = true).output == "2"
+  check runCodeEx("var a = [1]; a[3] = 9; a.length;",
+    engine = ekNative, jit = true).output == "4"
+
+test "native jit: getDyn inline string stage edges":
+  # Inline ASCII string reads (materialized rope cache, raw-int and
+  # integral-float keys) plus exact fallbacks: numeric-string keys,
+  # out-of-range, fractional keys, and non-ASCII rune indexing.
+  check runCodeEx("var s = \"abc\"; s[1].charCodeAt(0);",
+    engine = ekNative, jit = true).output == "98"
+  check runCodeEx("var s = \"abc\"; s[1].charCodeAt(0);",
+    engine = ekNative).output == "98"
+  check runCodeEx("var s = \"abc\"; s[1.0].charCodeAt(0);",
+    engine = ekNative, jit = true).output == "98"
+  check runCodeEx("var s = \"abc\"; s[\"1\"].charCodeAt(0);",
+    engine = ekNative, jit = true).output == "98"
+  check runCodeEx("var s = \"abc\"; typeof s[9];",
+    engine = ekNative, jit = true).output == "undefined"
+  check runCodeEx("var s = \"abc\"; typeof s[1.5];",
+    engine = ekNative, jit = true).output == "undefined"
+  check runCodeEx("var u = \"aébc\"; u[1].charCodeAt(0);",
+    engine = ekNative, jit = true).output == "233"
+  check runCodeEx("var u = \"aébc\"; u[1].charCodeAt(0);",
+    engine = ekNative).output == "233"
+  check runCodeEx("var s = \"abcabc\"; var a = 0; for (var i = 0; i < s.length; i++) a += s[i].charCodeAt(0); a;",
+    engine = ekNative, jit = true).output == "588"
+
 test "native: preserving compound assigns keep static types":
   # `x += intExpr` with x int-typed preserves the int type across
   # laps, so the prescan does not decay it (decaying forced a
