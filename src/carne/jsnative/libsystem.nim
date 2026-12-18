@@ -66,7 +66,6 @@ proc loadLibrary*(script: Script, sourceURL: string,
   registerJsBase(script, result, argv)
   registerJsOperators(script, result)
   registerJsGlobals(script, result)
-  registerJsMutators(script, result)
   registerJsBuiltins(script, result)
   registerJsClasses(script, result)
   registerBuiltinClassObjects(script, result)

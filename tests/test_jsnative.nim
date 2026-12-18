@@ -1592,6 +1592,26 @@ test "native: lap ring compaction keeps built strings exact":
   check runCodeEx(rotProg, engine = ekNative, jit = true).output ==
     "uryyb, jbeyq"
 
+test "native: delete, spread fold, for-of guard via core patops":
+  # `delete` lowers to core `popDeleteProp` (nil-hole semantics),
+  # array-literal spread folds through core `arrConcat`, and the
+  # for-of shape guard is the core array root (strings iterate by
+  # rune now instead of throwing on the old host `len` guard).
+  check runCodeEx("let o = {a: 1, b: 2}; delete o.b; \"\" + o.a + o.b;",
+    engine = ekNative, jit = true).output == "1undefined"
+  check runCodeEx("let a = [1, 2, 3]; delete a[0]; \"\" + a.length + a[0] + a[1];",
+    engine = ekNative, jit = true).output == "3undefined2"
+  check runCodeEx("let a = [0, ...[1, 2], 3, ...\"xy\", 4];" &
+    " \"\" + a.length + \":\" + a[0] + a[2] + a[4] + a[6];",
+    engine = ekNative).output == "7:02x4"
+  check runCodeEx("let a = [0, ...[1, 2], 3, ...\"xy\", 4];" &
+    " \"\" + a.length + \":\" + a[0] + a[2] + a[4] + a[6];",
+    engine = ekNative, jit = true).output == "7:02x4"
+  check runCodeEx("var s = \"\"; for (var c of \"hi\") s += c; s;",
+    engine = ekNative, jit = true).output == "hi"
+  check runCodeEx("var n = 0; for (var x of [1, 2, 3]) n += x; n;",
+    engine = ekNative, jit = true).output == "6"
+
 test "native: static field slots with reshape decay":
   # Literal-shaped locals read/write through baked field slots;
   # reshaping reassignment decays the binding to dynamic reads.

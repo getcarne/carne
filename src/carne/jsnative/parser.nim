@@ -41,8 +41,9 @@
 #   method twins below (all resolved through the `classlib` builtin
 #   class table — `Object`/`Array`/`String`/`Math`/`JSON` statics plus
 #   prototype members; callbacks rejected, comparators unsupported).
-#   `[...a, b]` array spread folds through `jsConcat` with core
-#   `arrSpread` sources (arrays spread one level, strings by rune,
+#   `[...a, b]` array spread folds through the core `arrConcat`
+#   shape op with `arrSpread` sources (arrays spread one level,
+#   strings by rune,
 #   parsed JSON arrays copy; anything else raises, like JS)
 # - `String` methods: `charAt`, `charCodeAt`, `slice`, `substring`,
 #   `substr`, `split`, `toUpperCase`, `toLowerCase`, `trim` (+Start/End,
@@ -1291,7 +1292,6 @@ proc isPureHostCall*(name: string): bool =
   case lowered
   of "echo", "echoerr", "processargv", "processexit",
       "processenv", "len",
-      "jsdelete",
       "jsinstanceof", "jsgetmethod", "jsallocclass", "jsgetstatic",
       "jsprivget", "jsprivset", "parseint", "parsefloat",
       "number", "boolean", "isnan", "isfinite",
@@ -1894,13 +1894,12 @@ proc parsePrimary(p: var Parser): Node =
       let target = p.parseExpr(13)
       if target.kind == nkDot and target.len == 2 and
           target[1].kind == nkIdent:
-        return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[0],
+        return patOpNode("deleteProp", target[0],
           ast.newStringLit(target[1].ident))
       if target.kind == nkBracket and target.len == 2:
-        return ast.newTree(nkCall, ast.newIdent("jsDelete"), target[0],
-          target[1])
+        return patOpNode("deleteProp", target[0], target[1])
       if target.kind == nkIdent:
-        return ast.newTree(nkCall, ast.newIdent("jsDelete"),
+        return patOpNode("deleteProp",
           ast.newNil(), ast.newStringLit(target.ident))
       return ast.newTree(nkTuple, target,
         ast.newBoolLit(true))
@@ -2003,7 +2002,8 @@ proc parsePrimary(p: var Parser): Node =
       p.expectPunct(")")
     elif t.s == "[":
       # array literal (holes are nil); `...s` spreads fold through
-      # `jsConcat` with `arrSpread` sources (arrays spread one level,
+      # the core `arrConcat` with `arrSpread` sources (arrays spread
+      # one level,
       # strings by rune, anything else raises — not iterable, like
       # JS). Spread-free literals stay plain `nkArray`.
       discard p.next()
@@ -2047,8 +2047,7 @@ proc parsePrimary(p: var Parser): Node =
           parts.add(lit)
         result = parts[0]
         for i in 1 ..< parts.len:
-          result = ast.newTree(nkCall, ast.newIdent("jsConcat"),
-            result, parts[i])
+          result = patOpNode("arrConcat", result, parts[i])
     elif t.s == "{":
       # object literal; keys: ident, "str", 123, or [expr] computed.
       # Shorthand `{a}`; spread `...s` merges via `objAssign` (nil
@@ -2854,8 +2853,8 @@ proc forHeaderKind(p: var Parser): char =
 proc forOfLoop(p: var Parser, arrTmp, idxTmp, iterable: Node,
     prefix: seq[Node], body: Node, hoists: seq[Node] = @[]): Node =
   ## Shared for-of/for-in loop shell: `let arrTmp = iterable`,
-  ## `let idxTmp = 0`, a one-time `len(arrTmp)` shape guard (loud on
-  ## non-arrays, like before), then
+  ## `let idxTmp = 0`, a one-time core `patRootArr` shape guard
+  ## (loud on non-iterables), then
   ## `while (idxTmp < arrTmp.length) { prefix; body; idxTmp++ }` with
   ## `continue` running the increment first (else the loop hangs). The
   ## bound reads through the core (no per-lap host call). `prefix`
@@ -2887,16 +2886,17 @@ proc forOfLoop(p: var Parser, arrTmp, idxTmp, iterable: Node,
     ast.newTree(nkIdentDefs, arrTmp, ast.newEmpty(), iterable))))
   result.add(ast.newTree(nkLet, ast.newTree(nkBlock,
     ast.newTree(nkIdentDefs, idxTmp, ast.newEmpty(), ast.newIntLit(0)))))
-  # One-time shape guard: `len()` throws loudly on non-arrays (the
-  # `.length` bound below would only go nil and skip silently).
-  result.add(ast.newTree(nkCall, ast.newIdent("len"), arrTmp))
+  # One-time shape guard: the core array root throws loudly on
+  # non-iterables (the `.length` bound below would only go nil and
+  # skip silently).
+  result.add(patOpNode("patRootArr", arrTmp))
   result.add(whileN)
 
 proc desugarForOf(p: var Parser, targetKind: NodeKind, target: Node,
     iterable, body: Node, hoists: seq[Node] = @[]): Node =
   ## `for ([var|let|const] x of arr) body` (and bare `for (x of arr)`)
   ## desugared to an indexed `while` over `arr.length` (with a one-time
-  ## `len()` shape guard). Arrays only; patterns go through `forOfLoop`
+  ## core root shape guard). Arrays only; patterns go through `forOfLoop`
   ## with a binding prefix instead (see the for-statement cases below).
   let arrTmp = p.freshTmp("arr")
   let idxTmp = p.freshTmp("i")

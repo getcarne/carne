@@ -1875,53 +1875,27 @@ proc registerJsGlobals*(script: Script, module: Module) =
       result = initValue(jsTruthy(args[0]))
   )
 
-proc registerJsMutators*(script: Script, module: Module) =
-  ## Element/field mutation helper (`jsDelete`). Reads go through
-  ## core `nkDot`/`nkBracket` (nil-safe `opcGetDyn`); stores go
-  ## through core `=` (nil-throwing `opcSetDyn`); pattern/spread
-  ## shape ops go through core `opcPatOp`.
-  script.addProc(module, "jsDelete",
-    @[paramDef("o", ttyAny), paramDef("k", ttyAny)], ttyBool,
-    proc (args: StackView, argc: int): Value =
-      ## `delete o.k` / `delete o[k]` / `delete ident` (the last arrives
-      ## with a nil/undefined base and always yields false, like an
-      ## unqualified identifier in sloppy mode). Objects keep the key
-      ## with a nil hole and arrays get a nil hole too: vancode field
-      ## access is positional (baked slot ids), so physically removing a
-      ## key would shift later fields and corrupt compiled reads.
-      ## Caveat: deleted keys still enumerate in `Object.keys` (as
-      ## undefined values); reads resolve to undefined, like JS.
-      try:
-        if argc < 2:
-          return initValue(true)
-        let o = args[0]
-        if o == nil or o.typeId == tyNil:
-          return initValue(false)
-        if o.typeId == tyObjectStorage and o.objectVal != nil:
-          let (ok, key) = idxToObjectKey(args[1])
-          if ok:
-            for i, k in o.objectVal.keys.pairs:
-              if k == key and i < o.objectVal.fields.len:
-                o.objectVal.fields[i] = ValueStorage(typeId: tyNil)
-                break
-          return initValue(true)
-        if o.typeId == tyArrayObject and o.objectVal != nil:
-          let (ok, n) = idxToArrayPos(args[1])
-          if ok and n >= 0 and n < o.objectVal.fields.len.int64:
-            o.objectVal.fields[n] = ValueStorage(typeId: tyNil)
-          return initValue(true)
-        return initValue(true)
-      except CatchableError:
-        return initValue(false)
-  )
-
-
+# Element/field mutation goes through core ops: reads via
+# `nkDot`/`nkBracket` (nil-safe `opcGetDyn`), stores via `=`
+# (nil-throwing `opcSetDyn`), `delete` and pattern/spread shape
+# ops via `opcPatOp`. (`jsDelete`'s nil-hole semantics live in
+# core `dynDeleteProp` now.)
 
 
 proc registerJsClasses*(script: Script, module: Module) =
   ## User-class runtime machinery (`jsAllocClass`, method/static
   ## lookup, private accessors, `jsInstanceof`) plus the Error
   ## constructors (thrown values shared with the defect hook).
+  ##
+  ## These stay host procs by design (Family 6 keep): they walk the
+  ## class-metadata shape (`__class`/`cid`/`base`/`methods`/`statics`)
+  ## that Carne's wires layer owns, including brand checks and
+  ## prototype-chain method resolution. Core property ops are
+  ## shape-generic and cannot express that walk; field storage
+  ## itself already goes through the shared core-value helpers
+  ## (`classField`/`optSetWrite` over `Value` storage). Moving the
+  ## walk into VanCode core would leak Carne's meta shape into the
+  ## generic engine.
 
   # --- Error constructors (thrown values; `throw` is an opcode) ---
   # `new Error(msg?)` (or plain `Error(msg?)`) builds
