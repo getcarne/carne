@@ -1612,6 +1612,25 @@ test "native: delete, spread fold, for-of guard via core patops":
   check runCodeEx("var n = 0; for (var x of [1, 2, 3]) n += x; n;",
     engine = ekNative, jit = true).output == "6"
 
+test "native: preserving compound assigns keep static types":
+  # `x += intExpr` with x int-typed preserves the int type across
+  # laps, so the prescan does not decay it (decaying forced a
+  # dynop whose unknown result kind also broke trace hoisting -
+  # range_sum regressed 35x). Kind-flipping compounds (`+= 0.5`
+  # on an int, `*=`) still decay and must stay exact.
+  check runCodeEx("var t = 0; for (var i = 0; i < 100; i++) t += i; t;",
+    engine = ekNative, jit = true).output == "4950"
+  check runCodeEx("var t = 0; for (var i = 0; i < 100; i++) t += i; t;",
+    engine = ekNative).output == "4950"
+  check runCodeEx("var x = 0; for (var i = 0; i < 3; i++) x += 0.5; x;",
+    engine = ekNative, jit = true).output == "1.5"
+  check runCodeEx("var x = 0; for (var i = 0; i < 3; i++) x += 0.5; x;",
+    engine = ekNative).output == "1.5"
+  check runCodeEx("var x = 1; for (var i = 0; i < 3; i++) x *= 2; x;",
+    engine = ekNative, jit = true).output == "8"
+  check runCodeEx("var x = 10; for (var i = 0; i < 3; i++) x <<= 1; x;",
+    engine = ekNative, jit = true).output == "80"
+
 test "native: static field slots with reshape decay":
   # Literal-shaped locals read/write through baked field slots;
   # reshaping reassignment decays the binding to dynamic reads.

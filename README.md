@@ -385,34 +385,34 @@ Every bench asserts identical stdout on all engines before timing
 
 | Benchmark | carne | carne-native | node | bun |
 |-----------|-------|--------------|------|-----|
-| fib_recursive | 46.4 ms ± 0.3 ms | 11.4 ms ± 0.4 ms | 85.0 ms ± 2.0 ms | 44.0 ms ± 0.5 ms |
-| nested_loops | 13.9 ms ± 0.3 ms | 11.8 ms ± 0.3 ms | 35.0 ms ± 0.4 ms | 12.1 ms ± 2.5 ms |
-| prime_sieve | 13.8 ms ± 0.3 ms | 11.7 ms ± 0.4 ms | 33.6 ms ± 0.3 ms | 11.5 ms ± 0.4 ms |
-| string_concat | 14.1 ms ± 0.5 ms | 19.9 ms ± 0.5 ms | 33.7 ms ± 0.9 ms | 11.5 ms ± 0.4 ms |
-| tail_recursive | 14.0 ms ± 0.3 ms | 18.6 ms ± 0.7 ms | CRASHED | 11.2 ms ± 0.4 ms |
-| range_sum | 43.1 ms ± 1.0 ms | 43.7 ms ± 1.5 ms | 43.3 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
-| collatz | 55.5 ms ± 0.6 ms | 592.5 ms ± 4.3 ms | 68.5 ms ± 1.4 ms | 52.3 ms ± 0.7 ms |
-| array_sum | 18.9 ms ± 0.8 ms | 122.8 ms ± 2.4 ms | 39.5 ms ± 0.5 ms | 16.3 ms ± 0.8 ms |
-| bubble_sort | 16.1 ms ± 0.3 ms | 256.7 ms ± 7.3 ms | 35.6 ms ± 0.5 ms | 14.3 ms ± 0.5 ms |
-| object_access | 15.9 ms ± 0.5 ms | 79.8 ms ± 5.4 ms | 36.2 ms ± 0.5 ms | 14.0 ms ± 0.5 ms |
-| float_math | 17.4 ms ± 0.3 ms | 85.7 ms ± 2.6 ms | 38.3 ms ± 1.1 ms | 15.8 ms ± 0.8 ms |
-| call_overhead | 14.9 ms ± 0.5 ms | 13.1 ms ± 0.4 ms | 34.5 ms ± 0.6 ms | 12.3 ms ± 0.4 ms |
-| fizzbuzz_count | 47.9 ms ± 0.5 ms | 671.8 ms ± 7.6 ms | 63.1 ms ± 0.5 ms | 38.2 ms ± 0.5 ms |
-| ackermann | 21.4 ms ± 0.4 ms | 750.6 ms ± 13.6 ms | 45.3 ms ± 0.6 ms | 18.3 ms ± 0.5 ms |
-| catalan | 20.9 ms ± 0.7 ms | 548.5 ms ± 3.2 ms | 42.3 ms ± 0.7 ms | 20.2 ms ± 0.4 ms |
-| hanoi_count | 27.5 ms ± 0.5 ms | 1.094 s ± 0.003 s | 56.6 ms ± 0.8 ms | 26.2 ms ± 0.5 ms |
-| eight_queens | 18.3 ms ± 0.3 ms | 148.8 ms ± 5.0 ms | 37.5 ms ± 0.5 ms | 16.1 ms ± 0.4 ms |
-| quicksort | 13.9 ms ± 0.3 ms | 35.4 ms ± 0.5 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
-| insertion_sort | 15.4 ms ± 0.3 ms | 486.1 ms ± 4.3 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
-| binary_search | 19.7 ms ± 0.3 ms | 345.1 ms ± 20.5 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
-| sieve | 23.7 ms ± 0.4 ms | 370.8 ms ± 2.6 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
-| gcd_loop | 17.3 ms ± 0.6 ms | 334.6 ms ± 9.4 ms | 36.5 ms ± 0.5 ms | 14.6 ms ± 0.3 ms |
-| graycode | 16.0 ms ± 0.3 ms | 87.2 ms ± 0.8 ms | 35.5 ms ± 0.5 ms | 13.4 ms ± 0.4 ms |
-| fnv1_hash | 21.4 ms ± 0.3 ms | 40.1 ms ± 0.5 ms | 37.0 ms ± 0.9 ms | 16.0 ms ± 1.1 ms |
-| mat_mul | 23.3 ms ± 0.5 ms | 457.2 ms ± 3.2 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
-| leibniz_pi | 23.3 ms ± 0.8 ms | 93.6 ms ± 0.8 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
-| montecarlo_pi | 24.1 ms ± 0.6 ms | 479.0 ms ± 21.7 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
-| rot13 | 110.1 ms ± 10.6 ms | 9.477 s ± 0.014 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
+| fib_recursive | 46.4 ms ± 0.3 ms | 12.1 ms ± 0.4 ms | 85.0 ms ± 2.0 ms | 44.0 ms ± 0.5 ms |
+| nested_loops | 13.9 ms ± 0.3 ms | 12.8 ms ± 0.4 ms | 35.0 ms ± 0.4 ms | 12.1 ms ± 2.5 ms |
+| prime_sieve | 13.8 ms ± 0.3 ms | 12.6 ms ± 0.4 ms | 33.6 ms ± 0.3 ms | 11.5 ms ± 0.4 ms |
+| string_concat | 14.1 ms ± 0.5 ms | 20.2 ms ± 0.4 ms | 33.7 ms ± 0.9 ms | 11.5 ms ± 0.4 ms |
+| tail_recursive | 14.0 ms ± 0.3 ms | 19.6 ms ± 0.4 ms | CRASHED | 11.2 ms ± 0.4 ms |
+| range_sum | 43.1 ms ± 1.0 ms | 44.1 ms ± 0.4 ms | 43.3 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
+| collatz | 55.5 ms ± 0.6 ms | 614.8 ms ± 4.8 ms | 68.5 ms ± 1.4 ms | 52.3 ms ± 0.7 ms |
+| array_sum | 18.9 ms ± 0.8 ms | 131.1 ms ± 2.7 ms | 39.5 ms ± 0.5 ms | 16.3 ms ± 0.8 ms |
+| bubble_sort | 16.1 ms ± 0.3 ms | 256.5 ms ± 2.9 ms | 35.6 ms ± 0.5 ms | 14.3 ms ± 0.5 ms |
+| object_access | 15.9 ms ± 0.5 ms | 84.4 ms ± 2.2 ms | 36.2 ms ± 0.5 ms | 14.0 ms ± 0.5 ms |
+| float_math | 17.4 ms ± 0.3 ms | 87.5 ms ± 0.8 ms | 38.3 ms ± 1.1 ms | 15.8 ms ± 0.8 ms |
+| call_overhead | 14.9 ms ± 0.5 ms | 13.9 ms ± 0.5 ms | 34.5 ms ± 0.6 ms | 12.3 ms ± 0.4 ms |
+| fizzbuzz_count | 47.9 ms ± 0.5 ms | 713.0 ms ± 1.5 ms | 63.1 ms ± 0.5 ms | 38.2 ms ± 0.5 ms |
+| ackermann | 21.4 ms ± 0.4 ms | 778.0 ms ± 8.4 ms | 45.3 ms ± 0.6 ms | 18.3 ms ± 0.5 ms |
+| catalan | 20.9 ms ± 0.7 ms | 618.8 ms ± 5.5 ms | 42.3 ms ± 0.7 ms | 20.2 ms ± 0.4 ms |
+| hanoi_count | 27.5 ms ± 0.5 ms | 1.158 s ± 0.006 s | 56.6 ms ± 0.8 ms | 26.2 ms ± 0.5 ms |
+| eight_queens | 18.3 ms ± 0.3 ms | 156.8 ms ± 3.7 ms | 37.5 ms ± 0.5 ms | 16.1 ms ± 0.4 ms |
+| quicksort | 13.9 ms ± 0.3 ms | 35.5 ms ± 0.6 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
+| insertion_sort | 15.4 ms ± 0.3 ms | 614.5 ms ± 3.0 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
+| binary_search | 19.7 ms ± 0.3 ms | 350.1 ms ± 5.3 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
+| sieve | 23.7 ms ± 0.4 ms | 479.1 ms ± 10.1 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
+| gcd_loop | 17.3 ms ± 0.6 ms | 358.4 ms ± 2.8 ms | 36.5 ms ± 0.5 ms | 14.6 ms ± 0.3 ms |
+| graycode | 16.0 ms ± 0.3 ms | 91.7 ms ± 0.6 ms | 35.5 ms ± 0.5 ms | 13.4 ms ± 0.4 ms |
+| fnv1_hash | 21.4 ms ± 0.3 ms | 42.2 ms ± 0.7 ms | 37.0 ms ± 0.9 ms | 16.0 ms ± 1.1 ms |
+| mat_mul | 23.3 ms ± 0.5 ms | 539.3 ms ± 4.0 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
+| leibniz_pi | 23.3 ms ± 0.8 ms | 1.115 s ± 0.004 s | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
+| montecarlo_pi | 24.1 ms ± 0.6 ms | 463.1 ms ± 6.6 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
+| rot13 | 110.1 ms ± 10.6 ms | 9.345 s ± 0.024 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
 
 `carne-native` beats `carne` on `fib_recursive` (guarded dynamic-fib
 detector plus JIT) and matches it on the small startup-dominated loops;
@@ -440,19 +440,19 @@ prints byte-identical output on both engines:
 
 | Benchmark | --native | jsc (default) |
 |-----------|----------|---------------|
-| fib_recursive | 12.2 ms ± 1.4 ms | 47.2 ms ± 0.7 ms |
-| nested_loops | 11.9 ms ± 0.7 ms | 13.5 ms ± 0.3 ms |
-| prime_sieve | 11.6 ms ± 0.4 ms | 13.8 ms ± 0.3 ms |
-| string_concat | 19.9 ms ± 0.5 ms | 13.9 ms ± 0.4 ms |
-| tail_recursive | 18.6 ms ± 0.4 ms | 14.2 ms ± 0.4 ms |
-| range_sum | 42.6 ms ± 0.4 ms | 42.7 ms ± 0.4 ms |
-| collatz | 589.1 ms ± 5.0 ms | 55.4 ms ± 0.7 ms |
-| array_sum | 121.5 ms ± 1.6 ms | 18.8 ms ± 0.4 ms |
-| bubble_sort | 257.0 ms ± 7.4 ms | 16.0 ms ± 0.3 ms |
-| object_access | 80.6 ms ± 2.8 ms | 15.8 ms ± 0.4 ms |
-| float_math | 85.4 ms ± 1.4 ms | 17.4 ms ± 0.3 ms |
-| call_overhead | 13.1 ms ± 0.5 ms | 14.8 ms ± 0.3 ms |
-| fizzbuzz_count | 670.6 ms ± 0.5 ms | 47.7 ms ± 0.4 ms |
+| fib_recursive | 12.1 ms ± 0.4 ms | 47.2 ms ± 0.7 ms |
+| nested_loops | 12.8 ms ± 0.4 ms | 13.5 ms ± 0.3 ms |
+| prime_sieve | 12.6 ms ± 0.4 ms | 13.8 ms ± 0.3 ms |
+| string_concat | 20.2 ms ± 0.4 ms | 13.9 ms ± 0.4 ms |
+| tail_recursive | 19.6 ms ± 0.4 ms | 14.2 ms ± 0.4 ms |
+| range_sum | 44.1 ms ± 0.4 ms | 42.7 ms ± 0.4 ms |
+| collatz | 614.8 ms ± 4.8 ms | 55.4 ms ± 0.7 ms |
+| array_sum | 131.1 ms ± 2.7 ms | 18.8 ms ± 0.4 ms |
+| bubble_sort | 256.5 ms ± 2.9 ms | 16.0 ms ± 0.3 ms |
+| object_access | 84.4 ms ± 2.2 ms | 15.8 ms ± 0.4 ms |
+| float_math | 87.5 ms ± 0.8 ms | 17.4 ms ± 0.3 ms |
+| call_overhead | 13.9 ms ± 0.5 ms | 14.8 ms ± 0.3 ms |
+| fizzbuzz_count | 713.0 ms ± 1.5 ms | 47.7 ms ± 0.4 ms |
 
 `fib_recursive` wins on the native side via a guarded iterative fast path;
 the small loop benches sit at or near JSC. The wider gaps (`collatz`,

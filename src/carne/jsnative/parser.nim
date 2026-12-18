@@ -1184,6 +1184,10 @@ proc prescanLoopDecay(p: var Parser, startDepth: int) =
   ## float assignment). Token scan from the current position:
   ## locate the body (after the header's closing paren), collect
   ## assignment targets in the body extent, decay those names.
+  ## Assignments that provably preserve the recorded kind at
+  ## runtime (`++`/`--`, kind-matching `+=`/`-=`/bitwise compounds)
+  ## do not decay: decaying them would only lose the static fast
+  ## paths (and, via unknown-kind dynop results, trace hoisting).
   ## Conservative over-approximation is sound (unknown only loses
   ## fast paths); the cond reparse at the loop sites covers any
   ## assignment the scan's extent heuristic misses. The scan is
@@ -1236,14 +1240,41 @@ proc prescanLoopDecay(p: var Parser, startDepth: int) =
   let body = all[bodyIdx .. ^1]
   const assignOps = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=",
     "^=", "<<=", ">>=", ">>>="]
+  # Header/body declaration kinds harvested from literal inits, for
+  # compound-assignment preservation checks below (for-init vars are
+  # not in tyEnv yet when the prescan runs).
+  var initKinds = initTable[string, JsTy]()
+  for j in 0 ..< all.len - 3:
+    if all[j].kind in {tkLet, tkVar, tkConst} and
+        all[j + 1].kind == tkIdent and all[j + 2].kind == tkOp and
+        all[j + 2].s == "=":
+      if all[j + 3].kind == tkInt:
+        initKinds[all[j + 1].s] = jtInt
+      elif all[j + 3].kind == tkFloat:
+        initKinds[all[j + 1].s] = jtFloat
   var targets: seq[string] = @[]
-  var incDecOnly: seq[string] = @[]
-  proc addTarget(name: string, incDec: bool) =
+  var preserveOk = initTable[string, bool]()
+    ## Per-target: every assignment seen so far preserves the
+    ## recorded numeric kind at runtime (++/--, or kind-matching
+    ## compound assigns). Plain assigns and kind-flipping compounds
+    ## clear it.
+  proc addTarget(name: string, preserve: bool) =
     if name notin targets:
       targets.add(name)
-      incDecOnly.add(name)
-    if not incDec and name in incDecOnly:
-      incDecOnly.del(incDecOnly.find(name))
+      preserveOk[name] = preserve
+    elif not preserve:
+      preserveOk[name] = false
+  proc rhsKindAt(opIdx: int, env: Table[string, JsTy]): JsTy =
+    ## Kind of a compound-assign RHS from its first body token.
+    if opIdx + 1 >= body.len:
+      return jtUnknown
+    let rt = body[opIdx + 1]
+    case rt.kind
+    of tkInt: jtInt
+    of tkFloat: jtFloat
+    of tkIdent: initKinds.getOrDefault(rt.s,
+      env.getOrDefault(rt.s, jtUnknown))
+    else: jtUnknown
   for j, t in body:
     if t.kind == tkIdent:
       if j + 1 < body.len and body[j + 1].kind == tkOp and
@@ -1254,7 +1285,19 @@ proc prescanLoopDecay(p: var Parser, startDepth: int) =
         addTarget(t.s, true)
       elif j + 1 < body.len and body[j + 1].kind == tkOp and
           body[j + 1].s in assignOps:
-        addTarget(t.s, false)
+        let op = body[j + 1].s
+        var preserving = false
+        if op != "=":
+          let cur = p.tyEnv.getOrDefault(t.s, jtUnknown)
+          let rk = rhsKindAt(j + 1, p.tyEnv)
+          case op
+          of "+=", "-=":
+            preserving = (cur == jtInt and rk == jtInt) or
+              (cur == jtFloat and rk in {jtInt, jtFloat})
+          of "&=", "|=", "^=", "<<=", ">>=", ">>>=":
+            preserving = cur == jtInt and rk == jtInt
+          else: discard
+        addTarget(t.s, preserving)
     elif t.kind == tkPunct and t.s in ["[", "{"]:
       # Destructuring target group: idents inside a bracket group
       # whose close is followed by `=`.
@@ -1274,7 +1317,7 @@ proc prescanLoopDecay(p: var Parser, startDepth: int) =
           if body[m].kind == tkIdent:
             addTarget(body[m].s, false)
   for name in targets:
-    if name in incDecOnly:
+    if preserveOk.getOrDefault(name, false):
       continue
     if p.tyEnv.getOrDefault(name, jtUnknown) in {jtInt, jtFloat}:
       p.tyEnv[name] = jtUnknown
