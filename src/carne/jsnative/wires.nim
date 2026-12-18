@@ -83,13 +83,12 @@ block extendVancodeForJs:
     of nkClassDef:
       discard gen.genClassDef(node)
 
-  # Admit the core dynamic-operator opcode to the pure-Nim method
-  # compiler (its `opcDynOp` arm lives in VanCode). Other backends
-  # keep bailing on procs that contain it. `opcGetDyn`/`opcSetDyn`
-  # stay unadmitted (trace-only, as before).
+  # Admit the core dynamic opcodes to the pure-Nim method compiler
+  # (their arms live in VanCode, bridge-backed for GetDyn/SetDyn).
+  # Other backends keep bailing on procs that contain them.
   extendCaseStmt "vmJitNimAllowCase":
     case oc
-    of opcDynOp, opcPatOp:
+    of opcDynOp, opcPatOp, opcGetDyn, opcSetDyn:
       result = true
 
   # `genTypeDef` only knows `nkObject`; class types are registered by

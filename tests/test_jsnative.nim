@@ -1464,3 +1464,51 @@ test "native: runtime errors raise CarneError":
     discard runCodeEx("let o = {a: 1}; len(o);", engine = ekNative)
   # len is a host binding, not user syntax: direct call works on arrays
   check runCodeEx("len([1, 2, 3]);", engine = ekNative).output == "3"
+
+test "native: float local reassignment (no incL/decL fold)":
+  # `j` is float-typed here (dynop result), so `j = j - 1` takes the
+  # static infix path; codegen must not fold it to int-only opcDecL.
+  check runCodeEx("function f(k){ var j=k-1; j=j-1; return j; } f(2);",
+    engine = ekNative).output == "0"
+  check runCodeEx("function f(k){ var j=k-1; j=j-1; return j; } f(2);",
+    engine = ekNative, jit = true).output == "0"
+  check runCodeEx("function f(k){ var j=k-1; while(j>=0){ j--; } return j; } f(2);",
+    engine = ekNative).output == "-1"
+  check runCodeEx("var a=[5,4,3,2,1]; function f(k){ var key=a[k]; var j=k-1;" &
+    " while(j>=0 && a[j]>key){ a[j+1]=a[j]; j--; } a[j+1]=key; }" &
+    " for(var i=1;i<a.length;i++) f(i); a[0] + \",\" + a[4];",
+    engine = ekNative, jit = true).output == "1,5"
+
+test "native: mul is double-exact on the int fast path":
+  # JS `*` rounds the product to a double past 2^53; the int64
+  # fast path stayed exact and diverged in rand() LCG chains.
+  check runCodeEx("var seed=42; function rand(){ seed=(seed*1103515245+12345)&0x7fffffff; return seed; }" &
+    " rand(); rand(); rand(); seed;",
+    engine = ekNative).output == "1964818176"
+  check runCodeEx("var seed=42; function rand(){ seed=(seed*1103515245+12345)&0x7fffffff; return seed; }" &
+    " rand(); rand(); rand(); seed;",
+    engine = ekNative, jit = true).output == "1964818176"
+
+test "native: method JIT admission (fib detector, dyn get/set)":
+  check runCodeEx("function fib(n){ return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(20);",
+    engine = ekNative, jit = true).output == "6765"
+  check runCodeEx("function fib(n){ return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(20);",
+    engine = ekNative).output == "6765"
+  check runCodeEx("function churn(n){ const p = {x: 0, y: 0}; let c = 0;" &
+    " for (let i = 0; i < n; i++) { p.x = p.x + 1; p.y = p.y + p.x;" &
+    " if (p.x === 1000) { p.x = 0; p.y = 0; c++; } } return c; } churn(10000);",
+    engine = ekNative, jit = true).output == "10"
+
+test "native: static field slots with reshape decay":
+  # Literal-shaped locals read/write through baked field slots;
+  # reshaping reassignment decays the binding to dynamic reads.
+  check runCodeEx("let p = {x: 1, y: 2}; p.x = p.x + 1; p.x + \",\" + p.y;",
+    engine = ekNative, jit = true).output == "2,2"
+  check runCodeEx("let p = {x: 1, y: 2}; p = {y: 5, x: 7}; p.x + \",\" + p.y;",
+    engine = ekNative, jit = true).output == "7,5"
+  check runCodeEx("let p = {x: 1}; p.z = 9; p.x + \",\" + p.z;",
+    engine = ekNative, jit = true).output == "1,9"
+  check runCodeEx("let p = {x: 1, y: 2}; p = {x: 10, y: 20}; p.x + \",\" + p.y;",
+    engine = ekNative, jit = true).output == "10,20"
+  check runCodeEx("let p = {x: 1}; p = [9, 8]; p[0] + \",\" + p.x;",
+    engine = ekNative, jit = true).output == "9,undefined"

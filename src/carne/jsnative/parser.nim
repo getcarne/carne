@@ -1294,7 +1294,17 @@ proc dynOp(p: var Parser, op: string, a, b: Node): Node =
     if numA and numB:
       return ast.newTree(nkInfix, ast.newIdent("+"), a, b)
     return dynOpNode("+", a, b)
-  of "-", "*", "%":
+  of "-":
+    if numA and numB:
+      return ast.newTree(nkInfix, ast.newIdent(op), a, b)
+    return dynOpNode(op, a, b)
+  of "*":
+    # Always dynamic: the int64 fast path is exact where JS `*`
+    # rounds the product to a double beyond 2^53 (the LCG rand
+    # chain in quicksort diverged at the second value), and the
+    # dynop float lane covers the hot int loops bit-identically.
+    return dynOpNode(op, a, b)
+  of "%":
     if numA and numB:
       return ast.newTree(nkInfix, ast.newIdent(op), a, b)
     return dynOpNode(op, a, b)

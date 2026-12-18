@@ -9,12 +9,11 @@ command -v bun >/dev/null 2>&1 || { echo "bun required"; exit 1; }
 
 BENCHMARKS="fib_recursive nested_loops prime_sieve string_concat tail_recursive range_sum collatz array_sum bubble_sort object_access float_math call_overhead fizzbuzz_count ackermann catalan hanoi_count eight_queens quicksort insertion_sort binary_search sieve gcd_loop graycode fnv1_hash mat_mul leibniz_pi montecarlo_pi rot13"
 
-# Native-engine quarantine: these run on jsc/node/bun but not --native.
-# quicksort, rot13: SIGSEGV under --native (dynasm trace crash).
-# binary_search: wrong answer from the 3rd while-iteration on
-#   (intVal FieldDefect repro: while + (lo+hi)>>1 + loop-carried hi/lo).
-# montecarlo_pi: wrong count even cold (hot-loop counting divergence).
-NATIVE_SKIP="quicksort rot13 binary_search montecarlo_pi"
+# Native-engine quarantine: empty. Every bench passes the output
+# equivalence gate under `--native` (quicksort/rot13/binary_search/
+# montecarlo_pi were quarantined before the core-opcode migration
+# and the fib-detector/incL-fold fixes; see README Benchmarks).
+NATIVE_SKIP=""
 
 is_skipped() {
   case " $NATIVE_SKIP " in

@@ -113,6 +113,25 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
   when defined(vancodeJitNim):
     if jitOn:
       detectRecursiveAndCompile(vmInstance, true)
+      # Eager method compilation for looping procs: the call-count
+      # trigger (hotProcThreshold) never fires for procs called
+      # from a trace-compiled main loop (bridge callbacks interpret
+      # per call) nor for single-call procs, so hot helper loops
+      # stayed interpreted. Fail-open per proc: a nil compile
+      # keeps exact interpretation.
+      if vmInstance.jit.compileProcHook != nil:
+        for p in script.procs:
+          if p.kind == pkNative and p.chunk != nil and
+              p.jitForeign == nil:
+            try:
+              let co = vmInstance.getCachedOps(p.chunk)
+              if co != nil and opcJumpBack in co.opcodes:
+                let fn = vmInstance.jit.compileProcHook(
+                  cast[pointer](vmInstance), cast[pointer](p))
+                if fn != nil:
+                  p.jitForeign = fn
+            except Exception:
+              discard
   try:
     let res = vmInstance.interpret(script, mainChunk)
     return (nativeCompletionText(res), 0)
