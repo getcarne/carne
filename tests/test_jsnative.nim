@@ -1532,6 +1532,35 @@ test "native: nil conditions do not crash (JumpFwdF nil guard)":
     " for (var j = i * i; j <= n; j += i) a[j] = false; } } return 1; } f(30);",
     engine = ekNative, jit = true).output == "1"
 
+test "native: diamond arm merge (method compile of if/else writes)":
+  # The method compiler's structured-diamond join bailed when the
+  # two arms left different local kinds (lo written via dynop add
+  # in one arm, hi via dynop sub in the other), leaving shapes like
+  # binary search interpreted. The join now merges differing slots
+  # to unknown (resolve-first consumers stay exact); a differing
+  # IncL/DecL target still bails.
+  let bsProg =
+    "var a = []; for (var i = 0; i < 2000; i++) a.push(i * 2);" &
+    "function bs(x) { var lo = 0; var hi = a.length - 1;" &
+    " while (lo <= hi) { var mid = (lo + hi) >> 1; var v = a[mid];" &
+    " if (v === x) return mid; if (v < x) lo = mid + 1; else hi = mid - 1; }" &
+    " return -1; }" &
+    "var hits = 0; for (var q = 0; q < 2000; q++) { if (bs(q) >= 0) hits++; }" &
+    "\"\" + bs(2468) + \",\" + bs(2467) + \",\" + hits;"
+  check runCodeEx(bsProg, engine = ekNative).output == "1234,-1,1000"
+  check runCodeEx(bsProg, engine = ekNative, jit = true).output ==
+    "1234,-1,1000"
+  # Value-flip exactness over the merged join: int and float
+  # operands take opposite arms writing opposite slots.
+  let flipProg =
+    "function f(a) { var lo = 0; var hi = 10;" &
+    " for (var i = 0; i < 3; i++) { if (a > 4) lo = a + 1; else hi = a - 1; }" &
+    " return lo + hi; }" &
+    "\"\" + f(5) + \",\" + f(2) + \",\" + f(4.5) + \",\" + f(1.5);"
+  check runCodeEx(flipProg, engine = ekNative).output == "16,1,15.5,0.5"
+  check runCodeEx(flipProg, engine = ekNative, jit = true).output ==
+    "16,1,15.5,0.5"
+
 test "native: static field slots with reshape decay":
   # Literal-shaped locals read/write through baked field slots;
   # reshaping reassignment decays the binding to dynamic reads.

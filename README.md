@@ -404,21 +404,24 @@ Every bench asserts identical stdout on all engines before timing
 | eight_queens | 18.3 ms ± 0.3 ms | 148.8 ms ± 5.0 ms | 37.5 ms ± 0.5 ms | 16.1 ms ± 0.4 ms |
 | quicksort | 13.9 ms ± 0.3 ms | 35.4 ms ± 0.5 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
 | insertion_sort | 15.4 ms ± 0.3 ms | 486.1 ms ± 4.3 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
-| binary_search | 19.7 ms ± 0.3 ms | 771.2 ms ± 7.6 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
+| binary_search | 19.7 ms ± 0.3 ms | 345.1 ms ± 20.5 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
 | sieve | 23.7 ms ± 0.4 ms | 370.8 ms ± 2.6 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
 | gcd_loop | 17.3 ms ± 0.6 ms | 334.6 ms ± 9.4 ms | 36.5 ms ± 0.5 ms | 14.6 ms ± 0.3 ms |
 | graycode | 16.0 ms ± 0.3 ms | 87.2 ms ± 0.8 ms | 35.5 ms ± 0.5 ms | 13.4 ms ± 0.4 ms |
 | fnv1_hash | 21.4 ms ± 0.3 ms | 40.1 ms ± 0.5 ms | 37.0 ms ± 0.9 ms | 16.0 ms ± 1.1 ms |
 | mat_mul | 23.3 ms ± 0.5 ms | 457.2 ms ± 3.2 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
 | leibniz_pi | 23.3 ms ± 0.8 ms | 93.6 ms ± 0.8 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
-| montecarlo_pi | 24.1 ms ± 0.6 ms | 1.664 s ± 0.027 s | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
+| montecarlo_pi | 24.1 ms ± 0.6 ms | 479.0 ms ± 21.7 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
 | rot13 | 110.1 ms ± 10.6 ms | 17.625 s ± 0.565 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
 
 `carne-native` beats `carne` on `fib_recursive` (guarded dynamic-fib
 detector plus JIT) and matches it on the small startup-dominated loops;
 it trails elsewhere, widest on `rot13` (per-char method dispatch and
-quadratic string concat), `montecarlo_pi` and `binary_search` (per-call
-dispatch into helper loops). Node crashes `tail_recursive` (no proper
+quadratic string concat) and `collatz` (float-typed loop variable on
+guarded lanes). `montecarlo_pi` and `binary_search` now compile their
+helper loops (trace-inlined `xrand` with hoisted globals; method-
+compiled `bsearch`) but still trail JSC per-call costs. Node crashes
+`tail_recursive` (no proper
 tail calls); carne inherits JSC tail-call support, like bun.
 
 A cold `hello.js` run costs carne ~8.5 ms, so everything near that floor is
