@@ -52,7 +52,7 @@ test "top-level gen help and `gen` sub-help list the same commands and flags":
     try:
       top = stripAnsi(execProcess(bin, args = ["--help"],
         options = {poStdErrToStdOut})).splitLines
-      sub = stripAnsi(execProcess(bin, args = ["gen"],
+      sub = stripAnsi(execProcess(bin, args = ["gen", "--help"],
         options = {poStdErrToStdOut})).splitLines
       ran = true
     except OSError:
@@ -70,3 +70,60 @@ test "top-level gen help and `gen` sub-help list the same commands and flags":
     let subGen = sub.filterIt(not it.startsWith("usage"))
     check normLines(topGen).len > 0
     check normLines(topGen) == normLines(subGen)
+
+test "bare usage hides flags, --help expands them":
+  ## Bare `carne` (and bare `pkg`/`gen`) shows description and commands
+  ## only: no flag rows. `-h`/`--help` expands every flag, and routes
+  ## to the matching subcommand screen for `pkg` and `gen`.
+  let bin = absolutePath("bin" / "carne")
+  var ran = false
+  if fileExists(bin):
+    try:
+      let bare = stripAnsi(execProcess(bin,
+        options = {poStdErrToStdOut}))
+      let full = stripAnsi(execProcess(bin, args = ["--help"],
+        options = {poStdErrToStdOut}))
+      let short = stripAnsi(execProcess(bin, args = ["-h"],
+        options = {poStdErrToStdOut}))
+      let pkgBare = stripAnsi(execProcess(bin, args = ["pkg"],
+        options = {poStdErrToStdOut}))
+      let pkgFull = stripAnsi(execProcess(bin, args = ["pkg", "--help"],
+        options = {poStdErrToStdOut}))
+      let genBare = stripAnsi(execProcess(bin, args = ["gen"],
+        options = {poStdErrToStdOut}))
+      let genFull = stripAnsi(execProcess(bin, args = ["gen", "--help"],
+        options = {poStdErrToStdOut}))
+      ran = true
+      check bare.contains("A JavaScript runtime in Nim")
+      check bare.contains("run <script.js> [args]")
+      check bare.contains("pkg install <spec>")
+      check bare.contains("gen bundle <entry>")
+      check not bare.contains("--native")
+      check not bare.contains("--stack-trace")
+      check not bare.contains("--release")
+      check not bare.contains("--url:<url>")
+      check not bare.contains("--npm")
+      check not bare.contains("--format:")
+      check not bare.contains("--out:<dir>")
+      check not bare.contains("--level:<level>")
+      check not bare.contains("--isatty:<true|false>")
+      check not bare.contains("--compat")
+      check full.contains("--native")
+      check full.contains("--url:<url>")
+      check full.contains("--format:<json|html|all>")
+      check full.contains("--isatty:<true|false>")
+      check short == full
+      check pkgBare.contains("install <spec>")
+      check not pkgBare.contains("--npm")
+      check not pkgBare.contains("--url:<url>")
+      check pkgFull.contains("usage: carne pkg")
+      check pkgFull.contains("--npm")
+      check genBare.contains("bundle <entry>")
+      check not genBare.contains("--mangle")
+      check not genBare.contains("--format:")
+      check genFull.contains("usage: carne gen")
+      check genFull.contains("--mangle")
+    except OSError:
+      discard
+  if not ran:
+    skip()

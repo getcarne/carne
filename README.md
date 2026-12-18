@@ -64,6 +64,12 @@ default engine.
 
 ### Usage
 
+Running `carne` with no arguments prints the short form below:
+description and commands only, with every flag and its description
+hidden. `carne --help` (or `-h`) prints the same commands with each
+flag expanded; `carne pkg --help` and `carne gen --help` do the same
+for their subcommands.
+
 ```
 A JavaScript runtime in Nim
   (c) OpenPeeps | MIT License
@@ -75,7 +81,6 @@ Scripting:
   run <script.js> [args]    run a .js file (script args pass through verbatim)
   test [file] [...]         run tests/**/*.test.js (or the given file)
   build [input.nim [output]]  compile a native addon (.addon)
-    --release               optimized build (-d:release)
 
 Standard library:
   std init                  download JS stdlib (std/*) into ~/.carne/std
@@ -84,59 +89,30 @@ Standard library:
 
 Packages:
   pkg init [dir]            scaffold a new package (wizard, -Y skips it)
-    --yes, -Y               skip the wizard, use defaults
   pkg install <spec>        install a package by name, git URL, gh:user/repo alias, name#ref, or name + source URL
-    --url:<url>             pin a source URL
-    --npm                   resolve name[@wanted] from registry.npmjs.org
   pkg remove <name> [ver]   uninstall one version, or all
-    --yes                   skip confirmation prompts
   pkg update [name]         update one package, or all
-    --npm                   update from registry.npmjs.org (npm-managed only)
   pkg list                  list installed packages
   pkg develop [path]        editable install from a local directory
   pkg prune                 remove orphaned packages
-    --yes                   skip confirmation prompts
   pkg refresh               re-download registry data
   pkg publish               open a PR adding this package to the registry
-    --tags:<list>           comma-separated tags
-    --web:<url>             package website URL
-    --url:<url>             pin a source URL
-    --dry-run               no network, git, or secret changes
-    --yes                   skip confirmation prompts
   pkg token                 store the GitHub publish token (encrypted)
 
 Generating:
   gen docs                  generate API reference into carnedocs/ (JSON and/or HTML)
-    --format:<json|html|all>  docs output selection (default: all)
-    --out:<dir>             docs output directory (default: carnedocs)
-    --entry:<file>          document one file instead of the whole package
   gen ast <file>            dump the JavaScript AST of <file> (JSON or binary .ast)
-    --format:<json|bin>     ast output selection (default: json)
-    --out:<dir>             ast output directory (default: alongside the input)
   gen addon <dir>           scaffold a native addon project in <dir>
-
   gen bundle <entry>        bundle JS/CSS (resolve imports, minify by default)
-    --out:<file>            bundle output file (default: stdout)
-    --format:<fmt>          es, cjs, iife, umd, amd or system (default: es)
-    --minify:<bool>         minify JS output (default: true)
-    --mangle                mangle JS identifiers, implies minify
-    --sourcemap             emit a source map next to output, es format only
 
 Versioning:
   bump [semver]             bump version in package.json (or a direct dep)
-    --level:<level>         major, minor, or patch
-    --dep:<name>            bump a direct dependency spec (prefix kept)
   upgrade [version]         self-update carne from GitHub releases (into ~/.carne/bin)
-    --dry-run               print resolved URLs only, no changes
 
 Inspect:
   dump [pkg[@ref]]          print package.json (cwd or an installed package)
 
-options:
-    --isatty:<true|false>   override TTY detection (default: auto-detect)
-    --compat                bare require("name") resolves from installed packages
-  -h, --help                show this help
-  --version                 show version
+Run `carne --help` for full help, including all options.
 ```
 
 ## Package manager

@@ -362,7 +362,10 @@ proc splitTailFlags*(tail: seq[string]): tuple[args: seq[string],
     inc i
   (args, opts)
 
-proc printHelp*() =
+proc printHelp*(detailed = false) =
+  ## Usage screen. Short form (default, bare `carne` and error paths):
+  ## description and commands only, every flag row hidden with its
+  ## description. `-h`/`--help` passes detailed=true to expand them.
   printBanner()
   echo grey("A JavaScript runtime in Nim")
   echo grey("  (c) OpenPeeps | MIT License")
@@ -372,11 +375,13 @@ proc printHelp*() =
   echo ""
   echo label("Scripting:")
   cmdHelp("run <script.js> [args]", "run a .js file (script args pass through verbatim)")
-  flagHelp("--native", "pure-Nim VanCode engine with dynasm JIT (experimental, sync subset; before or after the script)")
-  flagHelp("--stack-trace", "native engine: capture VM call stacks (uncaught errors carry JS-style `at` frames; before or after the script)")
+  if detailed:
+    flagHelp("--native", "pure-Nim VanCode engine with dynasm JIT (experimental, sync subset; before or after the script)")
+    flagHelp("--stack-trace", "native engine: capture VM call stacks (uncaught errors carry JS-style `at` frames; before or after the script)")
   cmdHelp("test [file] [...]", "run tests/**/*.test.js (or the given file)")
   cmdHelp("build [input.nim [output]]", "compile a native addon (.addon)")
-  flagHelp("--release", "optimized build (-d:release)")
+  if detailed:
+    flagHelp("--release", "optimized build (-d:release)")
   echo ""
   echo label("Standard library:")
   cmdHelp("std init", "download JS stdlib (std/*) into ~/.carne/std")
@@ -386,60 +391,75 @@ proc printHelp*() =
   echo label("Packages:")
   cmdHelp("pkg init [dir]",
     "scaffold a new package (wizard, -Y skips it)")
-  flagHelp("--yes, -Y", "skip the wizard, use defaults")
+  if detailed:
+    flagHelp("--yes, -Y", "skip the wizard, use defaults")
   cmdHelp("pkg install <spec>",
     "install a package by name, git URL, gh:user/repo alias, name#ref, or name + source URL")
-  flagHelp("--url:<url>", "pin a source URL")
-  flagHelp("--npm", "resolve name[@wanted] from registry.npmjs.org")
+  if detailed:
+    flagHelp("--url:<url>", "pin a source URL")
+    flagHelp("--npm", "resolve name[@wanted] from registry.npmjs.org")
   cmdHelp("pkg remove <name> [ver]", "uninstall one version, or all")
-  flagHelp("--yes", "skip confirmation prompts")
+  if detailed:
+    flagHelp("--yes", "skip confirmation prompts")
   cmdHelp("pkg update [name]", "update one package, or all")
-  flagHelp("--npm", "update from registry.npmjs.org (npm-managed only)")
+  if detailed:
+    flagHelp("--npm", "update from registry.npmjs.org (npm-managed only)")
   cmdHelp("pkg list", "list installed packages")
   cmdHelp("pkg develop [path]", "editable install from a local directory")
   cmdHelp("pkg prune", "remove orphaned packages")
-  flagHelp("--yes", "skip confirmation prompts")
+  if detailed:
+    flagHelp("--yes", "skip confirmation prompts")
   cmdHelp("pkg refresh", "re-download registry data")
   cmdHelp("pkg publish", "open a PR adding this package to the registry")
-  flagHelp("--tags:<list>", "comma-separated tags")
-  flagHelp("--web:<url>", "package website URL")
-  flagHelp("--url:<url>", "pin a source URL")
-  flagHelp("--dry-run", "no network, git, or secret changes")
-  flagHelp("--yes", "skip confirmation prompts")
+  if detailed:
+    flagHelp("--tags:<list>", "comma-separated tags")
+    flagHelp("--web:<url>", "package website URL")
+    flagHelp("--url:<url>", "pin a source URL")
+    flagHelp("--dry-run", "no network, git, or secret changes")
+    flagHelp("--yes", "skip confirmation prompts")
   cmdHelp("pkg token", "store the GitHub publish token (encrypted)")
   echo ""
   echo label("Generating:")
   cmdHelp("gen docs", "generate API reference into carnedocs/ (JSON and/or HTML)")
-  flagHelp("--format:<json|html|all>", "docs output selection (default: all)")
-  flagHelp("--out:<dir>", "docs output directory (default: carnedocs)")
-  flagHelp("--entry:<file>", "document one file instead of the whole package")
+  if detailed:
+    flagHelp("--format:<json|html|all>", "docs output selection (default: all)")
+    flagHelp("--out:<dir>", "docs output directory (default: carnedocs)")
+    flagHelp("--entry:<file>", "document one file instead of the whole package")
   cmdHelp("gen ast <file>", "dump the JavaScript AST of <file> (JSON or binary .ast)")
-  flagHelp("--format:<json|bin>", "ast output selection (default: json)")
-  flagHelp("--out:<dir>", "ast output directory (default: alongside the input)")
+  if detailed:
+    flagHelp("--format:<json|bin>", "ast output selection (default: json)")
+    flagHelp("--out:<dir>", "ast output directory (default: alongside the input)")
   cmdHelp("gen addon <dir>", "scaffold a native addon project in <dir>")
   cmdHelp("gen bundle <entry>", "bundle JS/CSS (resolve imports, minify by default)")
-  flagHelp("--out:<file>", "bundle output file (default: stdout)")
-  flagHelp("--format:<fmt>", "es, cjs, iife, umd, amd or system (default: es)")
-  flagHelp("--name:<name>", "module name for iife and umd wrappers")
-  flagHelp("--minify:<bool>", "minify JS output (default: true)")
-  flagHelp("--mangle", "mangle JS identifiers, implies minify")
-  flagHelp("--sourcemap", "emit a source map next to output, es format only")
-  flagHelp("--preserve-comments", "keep comments")
-  flagHelp("--external:<a,b>", "leave these bare imports untouched")
-  flagHelp("--node-path:<dir>", "extra node_modules lookup dir")
+  if detailed:
+    flagHelp("--out:<file>", "bundle output file (default: stdout)")
+    flagHelp("--format:<fmt>", "es, cjs, iife, umd, amd or system (default: es)")
+    flagHelp("--name:<name>", "module name for iife and umd wrappers")
+    flagHelp("--minify:<bool>", "minify JS output (default: true)")
+    flagHelp("--mangle", "mangle JS identifiers, implies minify")
+    flagHelp("--sourcemap", "emit a source map next to output, es format only")
+    flagHelp("--preserve-comments", "keep comments")
+    flagHelp("--external:<a,b>", "leave these bare imports untouched")
+    flagHelp("--node-path:<dir>", "extra node_modules lookup dir")
   echo ""
   echo label("Versioning:")
   cmdHelp("bump [semver]", "bump version in package.json (or a direct dep)")
-  flagHelp("--level:<level>", "major, minor, or patch")
-  flagHelp("--dep:<name>", "bump a direct dependency spec (prefix kept)")
+  if detailed:
+    flagHelp("--level:<level>", "major, minor, or patch")
+    flagHelp("--dep:<name>", "bump a direct dependency spec (prefix kept)")
   cmdHelp("upgrade [version]", "self-update carne from GitHub releases (into ~/.carne/bin)")
-  flagHelp("--dry-run", "print resolved URLs only, no changes")
+  if detailed:
+    flagHelp("--dry-run", "print resolved URLs only, no changes")
   echo ""
   echo label("Inspect:")
   cmdHelp("dump [pkg[@ref]]", "print package.json (cwd or an installed package)")
-  echo ""
-  echo label("options:")
-  flagHelp("--isatty:<true|false>", "override TTY detection (default: auto-detect; before or after the script)")
-  flagHelp("--compat", "bare require(\"name\") resolves from installed packages (also after the script)")
-  cmdHelp("-h, --help", "show this help")
-  cmdHelp("--version", "show version")
+  if detailed:
+    echo ""
+    echo label("options:")
+    flagHelp("--isatty:<true|false>", "override TTY detection (default: auto-detect; before or after the script)")
+    flagHelp("--compat", "bare require(\"name\") resolves from installed packages (also after the script)")
+    cmdHelp("-h, --help", "show this help")
+    cmdHelp("--version", "show version")
+  else:
+    echo ""
+    echo grey("Run `carne --help` for full help, including all options.")

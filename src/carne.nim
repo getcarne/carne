@@ -54,33 +54,42 @@ when isMainModule:
       displayError(e.msg)
       return 1
 
-  proc printPkgHelp() =
+  proc printPkgHelp(detailed = false) =
     echo "usage: carne pkg <command> [args] [options]"
     echo ""
     cmdHelp("init [dir]",
       "scaffold a new package (wizard, -Y skips it)")
-    flagHelp("--yes, -Y", "skip the wizard, use defaults")
+    if detailed:
+      flagHelp("--yes, -Y", "skip the wizard, use defaults")
     cmdHelp("install <spec>",
       "registry name, git URL, gh:user/repo alias, name#ref, or name + source URL")
-    flagHelp("--url:<url>", "pin a source URL")
-    flagHelp("--npm", "resolve name[@wanted] from registry.npmjs.org")
+    if detailed:
+      flagHelp("--url:<url>", "pin a source URL")
+      flagHelp("--npm", "resolve name[@wanted] from registry.npmjs.org")
     cmdHelp("remove <name> [ver]", "uninstall one version, or all")
-    flagHelp("--yes", "skip confirmation prompts")
+    if detailed:
+      flagHelp("--yes", "skip confirmation prompts")
     cmdHelp("update [name]", "update one package, or all")
-    flagHelp("--npm", "update from registry.npmjs.org (npm-managed only)")
+    if detailed:
+      flagHelp("--npm", "update from registry.npmjs.org (npm-managed only)")
     cmdHelp("list", "list installed packages")
     cmdHelp("develop [path]",
       "editable install from a local directory (default: current dir)")
     cmdHelp("prune", "remove orphaned packages")
-    flagHelp("--yes", "skip confirmation prompts")
+    if detailed:
+      flagHelp("--yes", "skip confirmation prompts")
     cmdHelp("refresh", "re-download registry data")
     cmdHelp("publish", "open a PR adding this package to the registry")
-    flagHelp("--tags:<list>", "comma-separated tags")
-    flagHelp("--web:<url>", "package website URL")
-    flagHelp("--url:<url>", "pin a source URL")
-    flagHelp("--dry-run", "no network, git, or secret changes")
-    flagHelp("--yes", "skip confirmation prompts")
+    if detailed:
+      flagHelp("--tags:<list>", "comma-separated tags")
+      flagHelp("--web:<url>", "package website URL")
+      flagHelp("--url:<url>", "pin a source URL")
+      flagHelp("--dry-run", "no network, git, or secret changes")
+      flagHelp("--yes", "skip confirmation prompts")
     cmdHelp("token", "store the GitHub publish token (encrypted)")
+    if not detailed:
+      echo ""
+      echo grey("Run `carne pkg --help` for full help, including all options.")
 
   proc runPkg(args: seq[string], pkgUrl, pkgTags, pkgWeb: string,
       pkgDryRun, pkgYes, pkgNpm: bool): int =
@@ -338,29 +347,35 @@ when isMainModule:
       printStdHelp()
       return 1
 
-  proc printGenHelp() =
+  proc printGenHelp(detailed = false) =
     echo "usage: carne gen <command> [args] [options]"
     echo ""
     cmdHelp("docs", "generate API reference into carnedocs/ (JSON and/or HTML)")
-    flagHelp("--format:<json|html|all>", "docs output selection (default: all)")
-    flagHelp("--out:<dir>", "docs output directory (default: carnedocs)")
-    flagHelp("--entry:<file>", "document one file instead of the whole package")
+    if detailed:
+      flagHelp("--format:<json|html|all>", "docs output selection (default: all)")
+      flagHelp("--out:<dir>", "docs output directory (default: carnedocs)")
+      flagHelp("--entry:<file>", "document one file instead of the whole package")
     echo ""
     cmdHelp("ast <file>", "dump the JavaScript AST of <file> (JSON or binary .ast)")
-    flagHelp("--format:<json|bin>", "ast output selection (default: json)")
-    flagHelp("--out:<dir>", "ast output directory (default: alongside the input)")
+    if detailed:
+      flagHelp("--format:<json|bin>", "ast output selection (default: json)")
+      flagHelp("--out:<dir>", "ast output directory (default: alongside the input)")
     cmdHelp("addon <dir>", "scaffold a native addon project in <dir>")
     echo ""
     cmdHelp("bundle <entry>", "bundle JS/CSS (resolve imports, minify by default)")
-    flagHelp("--out:<file>", "bundle output file (default: stdout)")
-    flagHelp("--format:<fmt>", "es, cjs, iife, umd, amd or system (default: es)")
-    flagHelp("--name:<name>", "module name for iife and umd wrappers")
-    flagHelp("--minify:<bool>", "minify JS output (default: true)")
-    flagHelp("--mangle", "mangle JS identifiers, implies minify")
-    flagHelp("--sourcemap", "emit a source map next to output, es format only")
-    flagHelp("--preserve-comments", "keep comments")
-    flagHelp("--external:<a,b>", "leave these bare imports untouched")
-    flagHelp("--node-path:<dir>", "extra node_modules lookup dir")
+    if detailed:
+      flagHelp("--out:<file>", "bundle output file (default: stdout)")
+      flagHelp("--format:<fmt>", "es, cjs, iife, umd, amd or system (default: es)")
+      flagHelp("--name:<name>", "module name for iife and umd wrappers")
+      flagHelp("--minify:<bool>", "minify JS output (default: true)")
+      flagHelp("--mangle", "mangle JS identifiers, implies minify")
+      flagHelp("--sourcemap", "emit a source map next to output, es format only")
+      flagHelp("--preserve-comments", "keep comments")
+      flagHelp("--external:<a,b>", "leave these bare imports untouched")
+      flagHelp("--node-path:<dir>", "extra node_modules lookup dir")
+    if not detailed:
+      echo ""
+      echo grey("Run `carne gen --help` for full help, including all options.")
 
   proc runGen(args: seq[string]; format, outDir, entry: string;
       bundleName: string; bundleMinify, bundleMangle, bundleSourceMap,
@@ -607,7 +622,11 @@ when isMainModule:
       echo versionStr
       return 0
     if showHelp:
-      printHelp()
+      case command
+      of "pkg": printPkgHelp(detailed = true)
+      of "gen": printGenHelp(detailed = true)
+      of "std": printStdHelp()
+      else: printHelp(detailed = true)
       return 0
     if command == "":
       printHelp()
