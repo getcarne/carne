@@ -114,6 +114,7 @@ block extendVancodeForJs:
     of "Math_trunc": result = (cast[pointer](jitMathTrunc), skFloat)
     of "Math_abs": result = (cast[pointer](jitMathAbs), skFloat)
     of "Math_sqrt": result = (cast[pointer](jitMathSqrt), skFloat)
+    of "strCharCodeAt", "strcharcodeat": result = (cast[pointer](jitStrCharCodeAt), skInt)
 
   # `genTypeDef` only knows `nkObject`; class types are registered by
   # `genClassDef` itself (it also emits the runtime object), so this

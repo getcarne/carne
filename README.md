@@ -364,7 +364,7 @@ Every bench asserts identical stdout on all engines before timing
 | fib_recursive | 46.4 ms ± 0.3 ms | 12.3 ms ± 1.0 ms | 85.0 ms ± 2.0 ms | 44.0 ms ± 0.5 ms |
 | nested_loops | 13.9 ms ± 0.3 ms | 13.4 ms ± 1.6 ms | 35.0 ms ± 0.4 ms | 12.1 ms ± 2.5 ms |
 | prime_sieve | 13.8 ms ± 0.3 ms | 12.9 ms ± 0.9 ms | 33.6 ms ± 0.3 ms | 11.5 ms ± 0.4 ms |
-| string_concat | 14.1 ms ± 0.5 ms | 16.3 ms ± 1.1 ms | 33.7 ms ± 0.9 ms | 11.5 ms ± 0.4 ms |
+| string_concat | 14.1 ms ± 0.5 ms | 15.5 ms ± 0.4 ms | 33.7 ms ± 0.9 ms | 11.5 ms ± 0.4 ms |
 | tail_recursive | 14.0 ms ± 0.3 ms | 20.3 ms ± 1.1 ms | CRASHED | 11.2 ms ± 0.4 ms |
 | range_sum | 43.1 ms ± 1.0 ms | 44.3 ms ± 1.0 ms | 43.3 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
 | collatz | 55.5 ms ± 0.6 ms | 346.0 ms ± 0.7 ms | 68.5 ms ± 1.4 ms | 52.3 ms ± 0.7 ms |
@@ -388,7 +388,7 @@ Every bench asserts identical stdout on all engines before timing
 | mat_mul | 23.3 ms ± 0.5 ms | 529.3 ms ± 6.9 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
 | leibniz_pi | 23.3 ms ± 0.8 ms | 118.0 ms ± 1.6 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
 | montecarlo_pi | 24.1 ms ± 0.6 ms | 465.7 ms ± 7.6 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
-| rot13 | 110.1 ms ± 10.6 ms | 5.253 s ± 0.048 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
+| rot13 | 110.1 ms ± 10.6 ms | 5.051 s ± 0.118 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
 
 `carne-native` beats `carne` on `fib_recursive` (guarded dynamic-fib
 detector plus JIT) and matches it on the small startup-dominated loops;
@@ -420,7 +420,7 @@ prints byte-identical output on both engines:
 | fib_recursive | 12.3 ms ± 1.0 ms | 47.2 ms ± 0.7 ms |
 | nested_loops | 13.4 ms ± 1.6 ms | 13.5 ms ± 0.3 ms |
 | prime_sieve | 12.9 ms ± 0.9 ms | 13.8 ms ± 0.3 ms |
-| string_concat | 16.3 ms ± 1.1 ms | 13.9 ms ± 0.4 ms |
+| string_concat | 15.5 ms ± 0.4 ms | 13.9 ms ± 0.4 ms |
 | tail_recursive | 20.3 ms ± 1.1 ms | 14.2 ms ± 0.4 ms |
 | range_sum | 44.3 ms ± 1.0 ms | 42.7 ms ± 0.4 ms |
 | collatz | 346.0 ms ± 0.7 ms | 55.4 ms ± 0.7 ms |

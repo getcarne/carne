@@ -1636,6 +1636,31 @@ test "native jit: versioned float loop entry conversions":
   check runCodeEx(body & "cl(true);",
     engine = ekNative, jit = true).output == "0"
 
+test "native jit: charCodeAt intrinsic lane edges":
+  # Core intrinsic lane (jitStrCharCodeAt) mirrors the host impl:
+  # fractional index truncates, out-of-range is NaN, non-ASCII is
+  # rune-based. The long-loop sums cross the 16384-entry ring
+  # wrap: receiver tags must stay valid via lap compaction
+  # (strIdx calls classify rooting in the lap sims).
+  check runCodeEx("var s = \"abc\"; s.charCodeAt(1);",
+    engine = ekNative, jit = true).output == "98"
+  check runCodeEx("var s = \"abc\"; s.charCodeAt(1.9);",
+    engine = ekNative, jit = true).output == "98"
+  check runCodeEx("var s = \"abc\"; s.charCodeAt(9) !== s.charCodeAt(9);",
+    engine = ekNative, jit = true).output == "true"
+  check runCodeEx("var s = \"abc\"; s.charCodeAt(-1) !== s.charCodeAt(-1);",
+    engine = ekNative, jit = true).output == "true"
+  check runCodeEx("var u = \"aébc\"; u.charCodeAt(1);",
+    engine = ekNative, jit = true).output == "233"
+  check runCodeEx("var u = \"aébc\"; u.charCodeAt(1);",
+    engine = ekNative).output == "233"
+  let body = "function sum(s) { var a = 0; for (var i = 0; i < s.length; i++) a += s.charCodeAt(i); return a; }" &
+    "var s = \"\"; for (var w = 0; w < 400; w++) s += \"The quick brown fox jumps over the lazy dog 0123456789. \";"
+  check runCodeEx(body & "sum(s);",
+    engine = ekNative, jit = true).output == "1876800"
+  check runCodeEx(body & "var a = 0; for (var i = 0; i < s.length; i++) a += s.charCodeAt(i); a;",
+    engine = ekNative, jit = true).output == "1876800"
+
 test "native: preserving compound assigns keep static types":
   # `x += intExpr` with x int-typed preserves the int type across
   # laps, so the prescan does not decay it (decaying forced a

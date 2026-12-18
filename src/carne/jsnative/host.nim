@@ -1312,22 +1312,15 @@ let strCharAtImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
     return nil
 
 let strCharCodeAtImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
+  ## Delegates to the core semantics shared with the JIT intrinsic
+  ## bridge (`dynStrCharCodeAt`); nil receiver or missing argc
+  ## yields nil exactly like the previous inlined body.
   try:
-    if argc >= 1 and args[0] != nil and
-        args[0].typeId == tyString and
-        args[0].stringVal != nil and strMeta(args[0]).ascii:
-      let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
-      if i < 0 or i >= strByteLen(args[0]).int64:
-        return initValue(0.0/0.0)
-      return initValue(strByteAt(args[0], i.int).ord.int64)
-    let s = strRecv(args, argc)
-    let rs = s.toRunes()
-    let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
-    if i < 0 or i >= rs.len.int64:
-      return initValue(0.0/0.0)
-    result = initValue(rs[i].ord.int64)
+    if argc < 1 or args[0] == nil:
+      return nil
+    dynStrCharCodeAt(args[0], if argc >= 2: args[1] else: nil)
   except CatchableError:
-    return nil
+    nil
 
 let strEndsWithImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
   try:
