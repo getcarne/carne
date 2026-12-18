@@ -87,7 +87,7 @@ proc jsToDisplayString*(v: Value): string =
       $v.floatVal
   of tyString:
     if v.stringVal == nil: ""
-    else: v.stringVal[]
+    else: strFlat(v)
   of tyJsonStorage: ojson.toJson(v.jsonVal)
   else: $v
 
@@ -105,7 +105,7 @@ proc jsToNum(v: Value): float =
   of tyString:
     if v.stringVal == nil:
       return 0.0/0.0
-    let s = v.stringVal[].strip()
+    let s = strFlat(v).strip()
     if s.len == 0:
       return 0.0
     try: parseFloat(s)
@@ -120,7 +120,7 @@ proc jsTruthy(v: Value): bool =  ## JS truthiness: nil, false, 0, "", and NaN ar
   of tyBool: v.boolVal
   of tyInt: v.intVal != 0
   of tyFloat: v.floatVal != 0.0 and v.floatVal == v.floatVal
-  of tyString: v.stringVal != nil and v.stringVal[].len > 0
+  of tyString: strByteLen(v) > 0
   else: true
 
 proc jsPlusImpl(a, b: Value): Value =
@@ -168,11 +168,11 @@ proc optIdxRead(o, idx: Value): Value =
       return nil
     let meta = strMeta(o)
     if meta.ascii:
-      if n < o.stringVal[].len.int64:
-        return initValue($o.stringVal[][n.int])
+      if n < strByteLen(o).int64:
+        return initValue($strByteAt(o, n.int))
       return nil
     var pos = 0'i64
-    for r in o.stringVal[].runes():
+    for r in strFlat(o).runes():
       if pos == n:
         return initValue($r)
       inc pos
@@ -307,7 +307,7 @@ proc jsBuiltinInstanceof*(v: Value, name: string): bool =
           let nv = v.objectVal.fields[i].toValue()
           if nv != nil and nv.typeId == tyString and
               nv.stringVal != nil:
-            nm = nv.stringVal[]
+            nm = strFlat(nv)
     if not hasMsg or nm.len == 0:
       return false
     if name == "Error":
@@ -345,7 +345,7 @@ proc idxToArrayPos(idx: Value): tuple[ok: bool, n: int64] =
   of tyString:
     result = (false, 0)
     if idx.stringVal != nil:
-      let s = idx.stringVal[]
+      let s = strFlat(idx)
       if s.len > 0 and s.len <= 18:
         try:
           let n = parseBiggestInt(s)
@@ -373,7 +373,7 @@ proc idxToObjectKey(idx: Value): tuple[ok: bool, key: string] =
       result = (false, "")
   of tyString:
     if idx.stringVal == nil: result = (false, "")
-    else: result = (true, idx.stringVal[])
+    else: result = (true, strFlat(idx))
   else:
     result = (false, "")
 
@@ -404,8 +404,8 @@ proc jsAttachStack*(v: Value, trace: seq[VmTraceFrame]): bool =
           hasName = true
           let fv = v.objectVal.fields[i].toValue()
           if fv != nil and fv.typeId == tyString and
-              fv.stringVal != nil and fv.stringVal[].len > 0:
-            nm = fv.stringVal[]
+              strByteLen(fv) > 0:
+            nm = strFlat(fv)
     if not hasMsg or not hasName:
       return false
     discard optSetWrite(v, initValue("stack"),
@@ -437,7 +437,7 @@ proc jsValueToJson(v: Value): JsonNode =
     if v.stringVal == nil:
       result = ojson.newJString("")
     else:
-      result = %(v.stringVal[])
+      result = %(strFlat(v))
   of tyJsonStorage:
     if v.jsonVal == nil:
       result = ojson.newJNull()
@@ -594,7 +594,7 @@ proc sameValueZero(a, b: Value): bool =
     if a.stringVal == nil or b.stringVal == nil:
       a.stringVal == nil and b.stringVal == nil
     else:
-      a.stringVal[] == b.stringVal[]
+      strFlat(a) == strFlat(b)
   of tyNil: true
   else: cast[pointer](a) == cast[pointer](b)
 
@@ -990,7 +990,7 @@ let jsAtImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
         return nil
       return f[i].toValue()
     if v.typeId == tyString and v.stringVal != nil:
-      let rs = v.stringVal[].toRunes()
+      let rs = strFlat(v).toRunes()
       var i = toJsInt(args[1])
       if i < 0:
         i += rs.len.int64
@@ -1054,7 +1054,7 @@ let jsIndexOfImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
     if v.typeId == tyArrayObject and v.objectVal != nil:
       return initValue(arrFindIdx(args, argc, false))
     if v.typeId == tyString and v.stringVal != nil:
-      let rs = v.stringVal[].toRunes()
+      let rs = strFlat(v).toRunes()
       let w =
         if args[1] != nil: strOf(args[1]).toRunes()
         else: strOf(nil).toRunes()
@@ -1111,7 +1111,7 @@ let jsSliceImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
         result.objectVal.fields[i - lo] = f[i]
       return result
     if v.typeId == tyString and v.stringVal != nil:
-      let str = v.stringVal[]
+      let str = strFlat(v)
       let n = unicode.runeLen(str).int64
       let lo = if argc >= 2 and args[1] != nil: clampRel(toJsInt(args[1]), n) else: 0'i64
       let hi = if argGiven(args, argc, 2): clampRel(toJsInt(args[2]), n) else: n
@@ -1124,7 +1124,7 @@ let jsonParseImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
   var text = ""
   if argc >= 1 and args[0] != nil and args[0].typeId == tyString and
       args[0].stringVal != nil:
-    text = args[0].stringVal[]
+    text = strFlat(args[0])
   elif argc >= 1 and args[0] != nil:
     text = jsToDisplayString(args[0])
   try:
@@ -1207,7 +1207,7 @@ let objFromEntriesImpl*: ForeignProc = proc (args: StackView, argc: int): Value 
           e.objectVal.fields[1].toValue() else: nil
       elif e != nil and e.typeId == tyString and
           e.stringVal != nil:
-        let rs = e.stringVal[].toRunes()
+        let rs = strFlat(e).toRunes()
         kk = if rs.len > 0: initValue($rs[0]) else: nil
         vv = if rs.len > 1: initValue($rs[1]) else: nil
       else:
@@ -1250,7 +1250,7 @@ let objHasOwnImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
         return initValue(true)
       let (okN, n) = idxToArrayPos(args[1])
       return initValue(okN and n >= 0 and
-        n < o.stringVal[].runeLen().int64)
+        n < strRuneLen(o))
     if o.typeId == tyJsonStorage and o.jsonVal != nil:
       if key == "length" and o.jsonVal.kind == JArray:
         return initValue(true)
@@ -1299,9 +1299,9 @@ let strCharAtImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
         args[0].typeId == tyString and
         args[0].stringVal != nil and strMeta(args[0]).ascii:
       let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
-      if i < 0 or i >= args[0].stringVal[].len.int64:
+      if i < 0 or i >= strByteLen(args[0]).int64:
         return initValue("")
-      return initValue($args[0].stringVal[][i.int])
+      return initValue($strByteAt(args[0], i.int))
     let s = strRecv(args, argc)
     let rs = s.toRunes()
     let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
@@ -1317,9 +1317,9 @@ let strCharCodeAtImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
         args[0].typeId == tyString and
         args[0].stringVal != nil and strMeta(args[0]).ascii:
       let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
-      if i < 0 or i >= args[0].stringVal[].len.int64:
+      if i < 0 or i >= strByteLen(args[0]).int64:
         return initValue(0.0/0.0)
-      return initValue(args[0].stringVal[][i.int].ord.int64)
+      return initValue(strByteAt(args[0], i.int).ord.int64)
     let s = strRecv(args, argc)
     let rs = s.toRunes()
     let i = if argc >= 2: toJsInt(args[1]) else: 0'i64
@@ -1602,7 +1602,7 @@ proc registerJsBase*(script: Script, module: Module, argv: seq[string]) =
       try:
         if argc >= 1 and args[0] != nil and args[0].typeId == tyString and
             args[0].stringVal != nil:
-          echo args[0].stringVal[]
+          echo strFlat(args[0])
         else:
           echo jsToDisplayString(if argc >= 1: args[0] else: nil)
       except CatchableError:
@@ -1615,7 +1615,7 @@ proc registerJsBase*(script: Script, module: Module, argv: seq[string]) =
       try:
         if argc >= 1 and args[0] != nil and args[0].typeId == tyString and
             args[0].stringVal != nil:
-          stderr.writeLine(args[0].stringVal[])
+          stderr.writeLine(strFlat(args[0]))
         else:
           stderr.writeLine(jsToDisplayString(if argc >= 1: args[0] else: nil))
       except CatchableError:
@@ -1650,7 +1650,7 @@ proc registerJsBase*(script: Script, module: Module, argv: seq[string]) =
         if argc < 1 or args[0] == nil or args[0].typeId != tyString or
             args[0].stringVal == nil:
           return nil
-        let key = args[0].stringVal[]
+        let key = strFlat(args[0])
         if existsEnv(key):
           return initValue(getEnv(key))
         return nil
@@ -1951,7 +1951,7 @@ proc registerJsClasses*(script: Script, module: Module) =
             nv.stringVal == nil:
           raise newException(CatchableError,
             "cannot read method of null or undefined")
-        let nm = nv.stringVal[]
+        let nm = strFlat(nv)
         let own = classField(o, nm)
         if own != nil:
           if own.typeId == tyProc:
@@ -1996,7 +1996,7 @@ proc registerJsClasses*(script: Script, module: Module) =
             "cannot read static of null or undefined")
         if argc < 1 or not isClassMeta(args[0]):
           raise newException(CatchableError, "not a class")
-        let nm = args[1].stringVal[]
+        let nm = strFlat(args[1])
         var m = args[0]
         while isClassMeta(m):
           let f = classField(classField(m, "statics"), nm)
@@ -2027,7 +2027,7 @@ proc registerJsClasses*(script: Script, module: Module) =
           raise newException(CatchableError,
             "cannot read private member from an object whose class did not declare it")
         let key = "__priv" & $classField(args[1], "cid").intVal &
-          "_" & args[2].stringVal[]
+          "_" & strFlat(args[2])
         result = classField(args[0], key)
       except CatchableError as e:
         raise e
@@ -2049,7 +2049,7 @@ proc registerJsClasses*(script: Script, module: Module) =
           raise newException(CatchableError,
             "cannot write private member from an object whose class did not declare it")
         let key = "__priv" & $classField(args[1], "cid").intVal &
-          "_" & args[2].stringVal[]
+          "_" & strFlat(args[2])
         discard optSetWrite(args[0], initValue(key), args[3])
         result = args[3]
       except CatchableError as e:
@@ -2076,12 +2076,12 @@ proc registerJsClasses*(script: Script, module: Module) =
             var bname = ""
             if nmNode != nil and nmNode.typeId == tyString and
                 nmNode.stringVal != nil:
-              bname = nmNode.stringVal[]
+              bname = strFlat(nmNode)
             return initValue(jsBuiltinInstanceof(v, bname))
           return initValue(classChainHas(v, args[1]))
         if args[1].typeId != tyString or args[1].stringVal == nil:
           return initValue(false)
-        return initValue(jsBuiltinInstanceof(v, args[1].stringVal[]))
+        return initValue(jsBuiltinInstanceof(v, strFlat(args[1])))
       except CatchableError:
         return initValue(false)
   )
