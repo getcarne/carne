@@ -388,7 +388,7 @@ Every bench asserts identical stdout on all engines before timing
 | mat_mul | 23.3 ms ± 0.5 ms | 529.3 ms ± 6.9 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
 | leibniz_pi | 23.3 ms ± 0.8 ms | 118.0 ms ± 1.6 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
 | montecarlo_pi | 24.1 ms ± 0.6 ms | 465.7 ms ± 7.6 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
-| rot13 | 110.1 ms ± 10.6 ms | 5.051 s ± 0.118 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
+| rot13 | 110.1 ms ± 10.6 ms | 4.875 s ± 0.056 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
 
 `carne-native` beats `carne` on `fib_recursive` (guarded dynamic-fib
 detector plus JIT) and matches it on the small startup-dominated loops;

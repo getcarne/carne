@@ -1661,6 +1661,21 @@ test "native jit: charCodeAt intrinsic lane edges":
   check runCodeEx(body & "var a = 0; for (var i = 0; i < s.length; i++) a += s.charCodeAt(i); a;",
     engine = ekNative, jit = true).output == "1876800"
 
+test "native jit: string-add lane mixed-type fallbacks":
+  # The dopAdd string lane fires speculatively for ref-kind
+  # operands and falls back to the exact dynop semantics for
+  # non-strings: number/bool appends coerce via display strings.
+  check runCodeEx("var s = \"\"; for (var i = 0; i < 3; i++) s += i; s.length;",
+    engine = ekNative, jit = true).output == "3"
+  check runCodeEx("function f() { var s = \"a\"; for (var i = 0; i < 3; i++) s += i; return s.charCodeAt(2); } f();",
+    engine = ekNative, jit = true).output == "49"
+  check runCodeEx("function f() { var s = \"a\"; for (var i = 0; i < 3; i++) s += i; return s.charCodeAt(2); } f();",
+    engine = ekNative).output == "49"
+  check runCodeEx("var s = \"a\"; for (var i = 0; i < 2; i++) s += true; s.length;",
+    engine = ekNative, jit = true).output == "9"
+  check runCodeEx("var s = \"\"; var t = 0; for (var i = 0; i < 4; i++) { s += i; t += s.length; } t;",
+    engine = ekNative, jit = true).output == "10"
+
 test "native: preserving compound assigns keep static types":
   # `x += intExpr` with x int-typed preserves the int type across
   # laps, so the prescan does not decay it (decaying forced a
