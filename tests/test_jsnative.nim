@@ -1561,6 +1561,37 @@ test "native: diamond arm merge (method compile of if/else writes)":
   check runCodeEx(flipProg, engine = ekNative, jit = true).output ==
     "16,1,15.5,0.5"
 
+test "native: lap ring compaction keeps built strings exact":
+  # Rooted string intermediates used to accumulate in the JIT
+  # ring until wrap (a 100k-append loop peaked at gigabytes);
+  # back-edge lap compaction now releases each lap's temporaries
+  # in traces and method-compiled loops alike. Pins exactness
+  # for literal appends, variable concats, and a rot13 shape.
+  let litProg =
+    "function build(n) { var s = \"\";" &
+    " for (var i = 0; i < n; i++) s += \"x\"; return s; }" &
+    "var s = build(10000); \"\" + s.length + \",\" + s[0] + \",\" + s[9999];"
+  check runCodeEx(litProg, engine = ekNative).output == "10000,x,x"
+  check runCodeEx(litProg, engine = ekNative, jit = true).output ==
+    "10000,x,x"
+  let varProg =
+    "var t = \"ab\"; var u = \"\";" &
+    " for (var i = 0; i < 10000; i++) u = u + t;" &
+    " \"\" + u.length + \",\" + u[19998] + u[19999];"
+  check runCodeEx(varProg, engine = ekNative, jit = true).output ==
+    "20000,ab"
+  let rotProg =
+    "var lo = \"abcdefghijklmnopqrstuvwxyz\";" &
+    "function rot(s) { var out = \"\";" &
+    " for (var i = 0; i < s.length; i++) {" &
+    " var c = s.charCodeAt(i);" &
+    " if (c >= 97 && c <= 122) out += lo[(c - 97 + 13) % 26];" &
+    " else out += s[i]; } return out; }" &
+    "rot(\"hello, world\");"
+  check runCodeEx(rotProg, engine = ekNative).output == "uryyb, jbeyq"
+  check runCodeEx(rotProg, engine = ekNative, jit = true).output ==
+    "uryyb, jbeyq"
+
 test "native: static field slots with reshape decay":
   # Literal-shaped locals read/write through baked field slots;
   # reshaping reassignment decays the binding to dynamic reads.

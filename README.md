@@ -388,7 +388,7 @@ Every bench asserts identical stdout on all engines before timing
 | fib_recursive | 46.4 ms ± 0.3 ms | 11.4 ms ± 0.4 ms | 85.0 ms ± 2.0 ms | 44.0 ms ± 0.5 ms |
 | nested_loops | 13.9 ms ± 0.3 ms | 11.8 ms ± 0.3 ms | 35.0 ms ± 0.4 ms | 12.1 ms ± 2.5 ms |
 | prime_sieve | 13.8 ms ± 0.3 ms | 11.7 ms ± 0.4 ms | 33.6 ms ± 0.3 ms | 11.5 ms ± 0.4 ms |
-| string_concat | 14.1 ms ± 0.5 ms | 41.2 ms ± 0.5 ms | 33.7 ms ± 0.9 ms | 11.5 ms ± 0.4 ms |
+| string_concat | 14.1 ms ± 0.5 ms | 19.9 ms ± 0.5 ms | 33.7 ms ± 0.9 ms | 11.5 ms ± 0.4 ms |
 | tail_recursive | 14.0 ms ± 0.3 ms | 18.6 ms ± 0.7 ms | CRASHED | 11.2 ms ± 0.4 ms |
 | range_sum | 43.1 ms ± 1.0 ms | 43.7 ms ± 1.5 ms | 43.3 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
 | collatz | 55.5 ms ± 0.6 ms | 592.5 ms ± 4.3 ms | 68.5 ms ± 1.4 ms | 52.3 ms ± 0.7 ms |
@@ -412,13 +412,16 @@ Every bench asserts identical stdout on all engines before timing
 | mat_mul | 23.3 ms ± 0.5 ms | 457.2 ms ± 3.2 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
 | leibniz_pi | 23.3 ms ± 0.8 ms | 93.6 ms ± 0.8 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
 | montecarlo_pi | 24.1 ms ± 0.6 ms | 479.0 ms ± 21.7 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
-| rot13 | 110.1 ms ± 10.6 ms | 17.625 s ± 0.565 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
+| rot13 | 110.1 ms ± 10.6 ms | 9.477 s ± 0.014 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
 
 `carne-native` beats `carne` on `fib_recursive` (guarded dynamic-fib
 detector plus JIT) and matches it on the small startup-dominated loops;
-it trails elsewhere, widest on `rot13` (per-char method dispatch and
-quadratic string concat) and `collatz` (float-typed loop variable on
-guarded lanes). `montecarlo_pi` and `binary_search` now compile their
+it trails elsewhere, widest on `rot13` (quadratic flat-string copying
+per append; rope strings are the remaining lever) and `collatz`
+(float-typed loop variable on guarded lanes). Per-lap JIT ring
+compaction keeps string-building loops' memory flat (rot13 peaks at
+~10 MB; it previously retained every intermediate in the rooting
+ring). `montecarlo_pi` and `binary_search` now compile their
 helper loops (trace-inlined `xrand` with hoisted globals; method-
 compiled `bsearch`) but still trail JSC per-call costs. Node crashes
 `tail_recursive` (no proper
@@ -440,7 +443,7 @@ prints byte-identical output on both engines:
 | fib_recursive | 12.2 ms ± 1.4 ms | 47.2 ms ± 0.7 ms |
 | nested_loops | 11.9 ms ± 0.7 ms | 13.5 ms ± 0.3 ms |
 | prime_sieve | 11.6 ms ± 0.4 ms | 13.8 ms ± 0.3 ms |
-| string_concat | 41.1 ms ± 0.9 ms | 13.9 ms ± 0.4 ms |
+| string_concat | 19.9 ms ± 0.5 ms | 13.9 ms ± 0.4 ms |
 | tail_recursive | 18.6 ms ± 0.4 ms | 14.2 ms ± 0.4 ms |
 | range_sum | 42.6 ms ± 0.4 ms | 42.7 ms ± 0.4 ms |
 | collatz | 589.1 ms ± 5.0 ms | 55.4 ms ± 0.7 ms |
