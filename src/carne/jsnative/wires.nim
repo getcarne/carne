@@ -91,6 +91,30 @@ block extendVancodeForJs:
     of opcDynOp, opcPatOp, opcGetDyn, opcSetDyn:
       result = true
 
+  # Map Carne's legacy JS host spellings onto VanCode's generic
+  # intrinsic bridges (the core keeps only operator spellings).
+  # `jsAdd` uses jitFloatAdd (float-first lane semantics, as the
+  # old core list had it); Math_* are the classlib impl names.
+  extendCaseStmt "jitIntrinsicName":
+    case name
+    of "jsAdd", "jsadd": result = (cast[pointer](jitFloatAdd), skFloat)
+    of "jsSub", "jssub": result = (cast[pointer](jitArithSub), skFloat)
+    of "jsMul", "jsmul": result = (cast[pointer](jitArithMul), skFloat)
+    of "jsDiv", "jsdiv": result = (cast[pointer](jitArithDiv), skFloat)
+    of "jsMod", "jsmod": result = (cast[pointer](jitArithMod), skFloat)
+    of "jsLt", "jslt": result = (cast[pointer](jitCmpLt), skBool)
+    of "jsLe", "jsle": result = (cast[pointer](jitCmpLe), skBool)
+    of "jsGt", "jsgt": result = (cast[pointer](jitCmpGt), skBool)
+    of "jsGe", "jsge": result = (cast[pointer](jitCmpGe), skBool)
+    of "jsEq", "jseq": result = (cast[pointer](jitCmpEq), skBool)
+    of "jsNe", "jsne": result = (cast[pointer](jitCmpNe), skBool)
+    of "jsNeg", "jsneg": result = (cast[pointer](jitNegNum), skFloat)
+    of "Math_floor": result = (cast[pointer](jitMathFloor), skFloat)
+    of "Math_ceil": result = (cast[pointer](jitMathCeil), skFloat)
+    of "Math_trunc": result = (cast[pointer](jitMathTrunc), skFloat)
+    of "Math_abs": result = (cast[pointer](jitMathAbs), skFloat)
+    of "Math_sqrt": result = (cast[pointer](jitMathSqrt), skFloat)
+
   # `genTypeDef` only knows `nkObject`; class types are registered by
   # `genClassDef` itself (it also emits the runtime object), so this
   # anchor only needs the statement hook above.
