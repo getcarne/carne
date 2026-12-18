@@ -1519,6 +1519,19 @@ test "native: loop-carried type decay (no stale static int ops)":
     " return -1; } bs(2468);",
     engine = ekNative, jit = true).output == "1234"
 
+test "native: nil conditions do not crash (JumpFwdF nil guard)":
+  # dynGetProp misses push Nim-nil; jump-condition arms must treat
+  # a nil condition as false instead of dereferencing it.
+  check runCodeEx("var a = []; if (a[0]) 1; else 2;",
+    engine = ekNative).output == "2"
+  check runCodeEx("var a = []; var s = 0;" &
+    " for (var i = 0; i < 200; i++) { var t = a[i]; if (t) s++; } s;",
+    engine = ekNative, jit = true).output == "0"
+  check runCodeEx("function f(n) { var a = [];" &
+    " for (var i = 2; i * i <= n; i++) { if (a[i]) {" &
+    " for (var j = i * i; j <= n; j += i) a[j] = false; } } return 1; } f(30);",
+    engine = ekNative, jit = true).output == "1"
+
 test "native: static field slots with reshape decay":
   # Literal-shaped locals read/write through baked field slots;
   # reshaping reassignment decays the binding to dynamic reads.
