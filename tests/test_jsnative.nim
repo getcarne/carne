@@ -1612,6 +1612,30 @@ test "native: delete, spread fold, for-of guard via core patops":
   check runCodeEx("var n = 0; for (var x of [1, 2, 3]) n += x; n;",
     engine = ekNative, jit = true).output == "6"
 
+test "native jit: versioned float loop entry conversions":
+  # P2 loop versioning (vancode core): the collatzLen shape (dynop
+  # body, any-typed param) compiles a versioned float pass with a
+  # preheader entry conversion. Int, big-int (past int32), and
+  # integral-float entries convert per invocation; string and bool
+  # entries take the conversion/bail paths. All results exact.
+  let body = "function isEven(x) { return x - Math.floor(x / 2) * 2 === 0; }" &
+    "function cl(n) { let x = n, len = 0; while (x > 1) {" &
+    "x = isEven(x) ? x / 2 : x * 3 + 1; len++; } return len; }"
+  check runCodeEx(body & "cl(27);", engine = ekNative, jit = true).output == "111"
+  check runCodeEx(body & "cl(27);", engine = ekNative).output == "111"
+  check runCodeEx(body & "cl(1) + cl(2) + cl(27);",
+    engine = ekNative, jit = true).output == "112"
+  check runCodeEx(body & "cl(27.0) + cl(100000);",
+    engine = ekNative, jit = true).output == "239"
+  check runCodeEx(body & "cl(3000000000);",
+    engine = ekNative, jit = true).output == "223"
+  check runCodeEx(body & "cl(\"27\");",
+    engine = ekNative, jit = true).output == "111"
+  check runCodeEx(body & "cl(\"27\");",
+    engine = ekNative).output == "111"
+  check runCodeEx(body & "cl(true);",
+    engine = ekNative, jit = true).output == "0"
+
 test "native: preserving compound assigns keep static types":
   # `x += intExpr` with x int-typed preserves the int type across
   # laps, so the prescan does not decay it (decaying forced a
