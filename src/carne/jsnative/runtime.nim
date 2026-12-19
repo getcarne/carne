@@ -9,7 +9,7 @@
 # - `console.log`/`print` via `echo(toStr(...))`; output goes to stdout,
 #   inline completion is the last statement's display string ("" for nil);
 #   file runs discard it (`allowExprResult=false`, dfkup `runFile` parity)
-# - gradual typing ON (`-d:vancodeGradualTypes` + strictTypes=false) so
+# - gradual typing ON (`-d:features.vancode.gradualTypes` + strictTypes=false) so
 #   undeclared names degrade to `any` instead of hard compile errors.
 #   NOTE: caseSensitive stays OFF in Phase 0. VanCode `newProc`/`addProc`
 #   lowercases host names (`toStr` -> `tostr`) while case-sensitive
@@ -20,7 +20,7 @@
 import std/options
 import ./wires
 import pkg/vancode/interpreter/[ast, codegen, chunk, sym, value, vm]
-when defined(vancodeJitNim):
+when defined(features.vancode.jit):
   import pkg/vancode/interpreter/jit/jit
 import ../bridge
 import ./parser
@@ -64,12 +64,12 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
     # errors, never process crashes.
     raise newException(CarneError, e.msg)
   # JIT via dynasm (vancode): hot loops/traces and recursive-arithmetic
-  # procs compile to native code. Compiled in when `-d:vancodeJitNim`
+  # procs compile to native code. Compiled in when `-d:features.vancode.jit`
   # is set (see `src/carne.nims`); activated per-run by the `jit` flag
   # (the CLI always enables it; dfkup `exec` parity for the wiring).
   # Without either, this is plain interpretation.
   let jitOn =
-    when defined(vancodeJitNim):
+    when defined(features.vancode.jit):
       # Auto-guard: programs with loop shapes the trace JIT cannot take
       # (early `return` inside a loop) fall back to the exact interpreter,
       # flag or no flag.
@@ -100,7 +100,7 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
         discard jsAttachStack(v, vmInstance.lastTrace)
       except CatchableError:
         discard
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     if jitOn:
       installJit(vmInstance)
   # dfkup parity: warm the opcode cache, then run the guarded
@@ -110,7 +110,7 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
   # non-fib shapes). Our dynamic dispatch hides the static int opcodes,
   # so only the guarded dynamic detector can fire usefully here.
   vmInstance.prewarmScriptOps(script)
-  when defined(vancodeJitNim):
+  when defined(features.vancode.jit):
     if jitOn:
       detectRecursiveAndCompile(vmInstance, true)
       # Eager method compilation for looping procs: the call-count
@@ -119,19 +119,22 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
       # per call) nor for single-call procs, so hot helper loops
       # stayed interpreted. Fail-open per proc: a nil compile
       # keeps exact interpretation.
-      if vmInstance.jit.compileProcHook != nil:
-        for p in script.procs:
-          if p.kind == pkNative and p.chunk != nil and
-              p.jitForeign == nil:
-            try:
-              let co = vmInstance.getCachedOps(p.chunk)
-              if co != nil and opcJumpBack in co.opcodes:
-                let fn = vmInstance.jit.compileProcHook(
-                  cast[pointer](vmInstance), cast[pointer](p))
-                if fn != nil:
-                  p.jitForeign = fn
-            except Exception:
-              discard
+      when not defined(features.vancode.registerVm):
+        # Stack-only: the register frontend's detectRecursiveAndCompile
+        # already compiles every native proc whole-proc.
+        if vmInstance.jit.compileProcHook != nil:
+          for p in script.procs:
+            if p.kind == pkNative and p.chunk != nil and
+                p.jitForeign == nil:
+              try:
+                let co = vmInstance.getCachedOps(p.chunk)
+                if co != nil and opcJumpBack in co.opcodes:
+                  let fn = vmInstance.jit.compileProcHook(
+                    cast[pointer](vmInstance), cast[pointer](p))
+                  if fn != nil:
+                    p.jitForeign = fn
+              except Exception:
+                discard
   try:
     let res = vmInstance.interpret(script, mainChunk)
     return (nativeCompletionText(res), 0)

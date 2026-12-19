@@ -10,8 +10,9 @@
 --define:features.vancode.strictUndeclared
 --define:features.vancode.disableUFCS
 --define:features.vancode.discardAny
---define:vancodeGradualTypes
---define:vancodeJitNim
+--define:features.vancode.gradualTypes
+--define:features.vancode.jit
+--define:features.vancode.registerVm
 
 when defined(release):
   --passC:"-O3"

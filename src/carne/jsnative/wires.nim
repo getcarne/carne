@@ -33,8 +33,12 @@
 
 import pkg/voodoo/extensibles
 
-const
-  CodegenModule* = "vancode/interpreter/codegen.nim"
+when defined(features.vancode.registerVm):
+  const
+    CodegenModule* = "vancode/interpreter/register/codegen.nim"
+else:
+  const
+    CodegenModule* = "vancode/interpreter/stack/codegen.nim"
 
 block extendVancodeForJs:
   extendEnum NodeKind:
@@ -61,15 +65,47 @@ block extendVancodeForJs:
       # (method looked up at runtime, first-class functions).
       # Stack protocol matches the VM's `opcCallI`: the proc value sits
       # below its args (`procBase = len - argc - 1`), and the call drops
-      # the proc slot. The static type is unknowable (dynamic dispatch),
-      # so `any`, like the gradual indirect-call fallback in `genCall`.
+      # the proc slot. Register protocol matches `opcRCallI`: callee
+      # and args evaluate into registers, args compact into a
+      # contiguous block, the call writes the result register. The
+      # static type is unknowable (dynamic dispatch), so `any`, like
+      # the gradual indirect-call fallback in `genCall`.
       if node.len == 0:
         node.error("indirect call needs a callee")
-      discard gen.genExpr(node[0])
-      for i in 1 ..< node.len:
-        discard gen.genExpr(node[i])
-      gen.chunk.emit(opcCallI)
-      gen.chunk.emit((node.len - 1).uint8)
+      when defined(features.vancode.registerVm):
+        discard gen.genExpr(node[0])
+        let calReg = gen.exprReg
+        let calTemp = gen.exprKind == erkTemp
+        gen.clearExpr()
+        var callRegs: seq[int]
+        var callTemps: seq[bool]
+        for i in 1 ..< node.len:
+          discard gen.genExpr(node[i])
+          callRegs.add(gen.exprReg)
+          callTemps.add(gen.exprKind == erkTemp)
+          gen.clearExpr()
+        let argBase = gen.allocBlockTop(callRegs.len)
+        for i in 0 ..< callRegs.len:
+          gen.emitMove(argBase + i, callRegs[i])
+          if callTemps[i]:
+            gen.freeTemp(callRegs[i])
+        let dst = gen.allocTemp()
+        gen.chunk.emit(opcRCallI)
+        gen.chunk.emit(dst.uint16)
+        gen.chunk.emit(calReg.uint16)
+        gen.chunk.emit(argBase.uint16)
+        gen.chunk.emit(callRegs.len.uint8)
+        for i in 0 ..< callRegs.len:
+          gen.freeTemp(argBase + i)
+        if calTemp:
+          gen.freeTemp(calReg)
+        gen.setExpr(dst, erkTemp)
+      else:
+        discard gen.genExpr(node[0])
+        for i in 1 ..< node.len:
+          discard gen.genExpr(node[i])
+        gen.chunk.emit(opcCallI)
+        gen.chunk.emit((node.len - 1).uint8)
       result = gen.module.sym"any"
     of nkJsNew:
       result = gen.genJsNew(node)
@@ -86,10 +122,11 @@ block extendVancodeForJs:
   # Admit the core dynamic opcodes to the pure-Nim method compiler
   # (their arms live in VanCode, bridge-backed for GetDyn/SetDyn).
   # Other backends keep bailing on procs that contain them.
-  extendCaseStmt "vmJitNimAllowCase":
-    case oc
-    of opcDynOp, opcPatOp, opcGetDyn, opcSetDyn:
-      result = true
+  when not defined(features.vancode.registerVm):
+    extendCaseStmt "jitAllow":
+      case oc
+      of opcDynOp, opcPatOp, opcGetDyn, opcSetDyn:
+        result = true
 
   # Map Carne's legacy JS host spellings onto VanCode's generic
   # intrinsic bridges (the core keeps only operator spellings).
