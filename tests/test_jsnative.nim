@@ -1716,6 +1716,25 @@ test "native jit: getDyn inline string stage edges":
   check runCodeEx("var s = \"abcabc\"; var a = 0; for (var i = 0; i < s.length; i++) a += s[i].charCodeAt(0); a;",
     engine = ekNative, jit = true).output == "588"
 
+test "native jit: divCSE dynop reuse and direct float lanes":
+  # Collatz shape: an inlined leaf's dynop div is CSE'd into the
+  # caller's even-branch div, with direct float lanes under P2
+  # provenance. The write-between variant must not reuse (the range
+  # proof rejects the span), and fractional/negative leaf shapes
+  # stay exact. Native JIT matches the interpreter on all three.
+  let shape = """
+function f2(x) { return Math.floor(x / 2); }
+function steps(n) { let x = n, s = 0; while (x > 1) { x = f2(x) * 2 === x ? x / 2 : x * 3 + 1; s++; } return s; }
+function stepsW(n) { let x = n, s = 0; while (x > 1) { let e = f2(x) * 2 === x; x = x + 1; x = e ? x / 2 : x * 3 + 1; if (s > 200) x = 1; s++; } return s; }
+function hv(x) { let a = f2(x); return x / 2 + a; }
+var tot = 0, totw = 0, hs = 0;
+for (var i = 1; i <= 2000; i++) { tot += steps(i); totw += stepsW(i); }
+for (var i = -100; i < 100; i++) hs += hv(i + 0.5);
+tot + "," + totw + "," + hs;"""
+  check runCodeEx(shape, engine = ekNative, jit = true).output ==
+    "134100,403798,-100"
+  check runCodeEx(shape, engine = ekNative).output == "134100,403798,-100"
+
 test "native: preserving compound assigns keep static types":
   # `x += intExpr` with x int-typed preserves the int type across
   # laps, so the prescan does not decay it (decaying forced a

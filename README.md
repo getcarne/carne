@@ -367,7 +367,7 @@ Every bench asserts identical stdout on all engines before timing
 | string_concat | 14.1 ms ± 0.5 ms | 14.0 ms ± 0.7 ms | 33.7 ms ± 0.9 ms | 11.5 ms ± 0.4 ms |
 | tail_recursive | 14.0 ms ± 0.3 ms | 20.3 ms ± 1.1 ms | CRASHED | 11.2 ms ± 0.4 ms |
 | range_sum | 43.1 ms ± 1.0 ms | 44.3 ms ± 1.0 ms | 43.3 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
-| collatz | 55.5 ms ± 0.6 ms | 346.0 ms ± 0.7 ms | 68.5 ms ± 1.4 ms | 52.3 ms ± 0.7 ms |
+| collatz | 55.5 ms ± 0.6 ms | 264.4 ms ± 1.7 ms | 68.5 ms ± 1.4 ms | 52.3 ms ± 0.7 ms |
 | array_sum | 18.9 ms ± 0.8 ms | 123.5 ms ± 3.0 ms | 39.5 ms ± 0.5 ms | 16.3 ms ± 0.8 ms |
 | bubble_sort | 16.1 ms ± 0.3 ms | 215.4 ms ± 3.9 ms | 35.6 ms ± 0.5 ms | 14.3 ms ± 0.5 ms |
 | object_access | 15.9 ms ± 0.5 ms | 87.8 ms ± 3.6 ms | 36.2 ms ± 0.5 ms | 14.0 ms ± 0.5 ms |
@@ -423,7 +423,7 @@ prints byte-identical output on both engines:
 | string_concat | 14.0 ms ± 0.7 ms | 13.9 ms ± 0.4 ms |
 | tail_recursive | 20.3 ms ± 1.1 ms | 14.2 ms ± 0.4 ms |
 | range_sum | 44.3 ms ± 1.0 ms | 42.7 ms ± 0.4 ms |
-| collatz | 346.0 ms ± 0.7 ms | 55.4 ms ± 0.7 ms |
+| collatz | 264.4 ms ± 1.7 ms | 55.4 ms ± 0.7 ms |
 | array_sum | 123.5 ms ± 3.0 ms | 18.8 ms ± 0.4 ms |
 | bubble_sort | 215.4 ms ± 3.9 ms | 16.0 ms ± 0.3 ms |
 | object_access | 87.8 ms ± 3.6 ms | 15.8 ms ± 0.4 ms |
