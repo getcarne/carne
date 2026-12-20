@@ -381,11 +381,11 @@ Every bench asserts identical stdout on all engines before timing
 | quicksort | 13.9 ms ± 0.3 ms | 30.5 ms ± 0.6 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
 | insertion_sort | 15.4 ms ± 0.3 ms | 245.8 ms ± 3.3 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
 | binary_search | 19.7 ms ± 0.3 ms | 299.5 ms ± 9.0 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
-| sieve | 23.7 ms ± 0.4 ms | 207.1 ms ± 6.2 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
+| sieve | 23.7 ms ± 0.4 ms | 204.6 ms ± 1.7 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
 | gcd_loop | 17.3 ms ± 0.6 ms | 149.6 ms ± 6.1 ms | 36.5 ms ± 0.5 ms | 14.6 ms ± 0.3 ms |
 | graycode | 16.0 ms ± 0.3 ms | 57.8 ms ± 5.3 ms | 35.5 ms ± 0.5 ms | 13.4 ms ± 0.4 ms |
 | fnv1_hash | 21.4 ms ± 0.3 ms | 30.5 ms ± 0.6 ms | 37.0 ms ± 0.9 ms | 16.0 ms ± 1.1 ms |
-| mat_mul | 23.3 ms ± 0.5 ms | 357.2 ms ± 21.8 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
+| mat_mul | 23.3 ms ± 0.5 ms | 356.1 ms ± 0.8 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
 | leibniz_pi | 23.3 ms ± 0.8 ms | 104.4 ms ± 2.6 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
 | montecarlo_pi | 24.1 ms ± 0.6 ms | 336.8 ms ± 1.6 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
 | rot13 | 110.1 ms ± 10.6 ms | 3.104 s ± 0.068 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
