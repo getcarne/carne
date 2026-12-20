@@ -377,7 +377,7 @@ Every bench asserts identical stdout on all engines before timing
 | ackermann | 21.4 ms ± 0.4 ms | 108.3 ms ± 0.7 ms | 45.3 ms ± 0.6 ms | 18.3 ms ± 0.5 ms |
 | catalan | 20.9 ms ± 0.7 ms | 196.7 ms ± 1.3 ms | 42.3 ms ± 0.7 ms | 20.2 ms ± 0.4 ms |
 | hanoi_count | 27.5 ms ± 0.5 ms | 720.4 ms ± 1.2 ms | 56.6 ms ± 0.8 ms | 26.2 ms ± 0.5 ms |
-| eight_queens | 18.3 ms ± 0.3 ms | 205.7 ms ± 7.7 ms | 37.5 ms ± 0.5 ms | 16.1 ms ± 0.4 ms |
+| eight_queens | 18.3 ms ± 0.3 ms | 157.1 ms ± 2.5 ms | 37.5 ms ± 0.5 ms | 16.1 ms ± 0.4 ms |
 | quicksort | 13.9 ms ± 0.3 ms | 30.2 ms ± 0.5 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
 | insertion_sort | 15.4 ms ± 0.3 ms | 245.8 ms ± 3.3 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
 | binary_search | 19.7 ms ± 0.3 ms | 145.1 ms ± 2.6 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
