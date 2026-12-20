@@ -545,9 +545,30 @@ block extendVancodeForJs:
       let ctorSym = gen.funcLookup(base & "_ctor")
       if ctorSym == nil:
         node.error("base class constructor not found: " & baseName)
-      var argTypes: seq[Sym] = @[gen.genExpr(ast.newIdent("this"))]
-      for i in 1 ..< node.len:
-        argTypes.add(gen.genExpr(node[i]))
+      var argTypes: seq[Sym] = @[]
+      when defined(features.vancode.registerVm):
+        # Register callProc reads already-evaluated argument
+        # registers from pendingArgs (the stack backend reads its
+        # operand stack); capture each genExpr result register
+        # and clear it before evaluating the next argument,
+        # mirroring nkJsCallInd.
+        var callRegs: seq[int]
+        var callTemps: seq[bool]
+        argTypes.add(gen.genExpr(ast.newIdent("this")))
+        callRegs.add(gen.exprReg)
+        callTemps.add(gen.exprKind == erkTemp)
+        gen.clearExpr()
+        for i in 1 ..< node.len:
+          argTypes.add(gen.genExpr(node[i]))
+          callRegs.add(gen.exprReg)
+          callTemps.add(gen.exprKind == erkTemp)
+          gen.clearExpr()
+        gen.pendingArgs = callRegs
+        gen.pendingArgTemps = callTemps
+      else:
+        argTypes.add(gen.genExpr(ast.newIdent("this")))
+        for i in 1 ..< node.len:
+          argTypes.add(gen.genExpr(node[i]))
       result = gen.callProc(ctorSym, argTypes, node)
 
     proc genJsSuperMethod*(node: Node): Sym {.codegen.} =
@@ -561,7 +582,23 @@ block extendVancodeForJs:
       let mSym = gen.funcLookup(base & "_m_" & node[1].ident)
       if mSym == nil:
         node.error("base class method not found: " & node[1].ident)
-      var argTypes: seq[Sym] = @[gen.genExpr(ast.newIdent("this"))]
-      for i in 2 ..< node.len:
-        argTypes.add(gen.genExpr(node[i]))
+      var argTypes: seq[Sym] = @[]
+      when defined(features.vancode.registerVm):
+        var callRegs: seq[int]
+        var callTemps: seq[bool]
+        argTypes.add(gen.genExpr(ast.newIdent("this")))
+        callRegs.add(gen.exprReg)
+        callTemps.add(gen.exprKind == erkTemp)
+        gen.clearExpr()
+        for i in 2 ..< node.len:
+          argTypes.add(gen.genExpr(node[i]))
+          callRegs.add(gen.exprReg)
+          callTemps.add(gen.exprKind == erkTemp)
+          gen.clearExpr()
+        gen.pendingArgs = callRegs
+        gen.pendingArgTemps = callTemps
+      else:
+        argTypes.add(gen.genExpr(ast.newIdent("this")))
+        for i in 2 ..< node.len:
+          argTypes.add(gen.genExpr(node[i]))
       result = gen.callProc(mSym, argTypes, node)
