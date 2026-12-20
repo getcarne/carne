@@ -372,7 +372,7 @@ Every bench asserts identical stdout on all engines before timing
 | bubble_sort | 242.4 ms ± 2.9 ms | 16.0 ms ± 0.3 ms |
 | object_access | 85.3 ms ± 1.0 ms | 15.8 ms ± 0.4 ms |
 | float_math | 30.4 ms ± 0.4 ms | 17.4 ms ± 0.3 ms |
-| call_overhead | 23.9 ms ± 0.8 ms | 14.8 ms ± 0.3 ms |
+| call_overhead | 12.6 ms ± 0.9 ms | 14.8 ms ± 0.3 ms |
 | fizzbuzz_count | 670.2 ms ± 13.0 ms | 47.7 ms ± 0.4 ms |
 | ackermann | 21.4 ms ± 0.4 ms | 641.5 ms ± 41.9 ms | 45.3 ms ± 0.6 ms | 18.3 ms ± 0.5 ms |
 | catalan | 20.9 ms ± 0.7 ms | 475.7 ms ± 2.2 ms | 42.3 ms ± 0.7 ms | 20.2 ms ± 0.4 ms |
@@ -429,7 +429,7 @@ prints byte-identical output on both engines:
 | bubble_sort | 242.4 ms ± 2.9 ms | 16.0 ms ± 0.3 ms |
 | object_access | 85.3 ms ± 1.0 ms | 15.8 ms ± 0.4 ms |
 | float_math | 30.4 ms ± 0.4 ms | 17.4 ms ± 0.3 ms |
-| call_overhead | 23.9 ms ± 0.8 ms | 14.8 ms ± 0.3 ms |
+| call_overhead | 12.6 ms ± 0.9 ms | 14.8 ms ± 0.3 ms |
 | fizzbuzz_count | 670.2 ms ± 13.0 ms | 47.7 ms ± 0.4 ms |
 
 `fib_recursive` wins on the native side via a guarded iterative fast path;
