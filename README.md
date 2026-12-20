@@ -386,7 +386,7 @@ Every bench asserts identical stdout on all engines before timing
 | graycode | 16.0 ms ± 0.3 ms | 57.8 ms ± 5.3 ms | 35.5 ms ± 0.5 ms | 13.4 ms ± 0.4 ms |
 | fnv1_hash | 21.4 ms ± 0.3 ms | 30.2 ms ± 0.5 ms | 37.0 ms ± 0.9 ms | 16.0 ms ± 1.1 ms |
 | mat_mul | 23.3 ms ± 0.5 ms | 346.0 ms ± 2.0 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
-| leibniz_pi | 23.3 ms ± 0.8 ms | 104.4 ms ± 2.6 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
+| leibniz_pi | 23.3 ms ± 0.8 ms | 107.1 ms ± 2.1 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
 | montecarlo_pi | 24.1 ms ± 0.6 ms | 328.2 ms ± 1.7 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
 | rot13 | 110.1 ms ± 10.6 ms | 3.104 s ± 0.068 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
 
