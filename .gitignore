@@ -10,6 +10,7 @@ testresults/
 !/tests/fixtures/*.mo
 !/tests/fixtures/*.po
 !/tests/fixtures/*.pem
+!/tests/fuzz_native.js
 clue.lock
 bin/
 plans
