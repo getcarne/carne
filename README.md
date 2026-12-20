@@ -380,7 +380,7 @@ Every bench asserts identical stdout on all engines before timing
 | eight_queens | 18.3 ms ± 0.3 ms | 266.8 ms ± 4.5 ms | 37.5 ms ± 0.5 ms | 16.1 ms ± 0.4 ms |
 | quicksort | 13.9 ms ± 0.3 ms | 38.3 ms ± 0.5 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
 | insertion_sort | 15.4 ms ± 0.3 ms | 294.1 ms ± 9.9 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
-| binary_search | 19.7 ms ± 0.3 ms | 411.7 ms ± 4.0 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
+| binary_search | 19.7 ms ± 0.3 ms | 291.7 ms ± 4.1 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
 | sieve | 23.7 ms ± 0.4 ms | 236.5 ms ± 5.2 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
 | gcd_loop | 17.3 ms ± 0.6 ms | 119.8 ms ± 1.7 ms | 36.5 ms ± 0.5 ms | 14.6 ms ± 0.3 ms |
 | graycode | 16.0 ms ± 0.3 ms | 88.0 ms ± 2.1 ms | 35.5 ms ± 0.5 ms | 13.4 ms ± 0.4 ms |
