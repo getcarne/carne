@@ -381,7 +381,7 @@ Every bench asserts identical stdout on all engines before timing
 | quicksort | 13.9 ms ± 0.3 ms | 38.3 ms ± 0.5 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
 | insertion_sort | 15.4 ms ± 0.3 ms | 659.8 ms ± 4.3 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
 | binary_search | 19.7 ms ± 0.3 ms | 411.7 ms ± 4.0 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
-| sieve | 23.7 ms ± 0.4 ms | 515.0 ms ± 3.5 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
+| sieve | 23.7 ms ± 0.4 ms | 236.7 ms ± 9.7 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
 | gcd_loop | 17.3 ms ± 0.6 ms | 314.4 ms ± 1.8 ms | 36.5 ms ± 0.5 ms | 14.6 ms ± 0.3 ms |
 | graycode | 16.0 ms ± 0.3 ms | 88.0 ms ± 2.1 ms | 35.5 ms ± 0.5 ms | 13.4 ms ± 0.4 ms |
 | fnv1_hash | 21.4 ms ± 0.3 ms | 43.3 ms ± 1.2 ms | 37.0 ms ± 0.9 ms | 16.0 ms ± 1.1 ms |
