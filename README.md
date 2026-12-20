@@ -374,9 +374,9 @@ Every bench asserts identical stdout on all engines before timing
 | float_math | 26.4 ms ± 0.6 ms | 17.4 ms ± 0.3 ms |
 | call_overhead | 13.3 ms ± 0.7 ms | 14.8 ms ± 0.3 ms |
 | fizzbuzz_count | 121.4 ms ± 0.6 ms | 47.7 ms ± 0.4 ms |
-| ackermann | 21.4 ms ± 0.4 ms | 547.4 ms ± 2.2 ms | 45.3 ms ± 0.6 ms | 18.3 ms ± 0.5 ms |
-| catalan | 20.9 ms ± 0.7 ms | 242.4 ms ± 2.4 ms | 42.3 ms ± 0.7 ms | 20.2 ms ± 0.4 ms |
-| hanoi_count | 27.5 ms ± 0.5 ms | 971.1 ms ± 15.1 ms | 56.6 ms ± 0.8 ms | 26.2 ms ± 0.5 ms |
+| ackermann | 21.4 ms ± 0.4 ms | 541.7 ms ± 2.5 ms | 45.3 ms ± 0.6 ms | 18.3 ms ± 0.5 ms |
+| catalan | 20.9 ms ± 0.7 ms | 211.2 ms ± 3.1 ms | 42.3 ms ± 0.7 ms | 20.2 ms ± 0.4 ms |
+| hanoi_count | 27.5 ms ± 0.5 ms | 959.2 ms ± 9.8 ms | 56.6 ms ± 0.8 ms | 26.2 ms ± 0.5 ms |
 | eight_queens | 18.3 ms ± 0.3 ms | 243.7 ms ± 12.5 ms | 37.5 ms ± 0.5 ms | 16.1 ms ± 0.4 ms |
 | quicksort | 13.9 ms ± 0.3 ms | 31.3 ms ± 0.6 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
 | insertion_sort | 15.4 ms ± 0.3 ms | 245.8 ms ± 3.3 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
