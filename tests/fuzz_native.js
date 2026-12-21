@@ -274,9 +274,26 @@ console.log(t % 1000000007, a.length, a[0], a[a.length - 1]);
 `;
 }
 
+function nestedPhase(rng) {
+  const n = ri(rng, 30, 90);
+  const laps = ri(rng, 4, 9);
+  return HEADER + `
+var t = 0;
+for (var phase = 0; phase < 3; phase++) {
+  var a = [];
+  if (phase == 1) { for (var i = 0; i < ${n}; i++) a.push((i % 89) / 2); }
+  else { for (var i = 0; i < ${n}; i++) a.push(i % 89); }
+  for (var lap = 0; lap < ${laps}; lap++) {
+    for (var j = 0; j < a.length; j++) t += a[j];
+  }
+}
+pr(t);
+`;
+}
+
 const TEMPLATES = [arithLoop, typeFlip, arrayIndex, objectFields, stringLoop,
   controlFlow, recursion, closuresGlobals, mixedArray, nestedArray, dynStore,
-  stencilWalk, resizeRisk];
+  stencilWalk, resizeRisk, nestedPhase];
 
 // ---- runner ---------------------------------------------------------------
 
