@@ -291,9 +291,25 @@ pr(t);
 `;
 }
 
+function linkedList(rng) {
+  const n = ri(rng, 500, 4000);
+  return `
+var head = null;
+for (var i = 0; i < ${n}; i++) head = { v: i % 97, w: 0, next: head };
+var steps = 0;
+var t = 0;
+var cur = head;
+while (cur != null) { cur.w = cur.w + cur.v; t += cur.w; steps++; cur = cur.next; }
+var t2 = 0;
+cur = head;
+while (cur != null) { t2 += cur.w; cur = cur.next; }
+console.log(steps, t % 1000000007, t2 % 1000000007, head.v, head.w);
+`;
+}
+
 const TEMPLATES = [arithLoop, typeFlip, arrayIndex, objectFields, stringLoop,
   controlFlow, recursion, closuresGlobals, mixedArray, nestedArray, dynStore,
-  stencilWalk, resizeRisk, nestedPhase];
+  stencilWalk, resizeRisk, nestedPhase, linkedList];
 
 // ---- runner ---------------------------------------------------------------
 
