@@ -2401,6 +2401,8 @@ proc desugarBuiltinStatic(recv: Node, st: JsStatic, args: seq[Node],
       call = ast.newTree(nkCall, ast.newIdent(st.impl), args[0], args[1])
       for i in 2 ..< args.len:
         call = ast.newTree(nkCall, ast.newIdent(st.impl), call, args[i])
+  of skPack:
+    call = ast.newTree(nkCall, ast.newIdent(st.impl), arrLit(args))
   else:
     if st.impl == "objAssign":
       if args.len == 0:
@@ -2452,6 +2454,10 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     var sources: seq[Node] = @[]
     for i in 1 ..< args.len: sources.add(args[i])
     return ast.newTree(nkCall, callee, args[0], arrLit(sources))
+  if callee.kind == nkIdent and callee.ident == "strFromCharCode":
+    # `String.fromCharCode(...codes)`: pack the variadic codes
+    # into one array argument (skPack static).
+    return ast.newTree(nkCall, callee, arrLit(args))
   if callee.kind == nkIdent and callee.ident in ["Math_max", "Math_min"]:
     # variadic via left fold: max(a, b, c) -> max(max(a, b), c)
     if args.len == 0:

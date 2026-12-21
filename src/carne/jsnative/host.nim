@@ -1322,6 +1322,60 @@ let strCharCodeAtImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
   except CatchableError:
     nil
 
+proc toJsUint16(v: Value): int64 =
+  ## JS ToUint16: ToNumber, truncate toward zero
+  ## (ToIntegerOrInfinity), modulo 2^16. NaN and the
+  ## infinities map to 0.
+  let n = jsToNum(v)
+  if n != n or n == Inf or n == -Inf:
+    return 0
+  if n >= -9223372036854775808.0 and n < 9223372036854775808.0:
+    result = int64(n) mod 65536
+    if result < 0:
+      result += 65536
+  else:
+    result = int64(n - floor(n / 65536.0) * 65536.0)
+
+let strFromCharCodeImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
+  ## `String.fromCharCode(...codes)`: every argument goes through
+  ## JS ToUint16. A high+low surrogate pair combines into one
+  ## code point (Carne strings are code-point sequences, like
+  ## `charCodeAt`, indexing, and `length` here); a lone
+  ## surrogate has no UTF-8 representation and becomes U+FFFD.
+  ## The parser packs the variadic arguments into one array
+  ## argument (classlib `skPack`); a detached proc value called
+  ## directly reaches here truncated to the registered arity
+  ## (one raw argument), like other packed rows.
+  try:
+    var codes: seq[Value] = @[]
+    if argc >= 1 and args[0] != nil and
+        args[0].typeId == tyArrayObject and
+        args[0].objectVal != nil:
+      for i in 0 ..< args[0].objectVal.fields.len:
+        codes.add(args[0].objectVal.fields[i].toValue())
+    else:
+      for i in 0 ..< argc:
+        codes.add(args[i])
+    var buf = ""
+    var i = 0
+    while i < codes.len:
+      let u = toJsUint16(codes[i])
+      var cp = u
+      inc i
+      if u in 0xD800'i64 .. 0xDBFF'i64:
+        cp = 0xFFFD
+        if i < codes.len:
+          let v = toJsUint16(codes[i])
+          if v in 0xDC00'i64 .. 0xDFFF'i64:
+            cp = 0x10000 + ((u - 0xD800) shl 10) + (v - 0xDC00)
+            inc i
+      elif u in 0xDC00'i64 .. 0xDFFF'i64:
+        cp = 0xFFFD
+      buf.add($Rune(cp))
+    result = initValue(buf)
+  except CatchableError:
+    result = initValue("")
+
 let strEndsWithImpl*: ForeignProc = proc (args: StackView, argc: int): Value =
   try:
     let s = strRecv(args, argc).toRunes()
@@ -1553,6 +1607,7 @@ proc builtinImpl*(name: string): ForeignProc =
   of "objValues": objValuesImpl
   of "strCharAt": strCharAtImpl
   of "strCharCodeAt": strCharCodeAtImpl
+  of "strFromCharCode": strFromCharCodeImpl
   of "strEndsWith": strEndsWithImpl
   of "strLower": strLowerImpl
   of "strPadEnd": strPadEndImpl

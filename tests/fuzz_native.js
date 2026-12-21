@@ -345,9 +345,27 @@ console.log(s.charCodeAt(0) - 65, s.charCodeAt(3) - 48);
 `;
 }
 
+function fromCharCode(rng) {
+  const n = ri(rng, 200, 2000);
+  return `
+var s = "";
+var acc = 0;
+for (var i = 0; i < ${n}; i++) {
+  var cp = (i * 37 + 65) % 60000;
+  if (cp >= 55296 && cp < 57344) cp += 2048;
+  s += String.fromCharCode(cp);
+  acc += s.charCodeAt(s.length - 1);
+}
+console.log(acc % 1000000007, s.length);
+console.log(String.fromCharCode(65.9, -1, 233).charCodeAt(2));
+console.log(String.fromCharCode(0).length, String.fromCharCode().length);
+`;
+}
+
 const TEMPLATES = [arithLoop, typeFlip, arrayIndex, objectFields, stringLoop,
   controlFlow, recursion, closuresGlobals, mixedArray, nestedArray, dynStore,
-  stencilWalk, resizeRisk, nestedPhase, linkedList, charBranch, charCodeAtOob];
+  stencilWalk, resizeRisk, nestedPhase, linkedList, charBranch, charCodeAtOob,
+  fromCharCode];
 
 // ---- runner ---------------------------------------------------------------
 

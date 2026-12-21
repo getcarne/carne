@@ -67,6 +67,8 @@ type
     skCall    ## plain host call, exact arity, no receiver
     skFold    ## variadic left fold (`Math.max`/`Math.min`)
     skConst   ## float literal (`Math.PI`, `Math.E`)
+    skPack    ## variadic, args packed into one array argument
+              ## (`String.fromCharCode`, like `Object.assign` sources)
 
   JsStatic* = tuple
     jsName, impl: string
@@ -252,6 +254,11 @@ const
       constVal: 0.0, ret: retBool),
   ]
 
+  JsStringStatics*: seq[JsStatic] = @[
+    (jsName: "fromCharCode", impl: "strFromCharCode", params: @["codes"], retTy: ttyString, arity: 1,
+      kind: skPack, constVal: 0.0, ret: retString),
+  ]
+
   JsJsonStatics*: seq[JsStatic] = @[
     (jsName: "parse", impl: "jsonParse", params: @["s"], retTy: ttyJson, arity: 1, kind: skCall,
       constVal: 0.0, ret: retUnknown),
@@ -263,7 +270,7 @@ const
     (name: "Object", statics: JsObjectStatics, members: @[]),
     (name: "Array", statics: JsArrayStatics,
       members: JsArrayMembers),
-    (name: "String", statics: @[], members: JsStringMembers),
+    (name: "String", statics: JsStringStatics, members: JsStringMembers),
     (name: "Math", statics: JsMathStatics, members: @[]),
     (name: "JSON", statics: JsJsonStatics, members: @[]),
   ]
@@ -501,6 +508,11 @@ proc validateRegistry*() =
           raise newException(CatchableError,
             "classlib: static params/arity mismatch: " & c.name & "." &
             s.jsName)
+      of skPack:
+        if s.arity != 1 or s.params.len != 1:
+          raise newException(CatchableError,
+            "classlib: pack static needs one array param: " & c.name &
+            "." & s.jsName)
       if s.kind != skConst and s.impl.len == 0:
         raise newException(CatchableError,
           "classlib: static without impl: " & c.name & "." & s.jsName)

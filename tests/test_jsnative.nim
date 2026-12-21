@@ -797,6 +797,27 @@ test "native: Math":
   check runCodeEx("Math.sin(0);", engine = ekNative).output == "0"
   check runCodeEx("Math.log(Math.E) > 0;", engine = ekNative).output == "true"
 
+test "native: String.fromCharCode":
+  check runCodeEx("String.fromCharCode(65);", engine = ekNative).output == "A"
+  check runCodeEx("String.fromCharCode(97, 98, 99);", engine = ekNative).output == "abc"
+  check runCodeEx("String.fromCharCode().length;", engine = ekNative).output == "0"
+  check runCodeEx("String.fromCharCode(233);", engine = ekNative).output == "é"
+  check runCodeEx("String.fromCharCode(0).charCodeAt(0);", engine = ekNative).output == "0"
+  check runCodeEx("String.fromCharCode(65.9);", engine = ekNative).output == "A"
+  check runCodeEx("String.fromCharCode(-1).charCodeAt(0);", engine = ekNative).output == "65535"
+  check runCodeEx("String.fromCharCode(70000).charCodeAt(0);", engine = ekNative).output == "4464"
+  check runCodeEx("String.fromCharCode(0/0).charCodeAt(0);", engine = ekNative).output == "0"
+  check runCodeEx("String.fromCharCode(1/0).charCodeAt(0);", engine = ekNative).output == "0"
+  # A surrogate pair combines into one code point, like every
+  # other string op here (charCodeAt/length are code-point based).
+  check runCodeEx("String.fromCharCode(55357, 56832).charCodeAt(0);", engine = ekNative).output == "128512"
+  check runCodeEx("String.fromCharCode(55357, 56832).length;", engine = ekNative).output == "1"
+  check runCodeEx("String.fromCharCode(55296).charCodeAt(0);", engine = ekNative).output == "65533"
+  check runCodeEx("let s = ''; for (let i = 0; i < 5; i++) s += String.fromCharCode(65 + i); s;",
+    engine = ekNative).output == "ABCDE"
+  check runCodeEx("let S = String; S.fromCharCode(66, 67);", engine = ekNative).output == "BC"
+  check runCodeEx("typeof String.fromCharCode;", engine = ekNative).output == "function"
+
 test "native: JSON":
   # a bare parsed value is the completion value (JSON text form)
   check runCodeEx("""JSON.parse('{"a": 1}');""", engine = ekNative).output == """{"a":1}"""
