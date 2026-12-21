@@ -28,6 +28,8 @@ import pkg/vancode/interpreter/stdlib/syslib
 import pkg/vancode/interpreter/jit/[jit_values, compiler_bridge]
 import ./host
 import ./classlib
+import ./loader
+import ./nativestd
 
 proc regBuiltin(script: Script, module: Module, seen: var seq[string],
     implName: string, params: openArray[string], ret: TypeKind) =
@@ -54,11 +56,18 @@ proc registerJsBuiltins*(script: Script, module: Module) =
       regBuiltin(script, module, done, m.impl, m.params, m.retTy)
 
 proc loadLibrary*(script: Script, sourceURL: string,
-    argv: seq[string] = @[]): Module =
+    argv: seq[string] = @[], reqState: NativeRequireState = nil): Module =
   ## Create and initialize the `jsnative` module (tim `loadLibrary`
   ## shape). `sourceURL` names the entry script; `argv` is captured
-  ## per run for `process.argv`. Raises `CatchableError` when the
-  ## class table names an impl the module does not register.
+  ## per run for `process.argv`. `reqState` is the per-run require
+  ## state (created here when nil); the runtime passes its own so it
+  ## can attach the VM before interpret. Native std registrars run
+  ## before `registerJsRequire` snapshots the host surface.
+  ## Raises `CatchableError` when the class table names an impl the
+  ## module does not register.
+  let state = if reqState != nil: reqState
+    else: newNativeRequireState("", argv)
+  state.argv = argv
   result = newModule("jsnative", some(sourceURL))
   result.initSystemTypes()
   script.initSystemOps(result)
@@ -69,6 +78,8 @@ proc loadLibrary*(script: Script, sourceURL: string,
   registerJsBuiltins(script, result)
   registerJsClasses(script, result)
   registerBuiltinClassObjects(script, result)
+  registerNativeStd(script, result, state)
+  registerJsRequire(script, result, state)
   validateRegistry()
   for impl in hostImplNames():
     # Registration keys are `lowerName`d by `newProc`, so the check

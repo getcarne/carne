@@ -5,7 +5,11 @@
 # Raises `bridge.CarneError` on parse/compile/runtime failure.
 #
 # Phase 0 limits (experimental):
-# - sync only, no `require`, no `std/*`, no timers, no top-level await
+# - sync only, no timers, no top-level await
+# - `require` is a libsystem foreign function (jsnative/loader):
+#   relative + pkg JS files, the JS std store, and the native std
+#   subset in jsnative/nativestd all load; async std modules and
+#   .addon binaries fail with clear errors
 # - `console.log`/`print` via `echo(toStr(...))`; output goes to stdout,
 #   inline completion is the last statement's display string ("" for nil);
 #   file runs discard it (`allowExprResult=false`, dfkup `runFile` parity)
@@ -18,6 +22,7 @@
 #   the flag (then re-enable for true JS `Foo` vs `foo` semantics).
 
 import std/options
+import std/os
 import ./wires
 import pkg/vancode/interpreter/[ast, codegen, chunk, sym, value, vm]
 when defined(features.vancode.jit):
@@ -26,6 +31,7 @@ import ../bridge
 import ./parser
 import ./host
 import ./libsystem
+import ./loader
 
 proc nativeCompletionText*(v: Value): string =
   ## JS-style completion text: "" for nil (matches the JSC engine, whose
@@ -49,7 +55,8 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
   var
     mainChunk = newChunk(sourceURL)
     script = newScript(mainChunk)
-    module = loadLibrary(script, sourceURL, argv)
+    reqState = newNativeRequireState(baseDir, argv)
+    module = loadLibrary(script, sourceURL, argv, reqState)
   var gen = initCompiler(script, module, mainChunk, nil, nil)
   when compiles(gen.withStrictTypes(false)):
     discard gen.withStrictTypes(false)
@@ -135,13 +142,19 @@ proc runNativeCodeEx*(code: string, sourceURL = "script.js",
                     p.jitForeign = fn
               except Exception:
                 discard
+  # Attach the VM for reentrant module loading (libsystem require
+  # interprets wrapper chunks on this VM); cleared on every exit path.
+  reqState.vm = vmInstance
   try:
     let res = vmInstance.interpret(script, mainChunk)
+    reqState.vm = nil
     return (nativeCompletionText(res), 0)
   except NativeExit as e:
     # process.exit(code): a clean run termination, not an error.
+    reqState.vm = nil
     return ("", e.code)
   except Exception as e:
+    reqState.vm = nil
     # Exception (not just CatchableError): VM defects (e.g. a FieldDefect
     # from a dynamic-shape gap) become runtime errors, never process
     # crashes. Each run uses a fresh VM, so nothing is reused after abort.
@@ -159,5 +172,5 @@ proc runNativeFileEx*(path: string,
   # File runs discard completions (dfkup `runFile` parity + JSC parity:
   # `carne run` only prints console output, never the trailing value).
   runNativeCodeEx(code, sourceURL = path, argv = argv,
-    baseDir = path, allowExprResult = false, jit = jit,
-    stackTrace = stackTrace)
+    baseDir = path.absolutePath.parentDir(), allowExprResult = false,
+    jit = jit, stackTrace = stackTrace)

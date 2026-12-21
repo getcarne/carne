@@ -283,6 +283,34 @@ test "native: unsupported constructs raise CarneError":
     expect CarneError:
       discard runCodeEx(src, engine = ekNative)
 
+test "native: function expressions as values":
+  # Hoisted named procs stored like method shorthand values: object
+  # fields, assignments, returns and call arguments all round-trip
+  # (the CommonJS export shapes). Extracted-to-local calls from array
+  # elements do not (unbound extraction caveat) and stay unpinned.
+  check runCodeEx("""let o = {greet: function (name) { return "hi " + name; }}; o.greet("ada");""",
+    engine = ekNative).output == "hi ada"
+  check runCodeEx("""let o = {greet: function (name) { return "hi " + name; }}; typeof o.greet;""",
+    engine = ekNative).output == "function"
+  check runCodeEx("""let p = {}; p.f = function (x) { return x * 2; }; p.f(21);""",
+    engine = ekNative).output == "42"
+  check runCodeEx("""let module = {}; module.exports = function () { return 7; }; module.exports();""",
+    engine = ekNative).output == "7"
+  check runCodeEx("""(function (x) { return x + 1; })(1);""",
+    engine = ekNative).output == "2"
+  check runCodeEx("""let q = {fact: function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); }}; q.fact(5);""",
+    engine = ekNative).output == "120"
+  check runCodeEx("""function mk() { return function () { return 9; }; } let g = mk(); g();""",
+    engine = ekNative).output == "9"
+  check runCodeEx("""function apply(f, x) { return f(x); } apply(function (v) { return v * 3; }, 5);""",
+    engine = ekNative).output == "15"
+  check runCodeEx("""let a = [function (x) { return x + 1; }]; typeof a[0];""",
+    engine = ekNative).output == "function"
+  check runCodeEx("""let o = {greet: function (name) { return "hi " + name; }}; o.greet("ada");""",
+    engine = ekNative, jit = true).output == "hi ada"
+  check runCodeEx("""function apply(f, x) { return f(x); } apply(function (v) { return v * 3; }, 5);""",
+    engine = ekNative, jit = true).output == "15"
+
 test "native: try/catch/finally":
   check runCodeEx("let r = \"t\"; try { r += \"1\"; } catch (e) { r += \"c\"; } r;",
     engine = ekNative).output == "t1"

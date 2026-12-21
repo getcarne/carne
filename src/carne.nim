@@ -21,15 +21,33 @@ when isMainModule:
   import ./carne/pkg/loader
   import ./carne/pkg/stdsync
   import ./carne/pkg/build
+  import ./carne/jsnative/loader
   import ./carne/gen/docs as gendocs
   import ./carne/gen/ast as genast
   import ./carne/gen/addon as genaddon
   import ./carne/gen/bundle as genbundle
 
+  proc initNativePkgHook() =
+    ## Wires native `require("pkg/...")` resolution over the shared
+    ## pkg store (same resolveInstalledPath + resolvePkgImport pair
+    ## pkg/loader uses on the JSC side). Once-only, like the JSC hook.
+    if nativePkgHook != nil:
+      return
+    var cfg: DatpkgrConfig = nil
+    nativePkgHook = proc(name, ver, rest: string): string {.closure.} =
+      if cfg == nil:
+        cfg = newCarnePkgConfig(ensureSource = false)
+      let root = cfg.resolveInstalledPath(name, ver)
+      if root.len == 0 or not dirExists(root):
+        return ""
+      let sub = if rest.len > 0: "/" & rest else: ""
+      result = cfg.resolvePkgImport("pkg/" & name & sub, ver).get("")
+
   proc runScriptFile(filePath: string; extraArgs: seq[string];
       engine: EngineKind = ekJsc; jit = false; stackTrace = false): int =
     ## Execute JS from a file
     if engine == ekNative:
+      initNativePkgHook()
       try:
         let res = runFileEx(filePath, extraArgs, engine, jit = jit,
           stackTrace = stackTrace)

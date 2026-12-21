@@ -106,9 +106,11 @@
 # `import/export`, generators/`yield`, `await`,
 # getters/setters, generator methods,
 # tagged templates, regex literals (a `/` starts division).
-# First-class proc values (callbacks as arguments, `a?.b()`
-# optional method calls, unbound method extraction) are unsupported:
-# extracted method values do not round-trip through the VM yet.
+# First-class proc values from function expressions round-trip
+# through storage and dynamic dispatch; unbound method extraction
+# still does not round-trip (call on the receiver), callback-taking
+# builtin methods stay rejected, and `a?.b()` optional method calls
+# are unsupported.
 # Known desugar caveats (documented in plans/js-native-vancode.md):
 # arrows do not close over locals, `??`/`?.`/dynamic-key-rest evaluate
 # a side-effectful LHS twice, member compound assignment evaluates the
@@ -118,9 +120,10 @@
 # (JS: the right-hand value), bare patterns only assign to existing
 # bindings (undeclared names stay block-local, like all bare
 # block-level assignments), `for await` desugars to sync, regex
-# literals lex as division. Method calls (builtin or dynamic) and
-# `super` evaluate a side-effectful receiver twice (documented caveat,
-# same class as `??`); `new` on an undeclared name degrades silently
+# literals lex as division. Dynamic method calls bind the receiver
+# to a temp (evaluated once); builtin desugars may re-evaluate it
+# per step (multi-push/fold shapes), as does `super`; `new` on an
+# undeclared name degrades silently
 # (gradual `any`, like any undeclared call); extracted method values
 # do not round-trip (call them on the receiver).
 
@@ -163,6 +166,10 @@ type
     jtArray
       ## Statically an array value (literal or array-preserving flow).
       ## Used for loop length-hoisting (length stability reasoning).
+    jtRequire
+      ## Bound directly from a `require(...)` call: method calls on it
+      ## dispatch dynamically so own fields win over builtin namesakes
+      ## (`ns.parse(...)` is not JSON.parse).
 
   TryRegion = tuple
     ## One enclosing `try` for abrupt-exit wrapping: the region node
@@ -631,6 +638,7 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil): Node
 proc parseClassDecl(p: var Parser): Node
 proc parseArrow(p: var Parser, nameOpt: Node): Node
 proc parseArrowValue(p: var Parser): Node
+proc parseFunctionExpr(p: var Parser): Node
 proc isArrowAhead(p: var Parser): bool
 proc isArrowParenAheadFrom(p: var Parser): bool
 proc flushHoists(p: var Parser): seq[Node]
@@ -1119,6 +1127,11 @@ proc lookupTy(p: Parser, name: string): JsTy =
   ## Static type of a local (`jtUnknown` for undeclared names, which
   ## degrade to `any` in gradual mode).
   p.tyEnv.getOrDefault(name, jtUnknown)
+
+proc isRequireCall(n: Node): bool =
+  ## `require(...)` plain-name call shape (initializer/assignment RHS).
+  n.kind == nkCall and n.len >= 1 and n[0].kind == nkIdent and
+    n[0].ident == "require"
 
 # Loop-carried type decay: a condition is parsed (and its static
 # int/float infix choices baked) before the body assigns anything,
@@ -2021,6 +2034,8 @@ proc parsePrimary(p: var Parser): Node =
     raise err(t, "'instanceof' needs a left-hand value " &
       "(like `x instanceof Array`) in the native engine (run without " &
       "--native to use JavaScriptCore)")
+  of tkFunction:
+    result = p.parseFunctionExpr()
   of tkPunct:
     if t.s == "(":
       if p.isArrowParenAheadFrom():
@@ -2272,14 +2287,29 @@ proc parsePrimary(p: var Parser): Node =
   else:
     raise err(t, "unexpected '" & t.s & "'")
 
+var dispatchSeq = 0
+  ## Monotonic temp suffix for jsDispatch receiver bindings.
+  ## Parsing is single-threaded per run, so a module counter is
+  ## hygienic enough (names only need uniqueness within one script).
+
 proc jsDispatch(recv, key: Node, args: seq[Node]): Node =
   ## Dynamic method call: indirect through the runtime method lookup
-  ## (own proc-valued fields, class chain, class statics). The receiver
-  ## evaluates twice (documented caveat, same class as `??`).
-  result = ast.newTree(nkJsCallInd,
-    ast.newTree(nkCall, ast.newIdent("jsGetMethod"), recv, key))
-  result.add(recv)
-  for a in args: result.add(a)
+  ## (own proc-valued fields, class chain, class statics, builtin
+  ## prototype fallback). The receiver binds to a temp first (the
+  ## cmp-idiom tuple shape), so it evaluates exactly once even for
+  ## side-effectful receivers (`a.splice(1, 2).join(...)`).
+  inc dispatchSeq
+  let tmp = "__recv" & $dispatchSeq
+  var tup = ast.newTree(nkTuple)
+  tup.add(ast.newTree(nkInfix, ast.newIdent("="),
+    ast.newIdent(tmp), recv))
+  var call = ast.newTree(nkJsCallInd,
+    ast.newTree(nkCall, ast.newIdent("jsGetMethod"),
+      ast.newIdent(tmp), key))
+  call.add(ast.newIdent(tmp))
+  for a in args: call.add(a)
+  tup.add(call)
+  result = tup
 
 proc desugarBuiltinMethod(obj: Node, m: string, args: seq[Node],
     at: Tok): tuple[found: bool, node: Node] =
@@ -2632,17 +2662,33 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           let at = Tok(kind: tkIdent, s: mname, ln: t.ln,
             col: t.col)
           let skey = ast.newStringLit(mname)
-          let (found, bm) = desugarBuiltinMethod(recv, mname,
-            args, at)
-          if found:
-            result = bm
-          else:
-            let (sfound, sst) =
-              classlib.findBuiltinStatic(mname)
-            if sfound and sst.kind != classlib.skConst:
-              result = desugarBuiltinStatic(recv, sst, args, at)
+          # Builtin desugars (exact arg packing, JIT intrinsic lanes)
+          # for statically-known array/string receivers and for
+          # plain ident/bracket receivers not bound from require();
+          # require results and call/dot receivers dispatch
+          # dynamically so own fields win over builtin namesakes
+          # (`ns.parse(...)` is not JSON.parse). Unknown-typed
+          # array/string receivers still reach builtin rows through
+          # jsGetMethod's runtime fallback on the dispatch path.
+          let rty = p.inferTy(recv)
+          if rty in {jtArray, jtString} or
+              (recv.kind in {nkIdent, nkBracket} and rty != jtRequire):
+            let (found, bm) = desugarBuiltinMethod(recv, mname,
+              args, at)
+            if found:
+              result = bm
+            elif recv.kind == nkIdent:
+              # Builtin static via an alias (`let M = Math; M.max(..)`
+              # folds/packs like the literal path).
+              let (sfound, sst) = classlib.findBuiltinStatic(mname)
+              if sfound and sst.kind != classlib.skConst:
+                result = desugarBuiltinStatic(recv, sst, args, at)
+              else:
+                result = jsDispatch(recv, skey, args)
             else:
               result = jsDispatch(recv, skey, args)
+          else:
+            result = jsDispatch(recv, skey, args)
       elif result.kind == nkBracket and result.len == 2:
         if dyn:
           raise err(t, "cannot call an optional-chain result in the native " &
@@ -2660,17 +2706,24 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         elif name.kind == nkString:
           let at = Tok(kind: tkIdent, s: name.stringVal, ln: t.ln,
             col: t.col)
-          let (found, bm) = desugarBuiltinMethod(recv, name.stringVal,
-            args, at)
-          if found:
-            result = bm
-          else:
-            let (sfound, sst) =
-              classlib.findBuiltinStatic(name.stringVal)
-            if sfound and sst.kind != classlib.skConst:
-              result = desugarBuiltinStatic(recv, sst, args, at)
+          let rty = p.inferTy(recv)
+          if rty in {jtArray, jtString} or
+              (recv.kind in {nkIdent, nkBracket} and rty != jtRequire):
+            let (found, bm) = desugarBuiltinMethod(recv,
+              name.stringVal, args, at)
+            if found:
+              result = bm
+            elif recv.kind == nkIdent:
+              let (sfound, sst) =
+                classlib.findBuiltinStatic(name.stringVal)
+              if sfound and sst.kind != classlib.skConst:
+                result = desugarBuiltinStatic(recv, sst, args, at)
+              else:
+                result = jsDispatch(recv, name, args)
             else:
               result = jsDispatch(recv, name, args)
+          else:
+            result = jsDispatch(recv, name, args)
         else:
           result = jsDispatch(recv, name, args)
       else:
@@ -2746,6 +2799,8 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
     if op == "=":
       if lhs.kind == nkIdent:
         p.recordTy(lhs.ident, p.inferTy(rhs))
+        if isRequireCall(rhs):
+          p.tyEnv[lhs.ident] = jtRequire
       lhs = assignDesugar(lhs, rhs)
     elif op in ["+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=",
         "<<=", ">>=", ">>>="]:
@@ -2855,6 +2910,31 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil): Node =
       b
   # nkProc(name, genericParams=empty, formal, body)
   ast.newTree(nkProc, name, ast.newEmpty(), formal, body)
+
+proc parseFunctionExpr(p: var Parser): Node =
+  ## `function [name](params) body` in expression position: hoist a
+  ## named proc and yield its name as the value (the same shape
+  ## method shorthand uses, so the value round-trips through object
+  ## fields, assignments, arrays and returns; calls go through the
+  ## dynamic dispatch an ident/member call already uses). Anonymous
+  ## expressions get a gensym; a given name registers module-wide
+  ## (named-expression name scoping is not modelled: the name leaks
+  ## to the enclosing module, like a declaration). Unlike arrows
+  ## (parseArrowValue), no bare-value rejection: function
+  ## expressions are the CommonJS export shape
+  ## (`module.exports = function ...`, `{f: function ...}`).
+  let t = p.next()
+  var nameNode: Node
+  if p.peek().kind == tkIdent:
+    let nt = p.next()
+    nameNode = ast.newIdent(nt.s, nt.ln, nt.col)
+  else:
+    nameNode = p.freshTmp("func")
+    nameNode.ln = t.ln
+    nameNode.col = t.col
+  let procNode = p.parseFunctionDecl(nameNode)
+  p.hoists.add(procNode)
+  result = ast.newIdent(nameNode.ident, nameNode.ln, nameNode.col)
 
 proc forHeaderKind(p: var Parser): char =
   ## Peek the for-header shape without consuming: 'o' (`of`), 'i'
@@ -3249,6 +3329,8 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
         else:
           let init = p.parseExpr()
           p.recordTy(t.s, p.inferTy(init))
+          if isRequireCall(init):
+            p.tyEnv[t.s] = jtRequire
           letBlk.add(ast.newTree(nkIdentDefs, nameNode, ast.newEmpty(),
             init))
           hasLet = true

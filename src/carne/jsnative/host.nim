@@ -196,7 +196,7 @@ proc optIdxRead(o, idx: Value): Value =
     return nil
   return nil
 
-proc optSetWrite(o, idx, val: Value): Value =
+proc optSetWrite*(o, idx, val: Value): Value =
   ## Shared element/field store (class/JSON builders): arrays grow with
   ## nil holes like JS (capped against OOM); objects gain keys; parsed
   ## JSON stays immutable. Always returns the assigned value.
@@ -240,7 +240,7 @@ proc optSetWrite(o, idx, val: Value): Value =
     return val
   return val
 
-proc classField(o: Value, key: string): Value =
+proc classField*(o: Value, key: string): Value =
   ## nil-safe own-field read for class metadata and instances (key
   ## scan; metadata objects are tiny). Missing keys yield nil.
   if o == nil or o.typeId != tyObjectStorage or o.objectVal == nil:
@@ -414,7 +414,7 @@ proc jsAttachStack*(v: Value, trace: seq[VmTraceFrame]): bool =
   except CatchableError:
     return false
 
-proc jsValueToJson(v: Value): JsonNode =
+proc jsValueToJson*(v: Value): JsonNode =
   ## VanCode value -> JsonNode for `JSON.stringify`. Non-serializable
   ## values (procs, pointers, coroutines) and NaN/Infinity become null,
   ## mirroring JSON's representable set.
@@ -535,14 +535,14 @@ proc forceAddProc(script: Script, module: Module, name: string,
   script.procs.add(theProc)
 
 
-proc argGiven(args: StackView, argc: int, i: int): bool =
+proc argGiven*(args: StackView, argc: int, i: int): bool =
   ## Whether optional arg `i` was actually passed. The parser pads
   ## missing trailing args with nil, and explicit `undefined` arrives
   ## as a `tyNil` value; both count as absent (JS treats an explicit
   ## `undefined` like an omission for defaults).
   i < argc and args[i] != nil and args[i].typeId != tyNil
 
-proc toJsInt(v: Value): int64 =
+proc toJsInt*(v: Value): int64 =
   ## JS ToInteger (truncate toward zero; NaN -> +0; infinities saturate;
   ## nil -> +0, matching `jsToNum(nil)` NaN).
   if v == nil:
@@ -1875,6 +1875,15 @@ proc registerJsGlobals*(script: Script, module: Module) =
 # core `dynDeleteProp` now.)
 
 
+proc builtinPid(script: Script, impl: string): int =
+  ## Root script proc id for a classlib builtin impl name (registered
+  ## names are lowerName''d by newProc), -1 when absent.
+  result = -1
+  let want = lowerName(impl)
+  for i, p in script.procs:
+    if p.name == want:
+      return i
+
 proc registerJsClasses*(script: Script, module: Module) =
   ## User-class runtime machinery (`jsAllocClass`, method/static
   ## lookup, private accessors, `jsInstanceof`) plus the Error
@@ -1971,6 +1980,19 @@ proc registerJsClasses*(script: Script, module: Module) =
               return f
             raise newException(CatchableError, nm & " is not a function")
           m = classField(m, "base")
+        # Builtin prototype fallback: unknown-typed array/string
+        # receivers arrive here through dynamic dispatch (statically
+        # known ones take the parser desugar). Plain rows take
+        # (recv, args...) verbatim, so the impl proc value works
+        # as-is; callback rows stay loud at the parser for known
+        # receivers and miss here. Packed rows (unshift/splice)
+        # deviate on multi-arg calls from unknown receivers.
+        if o.typeId in {tyArrayObject, tyString, tyJsonStorage}:
+          let hit = classlib.findProtoMember(nm)
+          if hit.found and hit.m.kind != classlib.dkCallbackReject:
+            let pid = builtinPid(script, hit.m.impl)
+            if pid >= 0:
+              return initValue(pid, script.mainChunk.file)
         raise newException(CatchableError, nm & " is not a function")
       except CatchableError as e:
         raise e
