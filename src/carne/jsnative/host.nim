@@ -84,7 +84,7 @@ proc jsToDisplayString*(v: Value): string =
         abs(v.floatVal) < 9007199254740991.0:
       $v.floatVal.int64
     else:
-      $v.floatVal
+      jsFloatString(v.floatVal)
   of tyString:
     if v.stringVal == nil: ""
     else: strFlat(v)
