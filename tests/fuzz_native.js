@@ -227,8 +227,56 @@ console.log(a[0] + a[a.length - 1], o.last > 5000 ? 1 : 0);
 `;
 }
 
+function stencilWalk(rng) {
+  const n = ri(rng, 200, 1500);
+  const mode = ri(rng, 0, 2);
+  const build = `
+var a = [];
+for (var i = 0; i < ${n}; i++) a.push((i * ${ri(rng, 3, 89)}) % ${ri(rng, 50, 997)});
+`;
+  if (mode === 0) {
+    return HEADER + build + `
+var t = 0;
+for (var i = 0; i < a.length - 1; i++) { t += a[i] * 2 + a[i + 1]; }
+console.log(t % 1000000007, a[0], a[a.length - 1]);
+`;
+  }
+  if (mode === 1) {
+    return HEADER + build + `
+var t = 0;
+for (var i = a.length - 1; i >= 0; i--) { t += a[i] * ((i % 3) + 1); }
+console.log(t % 1000000007, a[0], a[a.length - 1]);
+`;
+  }
+  return HEADER + build + `
+var t = 0;
+for (var i = 0; i < a.length; i += 2) { t += a[i]; }
+console.log(t % 1000000007, a[0], a[a.length - 1]);
+`;
+}
+
+function resizeRisk(rng) {
+  const n = ri(rng, 200, 1200);
+  return HEADER + `
+var a = [];
+for (var i = 0; i < ${n}; i++) a.push((i * ${ri(rng, 5, 97)}) % ${ri(rng, 50, 999)});
+var t = 0;
+for (var i = 0; i < a.length; i++) {
+  t += a[i];
+  if (i % 97 == 0) a.push(i + 7);
+}
+for (var i = 0; i < a.length - 1; i++) {
+  for (var j = 0; j < a.length - 1 - i; j++) {
+    if (a[j] > a[j + 1]) { var u = a[j]; a[j] = a[j + 1]; a[j + 1] = u; }
+  }
+}
+console.log(t % 1000000007, a.length, a[0], a[a.length - 1]);
+`;
+}
+
 const TEMPLATES = [arithLoop, typeFlip, arrayIndex, objectFields, stringLoop,
-  controlFlow, recursion, closuresGlobals, mixedArray, nestedArray, dynStore];
+  controlFlow, recursion, closuresGlobals, mixedArray, nestedArray, dynStore,
+  stencilWalk, resizeRisk];
 
 // ---- runner ---------------------------------------------------------------
 
