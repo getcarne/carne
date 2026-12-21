@@ -307,9 +307,27 @@ console.log(steps, t % 1000000007, t2 % 1000000007, head.v, head.w);
 `;
 }
 
+function charBranch(rng) {
+  const n = ri(rng, 200, 3000);
+  return `
+var alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ,.!?";
+var s = "";
+for (var w = 0; w < ${ri(rng, 5, 40)}; w++) s += alpha;
+var acc = 0;
+var out = "";
+for (var i = 0; i < s.length; i++) {
+  var c = s.charCodeAt(i);
+  if (c >= 97 && c <= 122) { acc += c - 97 + 13; out += alpha[(c - 97 + 13) % 26]; }
+  else if (c >= 65 && c <= 90) { acc += c - 65 + 13; out += alpha[c - 65 + 13]; }
+  else { acc += c; out += s[i]; }
+}
+console.log(acc % 1000000007, out.length, out.charCodeAt(0), out.charCodeAt(out.length - 1));
+`;
+}
+
 const TEMPLATES = [arithLoop, typeFlip, arrayIndex, objectFields, stringLoop,
   controlFlow, recursion, closuresGlobals, mixedArray, nestedArray, dynStore,
-  stencilWalk, resizeRisk, nestedPhase, linkedList];
+  stencilWalk, resizeRisk, nestedPhase, linkedList, charBranch];
 
 // ---- runner ---------------------------------------------------------------
 
