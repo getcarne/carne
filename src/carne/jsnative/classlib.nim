@@ -186,6 +186,10 @@ const
       ret: retUnknown),
     (jsName: "replace", impl: "strReplace", params: @["s", "w", "r"], retTy: ttyString, arity: 3, kind: dkPlain,
       ret: retUnknown),
+    (jsName: "match", impl: "strMatch", params: @["s", "w"], retTy: ttyArray, arity: 2, kind: dkPlain,
+      ret: retUnknown),
+    (jsName: "search", impl: "strSearch", params: @["s", "w"], retTy: ttyInt, arity: 2, kind: dkPlain,
+      ret: retUnknown),
     (jsName: "toString", impl: "toStr", params: @["v"], retTy: ttyString, arity: 1, kind: dkPlain,
       ret: retString),
   ]

@@ -3,8 +3,8 @@
 # Markdown rendering via marvdown. Member bodies mirror
 # `src/carne/std/markdown.nim` (the JSC version) through the native
 # bridge. Options are the JSON-safe subset of marvdown's
-# MarkdownOptions (unknown keys throw); data params accept a string
-# or a byte-number array (no Uint8Array in the sync subset yet).
+# MarkdownOptions (unknown keys throw); data params accept a string,
+# a Uint8Array, or a plain byte-number array.
 
 import std/[json, options, strutils, tables]
 
@@ -29,6 +29,10 @@ proc bytesParam(rt: Runtime, v: Value, pname: string): string =
   ## bridge type-mismatch format (first line, like the JSC helper).
   if isStringValue(v):
     return asString(rt, v)
+  if isBytesValue(v) or isArrayBufferValue(v):
+    let (ok, s) = valueBytes(rt, v)
+    if ok:
+      return s
   if isArrayValue(v):
     var data = newString(arrayLength(v))
     for i in 0 ..< arrayLength(v):

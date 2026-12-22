@@ -99,6 +99,8 @@ block extendVanjitForJs:
       of "padStart": result = "strPadStart"
       of "padEnd": result = "strPadEnd"
       of "replace": result = "strReplace"
+      of "match": result = "strMatch"
+      of "search": result = "strSearch"
       else: result = ""
 
     proc jsEmitBinary(gen: VanjitCodeGen, ext: OpcodeId,
@@ -121,8 +123,98 @@ block extendVanjitForJs:
       of "!=": result = gen.jsEmitBinary(jsOpLooseNe, left, right)
       else: result = (false, -1)
 
+    proc jsUpdateOp(gen: VanjitCodeGen, op: string, target: Node,
+        postfix: bool): tuple[handled: bool, slot: int] =
+      ## `++`/`--` update through a once-compiled target address:
+      ## ident (local/captured/global slot), bracket base+index, or
+      ## dot base+key are each compiled exactly once, the old value
+      ## is loaded through the address, the new value stored back
+      ## through the same slots, and old (postfix) or new (prefix)
+      ## is the result. Operator resolution follows the vancode
+      ## model: the op identifier dispatches here like a call.
+      let arithOp = if op == "++": opAddNumber
+        elif op == "--": opSubNumber
+        else: OpcodeId(0)
+      if arithOp == OpcodeId(0):
+        return (false, -1)
+      var baseSlot = -1
+      var indexSlot = -1
+      var propKey = KeyId(0)
+      var identName = ""
+      var isIdent = false
+      var isBracket = false
+      case target.kind
+      of nkIdent:
+        isIdent = true
+        identName = target.ident
+      of nkBracket:
+        if target.len < 2:
+          return (false, -1)
+        isBracket = true
+        baseSlot = gen.compileExpr(target[0])
+        indexSlot = gen.compileExpr(target[1])
+      of nkDot:
+        if target.len < 2:
+          return (false, -1)
+        baseSlot = gen.compileExpr(target[0])
+        propKey = gen.internName(target[1].ident)
+      else:
+        return (false, -1)
+      var oldSlot = gen.allocSlot()
+      if isIdent:
+        # Load through the normal ident path (local copy, capture
+        # load, or global load) into a fresh temp slot.
+        gen.freeSlot(oldSlot)
+        oldSlot = gen.compileExpr(target)
+      elif isBracket:
+        gen.emit(opGetIndex, int32(oldSlot), int32(baseSlot),
+          int32(indexSlot))
+      else:
+        gen.emit(opGetProperty, int32(oldSlot), int32(baseSlot), -1, 0,
+          propKey)
+      # JS update converts the old value with ToNumber first (a
+      # string target increments numerically, it does not concat).
+      let numSlot = gen.allocSlot()
+      gen.emit(jsOpToNumber, int32(numSlot), int32(oldSlot), -1)
+      gen.freeSlot(oldSlot)
+      let oneSlot = gen.allocSlot()
+      gen.emit(opLoadInt32, int32(oneSlot), -1, -1, 1)
+      let newSlot = gen.allocSlot()
+      gen.emit(arithOp, int32(newSlot), int32(numSlot), int32(oneSlot))
+      gen.freeSlot(oneSlot)
+      if isIdent:
+        if identName in gen.capturedNames:
+          gen.emit(opStoreCapture, int32(newSlot), int32(gen.envSlot), -1, 0,
+            gen.internName(identName))
+        elif identName in gen.env:
+          gen.emit(opMove, int32(gen.env[identName]), int32(newSlot), -1)
+        else:
+          let gslot = gen.globalSlotFor(identName)
+          gen.emit(opStoreGlobal, int32(newSlot), int32(gslot), -1, 0,
+            gen.internName(identName))
+      elif isBracket:
+        gen.emit(opSetIndex, int32(newSlot), int32(baseSlot),
+          int32(indexSlot))
+        gen.freeSlot(indexSlot)
+        gen.freeSlot(baseSlot)
+      else:
+        gen.emit(opSetProperty, int32(newSlot), int32(baseSlot), -1, 0,
+          propKey)
+        gen.freeSlot(baseSlot)
+      if postfix:
+        (true, numSlot)
+      else:
+        gen.freeSlot(numSlot)
+        (true, newSlot)
+
+    proc jsPostfixGuard*(gen: VanjitCodeGen, op: string,
+        target: Node): tuple[handled: bool, slot: int] =
+      gen.jsUpdateOp(op, target, true)
+
     proc jsUnaryGuard*(gen: VanjitCodeGen, op: string,
         operand: Node): tuple[handled: bool, slot: int] =
+      if op in ["++", "--"]:
+        return gen.jsUpdateOp(op, operand, false)
       let ext = case op
         of "typeof": jsOpTypeof
         of "!", "not": jsOpNot
@@ -248,6 +340,7 @@ block extendVanjitForJs:
           "strSplit", "strUpper", "strLower", "strTrim", "strTrimStart",
           "strTrimLeft", "strTrimEnd", "strTrimRight", "strStartsWith",
           "strEndsWith", "strRepeat", "strPadStart", "strPadEnd", "strReplace",
+          "strMatch", "strSearch",
           "jsGetMethod", "jsInstanceof", "objKeys", "len",
           "processArgv", "processExit", "processEnv"]:
         var argNodes: seq[Node] = @[]
@@ -309,6 +402,14 @@ block extendVanjitForJs:
     case true
     of true:
       let g = gen.jsUnaryGuard(op, operand)
+      if g.handled:
+        handled = true
+        result = g.slot
+
+  extendCaseStmt "vanjitPostfixGuard":
+    case true
+    of true:
+      let g = gen.jsPostfixGuard(node[0].ident, node[1])
       if g.handled:
         handled = true
         result = g.slot

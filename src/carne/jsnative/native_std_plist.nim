@@ -43,7 +43,7 @@ proc hostToJson(v: HostValue, depth: int): JsonNode =
     raise newException(CatchableError,
       "value is too deeply nested or circular")
   case v.kind
-  of hvUndefined, hvOther:
+  of hvUndefined, hvBytes, hvOther:
     raise newException(CatchableError, "value is not JSON-serializable")
   of hvNull:
     result = newJNull()

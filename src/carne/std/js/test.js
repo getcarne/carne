@@ -413,7 +413,7 @@ function matchThrow(thrown, expected) {
  * @param {boolean} negated - Whether `.not` was used.
  * @returns {Expectation} The matcher set.
  */
-function makeExpect(actual, negated) {
+function buildMatchers(actual, negated) {
   /*
    * Throws unless `pass` (flipped under `.not`).
    * @param {boolean} pass - Raw matcher outcome.
@@ -640,13 +640,22 @@ function makeExpect(actual, negated) {
         "expected " + fmt(actual) + " toBeCloseTo " + fmt(expected));
     }
   };
-  Object.defineProperty(self, "not", {
-    /*
-     * Negated expectation.
-     * @returns {Expectation} Flipped matcher set.
-     */
-    get: function () { return makeExpect(actual, !negated); }
-  });
+  return self;
+}
+
+/*
+ * Builds an expectation whose `.not` is the flipped matcher set
+ * (and vice versa). Eager pair instead of a defineProperty getter:
+ * subset engines without getters parse this the same everywhere.
+ * @param {any} actual - Value under test.
+ * @param {boolean} negated - Whether matchers are flipped.
+ * @returns {Expectation} The matcher set with its negation linked.
+ */
+function makeExpect(actual, negated) {
+  var self = buildMatchers(actual, negated);
+  var flipped = buildMatchers(actual, !negated);
+  self.not = flipped;
+  flipped.not = self;
   return self;
 }
 

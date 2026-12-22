@@ -88,10 +88,15 @@ proc hostArchName(): string =
   else: hostCPU
 
 proc bytesArg(rt: Runtime, v: Value, fname: string): string =
-  ## `writeFileBytes` data arg: string bytes or a number array.
+  ## `writeFileBytes` data arg: string bytes, a Uint8Array /
+  ## ArrayBuffer, or a plain number array.
   ## Raises CatchableError with the old message shapes.
   if isStringValue(v):
     return asString(rt, v)
+  if isBytesValue(v) or isArrayBufferValue(v):
+    let (ok, s) = valueBytes(rt, v)
+    if ok:
+      return s
   if isArrayValue(v):
     var data = newString(arrayLength(v))
     for i in 0 ..< arrayLength(v):
@@ -119,15 +124,9 @@ init proc(module: Module) =
         return throwError(ctx, "readFile: " & e.msg, exception)
 
     module.registerFn readFileBytes(path: string):
-      ## os.readFileBytes(path) -> array of byte numbers
+      ## os.readFileBytes(path) -> Uint8Array
       try:
-        let data = readFile(path)
-        let arr = newArrayValue(ctx, data.len)
-        discard pushRoot(ctx, arr)
-        for i in 0 ..< data.len:
-          arrayPush(arr, int32Value(int32(uint8(data[i]))))
-        discard popRoot(ctx)
-        arr
+        bytesValue(ctx, readFile(path))
       except CatchableError as e:
         return throwError(ctx, "readFileBytes: " & e.msg, exception)
 

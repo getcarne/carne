@@ -7,9 +7,7 @@
 # timer), sync twins block and return directly. Statements are
 # validated with the std/sql dialect grammars before executing.
 #
-# Deviation (documented): BLOB cells become plain number arrays
-# (the subset has no Uint8Array yet), where JSC returns Uint8Array
-# copies.
+# BLOB cells become Uint8Array values, like JSC.
 #
 # Handles are JS objects built by the wrapper factory (`__dbHandle`
 # kept exported for the connect path); entries are keyed by a
@@ -46,14 +44,14 @@ type
     closed: bool
 
   DbParamKind = enum
-    dpkNull, dpkInt, dpkFloat, dpkText, dpkBool
+    dpkNull, dpkInt, dpkFloat, dpkText, dpkBool, dpkBlob
 
   DbParam = object
     case kind: DbParamKind
     of dpkNull: discard
     of dpkInt: i: int64
     of dpkFloat: f: float
-    of dpkText: s: string
+    of dpkText, dpkBlob: s: string
     of dpkBool: b: bool
 
   DbCellKind = enum
@@ -276,6 +274,10 @@ proc runSqlite(db: PSqlite3; text: string; params: seq[DbParam];
             bind_text(stmt, idx, p.s.cstring, p.s.len.int32,
               SQLITE_TRANSIENT)
         of dpkBool: bind_int(stmt, idx, if p.b: 1 else: 0)
+        of dpkBlob:
+          bind_blob(stmt, idx,
+            if p.s.len == 0: nil else: cast[pointer](addr p.s[0]),
+            int32(p.s.len), SQLITE_TRANSIENT)
       if brc != SQLITE_OK:
         raise dbErr(fname & ": could not bind parameter " & $(i + 1) &
           ": " & sqliteErr(db))
@@ -350,6 +352,12 @@ proc runPg(conn: PPGconn; text: string; params: seq[DbParam];
       isNull.add(false)
     of dpkBool:
       held.add(if p.b: "TRUE" else: "FALSE")
+      isNull.add(false)
+    of dpkBlob:
+      var hx = "\\x"
+      for ch in p.s:
+        hx.add(toHex(uint8(ch), 2).toLowerAscii())
+      held.add(hx)
       isNull.add(false)
   var arr: cstringArray = nil
   if params.len > 0:
@@ -480,6 +488,8 @@ proc toParams(v: HostValue; fname: string): seq[DbParam] =
       result.add(DbParam(kind: dpkText, s: item.strVal))
     of hvBool:
       result.add(DbParam(kind: dpkBool, b: item.boolVal))
+    of hvBytes:
+      result.add(DbParam(kind: dpkBlob, s: item.strVal))
     else:
       raise dbErr(
         fname & ": params must be strings, numbers, booleans or null" &
@@ -487,8 +497,8 @@ proc toParams(v: HostValue; fname: string): seq[DbParam] =
 
 proc resultToHost(r: DbResult): HostValue =
   ## DbResult -> {rows, rowCount, changes, lastInsertRowId?} as a
-  ## HostValue snapshot. Blobs become number arrays (no typed
-  ## arrays in this subset; see header).
+  ## HostValue snapshot. Blobs become hvBytes (materialized as
+  ## Uint8Array values).
   var rowVals: seq[HostValue] = @[]
   for row in r.rows:
     var o = initOrderedTable[string, HostValue]()
@@ -501,10 +511,7 @@ proc resultToHost(r: DbResult): HostValue =
         of dckText: hvString(c.s)
         of dckBool: hvBool(c.bl)
         of dckBlob:
-          var bytes: seq[HostValue] = @[]
-          for b in c.b:
-            bytes.add(hvInt(int64(byte(b))))
-          hvArray(bytes)
+          hvBytes(c.b)
     rowVals.add(hvObject(o))
   var obj = initOrderedTable[string, HostValue]()
   obj["rows"] = hvArray(rowVals)

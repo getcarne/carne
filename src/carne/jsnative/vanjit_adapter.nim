@@ -119,6 +119,48 @@ proc jsResolveHostIntrinsic(hookCtx: pointer, rt: Runtime, callee: Value,
   case stringBytes(rt, callee)
   else: result = hiNone
 
+proc regexpPropValue(rt: Runtime, v: Value,
+    keyName: string): tuple[found: bool, val: Value] =
+  ## RegExp own-property read (source/flags/lastIndex and friends).
+  let bits = regexFlags(v)
+  case keyName
+  of "source": (true, regexPattern(v))
+  of "flags": (true, hostStringValue(rt, regExpFlagsString(bits)))
+  of "global": (true, boolValue((bits and int(rxFlagGlobal)) != 0))
+  of "ignoreCase":
+    (true, boolValue((bits and int(rxFlagIgnoreCase)) != 0))
+  of "multiline": (true, boolValue((bits and int(rxFlagMultiline)) != 0))
+  of "dotAll": (true, boolValue((bits and int(rxFlagDotAll)) != 0))
+  of "sticky": (true, boolValue((bits and int(rxFlagSticky)) != 0))
+  of "unicode": (true, boolValue((bits and int(rxFlagUnicode)) != 0))
+  of "hasIndices":
+    (true, boolValue((bits and int(rxFlagHasIndices)) != 0))
+  of "lastIndex":
+    let n = regexLastIndex(v)
+    (true, if n >= int64(low(int32)) and n <= int64(high(int32)):
+      int32Value(int32(n)) else: doubleValue(float64(n)))
+  else:
+    (false, emptyValue())
+
+proc dataviewPropValue(v: Value,
+    keyName: string): tuple[found: bool, val: Value] =
+  ## DataView own-property read (buffer/byteOffset/byteLength).
+  case keyName
+  of "buffer": (true, dataviewBuffer(v))
+  of "byteOffset": (true, int32Value(int32(dataviewByteOffset(v))))
+  of "byteLength": (true, int32Value(int32(dataviewByteLength(v))))
+  else: (false, emptyValue())
+
+proc setRegExpLastIndexFrom(v: Value, src: Value) =
+  ## JS lastIndex write: ToIntegerOrInfinity clamped to 0..2^53-1.
+  let d = jsToNumberValue(src)
+  var n = if d != d: 0.0 else: trunc(d)
+  if n < 0.0:
+    n = 0.0
+  if n > 9007199254740991.0:
+    n = 9007199254740991.0
+  setRegexLastIndex(v, int64(n))
+
 proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
@@ -156,7 +198,7 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
       return throwJsError(rt, outValue, "Error",
         "constructor invocation failed")
     if isCell(res) and kindOfCell(res) in {cellObject, cellArray,
-        cellFunction}:
+        cellFunction, cellUint8Array, cellArrayBuffer}:
       outValue[] = res
     else:
       outValue[] = obj
@@ -195,17 +237,35 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
         return 1
       if isStringCellValue(args[1]):
         let ctorName = jsDisplayString(rt, args[1])
-        if ctorName in ["Date", "Uint8Array", "String", "Number",
+        if ctorName in ["Date", "String", "Number",
             "Boolean", "Function"]:
-          # No boxed/Date/typed-array values exist in the subset.
+          # No boxed/Date values exist in the subset.
           outValue[] = boolValue(false)
+          return 1
+        if ctorName == "Uint8Array":
+          outValue[] = boolValue(isBytesValue(args[0]) and
+            not bytesClamped(args[0]))
+          return 1
+        if ctorName == "Uint8ClampedArray":
+          outValue[] = boolValue(isBytesValue(args[0]) and
+            bytesClamped(args[0]))
+          return 1
+        if ctorName == "ArrayBuffer":
+          outValue[] = boolValue(isArrayBufferValue(args[0]))
+          return 1
+        if ctorName == "RegExp":
+          outValue[] = boolValue(isRegExpValue(args[0]))
+          return 1
+        if ctorName == "DataView":
+          outValue[] = boolValue(isDataViewValue(args[0]))
           return 1
         if ctorName == "Array":
           outValue[] = boolValue(isArrayValue(args[0]))
           return 1
         if ctorName == "Object":
           outValue[] = boolValue(isObjectValue(args[0]) or
-            isArrayValue(args[0]) or
+            isArrayValue(args[0]) or isBytesValue(args[0]) or
+            isArrayBufferValue(args[0]) or
             (isCell(args[0]) and kindOfCell(args[0]) == cellFunction))
           return 1
     return 0
@@ -229,8 +289,15 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
         return 1
       if p != nil:
         let (found, v) = fnPropGet(p, args[0], keyName)
-        outValue[] = if found: v else: undefinedValue()
-        return 1
+        if found:
+          outValue[] = v
+          return 1
+        if keyName in ["call", "apply"]:
+          let bound = libsystem.makeCallMethod(p, rt, args[0],
+            keyName == "apply")
+          if not isEmpty(bound):
+            outValue[] = bound
+            return 1
       outValue[] = undefinedValue()
       return 1
     if kindOfCell(args[0]) == cellArray:
@@ -242,6 +309,12 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
         let v = arrayGet(args[0], idx)
         outValue[] = if isEmpty(v) or isDeleted(v): undefinedValue() else: v
         return 1
+      let pArr = processStateOf(hookCtx)
+      if pArr != nil:
+        let (foundExp, expVal) = arrPropGet(pArr, args[0], keyName)
+        if foundExp:
+          outValue[] = expVal
+          return 1
       let implName = libsystem.protoImplFor(args[0], keyName)
       if implName.len > 0:
         let bound = libsystem.makeBoundMethod(
@@ -258,6 +331,66 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
       let idx = parseIndexKey(keyName)
       if idx >= 0 and idx < stringLength(args[0]):
         outValue[] = stringCharAt(rt, args[0], int64(idx))
+        return 1
+      let implName = libsystem.protoImplFor(args[0], keyName)
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), rt, args[0], implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
+    if kindOfCell(args[0]) == cellUint8Array:
+      if keyName == "length":
+        outValue[] = int32Value(int32(bytesLength(args[0])))
+        return 1
+      if keyName == "byteLength":
+        outValue[] = int32Value(int32(bytesLength(args[0])))
+        return 1
+      if keyName == "byteOffset":
+        outValue[] = int32Value(int32(bytesByteOffset(args[0])))
+        return 1
+      if keyName == "buffer":
+        outValue[] = bytesBuffer(args[0])
+        return 1
+      let idx = parseIndexKey(keyName)
+      if idx >= 0 and idx < bytesLength(args[0]):
+        outValue[] = int32Value(int32(bytesGet(args[0], idx)))
+        return 1
+      let implName = libsystem.protoImplFor(args[0], keyName)
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), rt, args[0], implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
+    if kindOfCell(args[0]) == cellArrayBuffer:
+      if keyName == "byteLength":
+        outValue[] = int32Value(int32(arrayBufferLength(args[0])))
+        return 1
+      outValue[] = undefinedValue()
+      return 1
+    if kindOfCell(args[0]) == cellDataView:
+      let (foundDv, dvVal) = dataviewPropValue(args[0], keyName)
+      if foundDv:
+        outValue[] = dvVal
+        return 1
+      let implName = libsystem.protoImplFor(args[0], keyName)
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), rt, args[0], implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
+    if kindOfCell(args[0]) == cellRegExp:
+      let (foundRx, rxVal) = regexpPropValue(rt, args[0], keyName)
+      if foundRx:
+        outValue[] = rxVal
         return 1
       let implName = libsystem.protoImplFor(args[0], keyName)
       if implName.len > 0:
@@ -301,6 +434,18 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
       else:
         let idx = parseIndexKey(keyName)
         present = idx >= 0 and idx < stringLength(base)
+    elif isBytesValue(base):
+      if keyName in ["length", "byteLength", "byteOffset", "buffer"]:
+        present = true
+      else:
+        let idx = parseIndexKey(keyName)
+        present = idx >= 0 and idx < bytesLength(base)
+    elif isArrayBufferValue(base):
+      present = keyName == "byteLength"
+    elif isRegExpValue(base):
+      present = regexpPropValue(rt, base, keyName).found
+    elif isDataViewValue(base):
+      present = dataviewPropValue(base, keyName).found
     outValue[] = boolValue(present)
     return 1
   else:
@@ -434,11 +579,18 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
         return 1
       if p != nil:
         let (found, v) = fnPropGet(p, base, keyName)
-        outValue[] = if found: v else: undefinedValue()
-        return 1
+        if found:
+          outValue[] = v
+          return 1
+        if keyName in ["call", "apply"]:
+          let bound = libsystem.makeCallMethod(p, runtime, base,
+            keyName == "apply")
+          if not isEmpty(bound):
+            outValue[] = bound
+            return 1
       outValue[] = undefinedValue()
       return 1
-    if isArrayValue(base) or isStringCellValue(base):
+    if isArrayValue(base) or isStringCellValue(base) or isBytesValue(base):
       if isNumber(index):
         let d = jsToNumberValue(index)
         if d != d or d != trunc(d) or d < 0.0:
@@ -451,6 +603,11 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
             outValue[] = if isEmpty(v) or isDeleted(v): undefinedValue() else: v
           else:
             outValue[] = undefinedValue()
+        elif isBytesValue(base):
+          if idx < bytesLength(base):
+            outValue[] = int32Value(int32(bytesGet(base, idx)))
+          else:
+            outValue[] = undefinedValue()
         else:
           if idx < stringLength(base):
             outValue[] = stringCharAt(runtime, base, int64(idx))
@@ -460,7 +617,17 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       let keyName = jsDisplayString(runtime, index)
       if keyName == "length":
         outValue[] = int32Value(int32(if isArrayValue(base):
-          arrayLength(base) else: stringLength(base)))
+          arrayLength(base) elif isBytesValue(base): bytesLength(base)
+          else: stringLength(base)))
+        return 1
+      if isBytesValue(base) and keyName == "byteLength":
+        outValue[] = int32Value(int32(bytesLength(base)))
+        return 1
+      if isBytesValue(base) and keyName == "byteOffset":
+        outValue[] = int32Value(int32(bytesByteOffset(base)))
+        return 1
+      if isBytesValue(base) and keyName == "buffer":
+        outValue[] = bytesBuffer(base)
         return 1
       let idx = parseIndexKey(keyName)
       if idx >= 0:
@@ -470,11 +637,38 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
             outValue[] = if isEmpty(v) or isDeleted(v): undefinedValue() else: v
           else:
             outValue[] = undefinedValue()
+        elif isBytesValue(base):
+          if idx < bytesLength(base):
+            outValue[] = int32Value(int32(bytesGet(base, idx)))
+          else:
+            outValue[] = undefinedValue()
         else:
           if idx < stringLength(base):
             outValue[] = stringCharAt(runtime, base, int64(idx))
           else:
             outValue[] = undefinedValue()
+        return 1
+      if isArrayValue(base):
+        let pArr2 = processStateOf(hookCtx)
+        if pArr2 != nil:
+          let (foundExp2, expVal2) = arrPropGet(pArr2, base, keyName)
+          if foundExp2:
+            outValue[] = expVal2
+            return 1
+      let implName = libsystem.protoImplFor(base, keyName)
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), runtime, base, implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
+    if isDataViewValue(base):
+      let keyName = jsDisplayString(runtime, index)
+      let (foundDv, dvVal) = dataviewPropValue(base, keyName)
+      if foundDv:
+        outValue[] = dvVal
         return 1
       let implName = libsystem.protoImplFor(base, keyName)
       if implName.len > 0:
@@ -484,6 +678,27 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           outValue[] = bound
           return 1
       outValue[] = undefinedValue()
+      return 1
+    if isRegExpValue(base):
+      let keyName = jsDisplayString(runtime, index)
+      let (foundRx, rxVal) = regexpPropValue(runtime, base, keyName)
+      if foundRx:
+        outValue[] = rxVal
+        return 1
+      let implName = libsystem.protoImplFor(base, keyName)
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), runtime, base, implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
+    if isArrayBufferValue(base):
+      if jsDisplayString(runtime, index) == "byteLength":
+        outValue[] = int32Value(int32(arrayBufferLength(base)))
+      else:
+        outValue[] = undefinedValue()
       return 1
     if isEmpty(base) or isNullOrUndefined(base):
       # Nil-safe reads end to end (`o?.[k]` on nullish bases).
@@ -507,15 +722,32 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
         return 1
       if p != nil:
         let (found, v) = fnPropGet(p, base, keyName)
-        outValue[] = if found: v else: undefinedValue()
-        return 1
+        if found:
+          outValue[] = v
+          return 1
+        if keyName in ["call", "apply"]:
+          let bound = libsystem.makeCallMethod(p, runtime, base,
+            keyName == "apply")
+          if not isEmpty(bound):
+            outValue[] = bound
+            return 1
       outValue[] = undefinedValue()
       return 1
-    if isArrayValue(base) or isStringCellValue(base):
+    if isArrayValue(base) or isStringCellValue(base) or isBytesValue(base):
       let keyName = keyString(runtime, instr.key)
       if keyName == "length":
         outValue[] = int32Value(int32(if isArrayValue(base):
-          arrayLength(base) else: stringLength(base)))
+          arrayLength(base) elif isBytesValue(base): bytesLength(base)
+          else: stringLength(base)))
+        return 1
+      if isBytesValue(base) and keyName == "byteLength":
+        outValue[] = int32Value(int32(bytesLength(base)))
+        return 1
+      if isBytesValue(base) and keyName == "byteOffset":
+        outValue[] = int32Value(int32(bytesByteOffset(base)))
+        return 1
+      if isBytesValue(base) and keyName == "buffer":
+        outValue[] = bytesBuffer(base)
         return 1
       let idx = parseIndexKey(keyName)
       if idx >= 0:
@@ -526,11 +758,38 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
               undefinedValue() else: v
           else:
             outValue[] = undefinedValue()
+        elif isBytesValue(base):
+          if idx < bytesLength(base):
+            outValue[] = int32Value(int32(bytesGet(base, idx)))
+          else:
+            outValue[] = undefinedValue()
         else:
           if idx < stringLength(base):
             outValue[] = stringCharAt(runtime, base, int64(idx))
           else:
             outValue[] = undefinedValue()
+        return 1
+      if isArrayValue(base):
+        let pArr2 = processStateOf(hookCtx)
+        if pArr2 != nil:
+          let (foundExp2, expVal2) = arrPropGet(pArr2, base, keyName)
+          if foundExp2:
+            outValue[] = expVal2
+            return 1
+      let implName = libsystem.protoImplFor(base, keyName)
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), runtime, base, implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
+    if isDataViewValue(base):
+      let keyName = keyString(runtime, instr.key)
+      let (foundDv, dvVal) = dataviewPropValue(base, keyName)
+      if foundDv:
+        outValue[] = dvVal
         return 1
       let implName = libsystem.protoImplFor(base, keyName)
       if implName.len > 0:
@@ -540,6 +799,27 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           outValue[] = bound
           return 1
       outValue[] = undefinedValue()
+      return 1
+    if isRegExpValue(base):
+      let keyName = keyString(runtime, instr.key)
+      let (foundRx, rxVal) = regexpPropValue(runtime, base, keyName)
+      if foundRx:
+        outValue[] = rxVal
+        return 1
+      let implName = libsystem.protoImplFor(base, keyName)
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), runtime, base, implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
+    if isArrayBufferValue(base):
+      if keyString(runtime, instr.key) == "byteLength":
+        outValue[] = int32Value(int32(arrayBufferLength(base)))
+      else:
+        outValue[] = undefinedValue()
       return 1
     return 0
   of opSetIndex:
@@ -567,6 +847,10 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
             arraySetLength(base, idx + 1)
           arraySet(base, idx, slot(instr.dst))
           return 1
+        let pArr3 = processStateOf(hookCtx)
+        if pArr3 != nil:
+          arrPropSet(pArr3, runtime, base, keyName, slot(instr.dst))
+          return 1
         return 0
       if not isNumber(index):
         return 0
@@ -577,6 +861,28 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       if idx >= arrayLength(base):
         arraySetLength(base, idx + 1)
       arraySet(base, idx, slot(instr.dst))
+      return 1
+    if isRegExpValue(base):
+      if isStringCellValue(index) and
+          stringBytes(runtime, index) == "lastIndex":
+        setRegExpLastIndexFrom(base, slot(instr.dst))
+      return 1
+    if isBytesValue(base):
+      # JS silently ignores out-of-bounds and non-index stores on
+      # typed arrays (including length/expando writes).
+      if isNumber(index):
+        let d = jsToNumberValue(index)
+        if d == d and d == trunc(d) and d >= 0.0 and
+            d < float64(bytesLength(base)):
+          storeByteAt(base, int(d), slot(instr.dst))
+        return 1
+      if isStringCellValue(index):
+        let idx = parseIndexKey(stringBytes(runtime, index))
+        if idx >= 0 and idx < bytesLength(base):
+          storeByteAt(base, idx, slot(instr.dst))
+        return 1
+      return 1
+    if isArrayBufferValue(base):
       return 1
     return 0
   of opSetProperty:
@@ -590,6 +896,22 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
         return 0
       fnPropSet(p, runtime, base, keyString(runtime, instr.key),
         slot(instr.dst))
+      return 1
+    if isArrayValue(base):
+      let pArr4 = processStateOf(hookCtx)
+      if pArr4 == nil:
+        return 0
+      arrPropSet(pArr4, runtime, base, keyString(runtime, instr.key),
+        slot(instr.dst))
+      return 1
+    if isRegExpValue(base):
+      if keyString(runtime, instr.key) == "lastIndex":
+        setRegExpLastIndexFrom(base, slot(instr.dst))
+      return 1
+    if isBytesValue(base) or isArrayBufferValue(base):
+      # Typed array / ArrayBuffer property writes are silently
+      # ignored in sloppy semantics (length is read-only, expandos
+      # do not stick).
       return 1
     return 0
   of opAddNumber:

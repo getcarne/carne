@@ -431,9 +431,14 @@ proc sysParamsFor(name: string): seq[TempParamDef] =
   case name
   of "__sysParseInt":
     @[paramDef("v", ttyAny), paramDef("radix", ttyAny)]
+  of "__sysRegExpLit":
+    @[paramDef("pat", ttyAny), paramDef("flags", ttyAny)]
   of "__sysMath", "__sysJson", "__sysObject", "__sysArray",
       "__sysString", "__sysNumber", "__sysBoolean", "__sysConsole",
-      "__sysProcess", "__sysPrint":
+      "__sysProcess", "__sysPrint", "__sysUint8Array",
+      "__sysUint8ClampedArray", "__sysArrayBuffer", "__sysRegExp",
+      "__sysDataView", "__sysSetTimeout", "__sysSetInterval",
+      "__sysClearTimeout", "__sysClearInterval", "__sysUndefined":
     @[]
   else:
     @[paramDef("v", ttyAny)]
@@ -472,6 +477,22 @@ proc ensureSystemModule(loader: NativeLoader): bool =
   discard loader.script.addProc(module, "__native_sysConsoleLog",
     @[paramDef("args", ttyAny), paramDef("kind", ttyAny)], ttyAny,
     libsystem.makeSysConsoleLogProc(p))
+  discard loader.script.addProc(module, "__native_newArray",
+    @[paramDef("args", ttyAny)], ttyAny, libsystem.makeArrayCtorProc(p))
+  discard loader.script.addProc(module, "__native_newRegExp",
+    @[paramDef("args", ttyAny)], ttyAny, libsystem.makeRegExpCtorProc(p))
+  discard loader.script.addProc(module, "__native_newDataView",
+    @[paramDef("args", ttyAny)], ttyAny, libsystem.makeDataViewCtorProc(p))
+  discard loader.script.addProc(module, "__native_callFn",
+    @[paramDef("fn", ttyAny), paramDef("thisArg", ttyAny),
+      paramDef("args", ttyAny)], ttyAny, libsystem.makeCallFnProc(p))
+  loader.declareTimers(module)
+  for (pname, pimpl) in libsystem.makeTypedArrayProcs(p):
+    discard loader.script.addProc(module, pname,
+      if pname == "__native_newArrayBuffer":
+        @[paramDef("n", ttyAny)]
+      else:
+        @[paramDef("args", ttyAny)], ttyAny, pimpl)
   for (pname, pimpl) in libsystem.makeSysProcessProcs(p):
     discard loader.script.addProc(module, pname,
       if pname == "__native_sysProcessExit":

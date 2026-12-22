@@ -2,8 +2,8 @@
 #
 # QR code generation, decoding and payload builders via openparser.
 # Member bodies mirror `src/carne/std/qr.nim` (the JSC version)
-# through the native bridge. Key params accept a string or a
-# byte-number array (no Uint8Array in the sync subset yet).
+# through the native bridge. Key params accept a string, a
+# Uint8Array, or a plain byte-number array.
 
 import std/[math, strutils, tables]
 
@@ -317,6 +317,10 @@ proc bytesParam(rt: Runtime, v: Value, pname: string): string =
   ## String-or-byte-array key arg (bridge type-mismatch format).
   if isStringValue(v):
     return asString(rt, v)
+  if isBytesValue(v) or isArrayBufferValue(v):
+    let (ok, s) = valueBytes(rt, v)
+    if ok:
+      return s
   if isArrayValue(v):
     var data = newString(arrayLength(v))
     for i in 0 ..< arrayLength(v):

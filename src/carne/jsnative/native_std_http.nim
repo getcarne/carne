@@ -270,7 +270,7 @@ proc hostToJsonNode(v: HostValue, depth: int): JsonNode =
     raise newException(CatchableError,
       "value is too deeply nested or circular")
   case v.kind
-  of hvUndefined, hvOther:
+  of hvUndefined, hvBytes, hvOther:
     raise newException(CatchableError, "value is not JSON-serializable")
   of hvNull:
     result = newJNull()
@@ -498,7 +498,14 @@ proc serveReturn(p: ProcessState; req: HttpRequest; res: HttpResponse;
     # Uint8Array fast path (plain JS arrays take this path too in
     # the subset; document deviation from JSON-array bodies).
     let liveBody = getProp(rt, ret, "body")
-    if isArrayValue(liveBody):
+    if isBytesValue(liveBody) or isArrayBufferValue(liveBody):
+      let (okB, sB) = valueBytes(rt, liveBody)
+      if okB:
+        bodyBytes = @[]
+        for ch in sB:
+          bodyBytes.add(byte(uint8(ch)))
+        bodyIsBytes = true
+    elif isArrayValue(liveBody):
       var okBin = true
       for i in 0 ..< arrayLength(liveBody):
         let item = arrayGet(liveBody, i)

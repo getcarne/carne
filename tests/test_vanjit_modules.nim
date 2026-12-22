@@ -49,7 +49,7 @@ msg;
   check miss.code == 0
   check miss.output.contains("cannot find")
 
-test "vanjit modules: js std store fixture and native std rejection":
+test "vanjit modules: js std store fixture and native std module":
   let home = freshDir("home")
   defer: removeDir(home)
   let jsDir = home / "std" / "js"
@@ -58,19 +58,11 @@ test "vanjit modules: js std store fixture and native std rejection":
   putEnv("CARNE_HOME", home)
   let res = runWithBase("""
 const f = require("std/foo");
-let msg = "";
-try { require("std/archive"); } catch (e) { msg = e.message; }
-(f.v + 1) + ":" + msg;
+const a = require("std/archive");
+(f.v + 1) + ":" + typeof a.compress;
 """, home)
   check res.code == 0
-  check res.output.contains("42:")
-  check res.output.contains("native std module")
-  var rejected = false
-  try:
-    discard runCodeEx("require(\"std/archive\");", engine = ekVanjit)
-  except CatchableError as e:
-    rejected = e.msg.contains("native std module")
-  check rejected
+  check res.output == "42:function"
 
 test "vanjit modules: exports replacement, dynamic require, and require in functions":
   let dir = freshDir("exports")
@@ -987,6 +979,264 @@ r.rows[0].n + "|" + r.rowCount + "|" + s.dialect;
 """, "")
   check syncRes.code == 0
   check syncRes.output == "7|1|sqlite"
+
+test "vanjit modules: typed arrays and ArrayBuffer":
+  let res = runWithBase("""
+const u = new Uint8Array([300, -1, 1.7, "5", null, true]);
+const c = new Uint8ClampedArray([300, -1, 1.5, 2.5]);
+const z = new Uint8Array(3);
+z[1] = 300;
+const sub = u.subarray(1, 3);
+sub[0] = 9;
+const sl = u.slice(0, 2);
+const buf = new ArrayBuffer(6);
+const v = new Uint8Array(buf, 2, 3);
+v[0] = 7;
+const delRes = delete u[0];
+u.length = 99;
+const t = new Uint8Array(4);
+t.set([9, 8], 2);
+t.fill(5, 0, 1);
+const parts = [
+  u.join(","), c.join(","), z[1], sl.join(","), sl instanceof Uint8Array,
+  v.byteOffset, v.byteLength, buf.byteLength, v[0],
+  u instanceof Uint8Array, c instanceof Uint8Array,
+  c instanceof Uint8ClampedArray, buf instanceof ArrayBuffer,
+  Array.isArray(u), u instanceof Object,
+  JSON.stringify(new Uint8Array([1, 2])),
+  String(new Uint8Array([1, 2])),
+  Array.from(new Uint8Array([5, 6])).join(","),
+  Uint8Array.from([300, 4]).join(","),
+  Uint8Array.of(300, 4).join(","),
+  typeof Uint8Array, delRes, u.length, t.join(","),
+  t.indexOf(8), t.includes(5), new Uint8Array([3, 1, 20]).sort().join(",")
+];
+let total = [...u].reduce((a, x) => a + x, 0);
+parts.push(total);
+parts.join("|");
+""", "")
+  check res.code == 0
+  check res.output ==
+    "44,9,1,5,0,1|255,0,2,2|44|44,9|true|2|3|6|7|true|false|true|true|" &
+    "false|true|{\"0\":1,\"1\":2}|1,2|5,6|44,4|44,4|function|false|6|" &
+    "5,0,9,8|3|true|1,3,20|60"
+
+test "vanjit modules: native std/buffer utf8 strict":
+  let res = runWithBase("""
+const b = require("std/buffer");
+const u = new Uint8Array(16);
+const n = b.utf8EncodeInto(u, 3, "hé");
+const s = b.utf8DecodeStrict(u, 3, 3 + n);
+const sub = new Uint8Array([0, 0, 104, 195, 169, 0]).subarray(2, 5);
+const s2 = b.utf8DecodeStrict(sub, 0, sub.length);
+let bad = "";
+try { b.utf8DecodeStrict(new Uint8Array([0xC3]), 0, 1); } catch (e) { bad = "caught"; }
+let oob = "";
+try { b.utf8EncodeInto(new Uint8Array(2), 0, "abc"); } catch (e) { oob = "caught"; }
+[n, u[3] + "," + u[4] + "," + u[5], s, s2, bad, oob].join("|");
+""", "")
+  check res.code == 0
+  check res.output == "3|104,195,169|hé|hé|caught|caught"
+
+test "vanjit modules: native std/archive roundtrips":
+  let dir = freshDir("archive")
+  defer: removeDir(dir)
+  writeFile(dir / "data.txt", "file payload")
+  let blobPath = (dir / "mem.tar").replace("\\", "/")
+  let srcPath = (dir / "data.txt").replace("\\", "/")
+  let gzPath = (dir / "data.txt.gz").replace("\\", "/")
+  let res = runWithBase("""
+const a = require("std/archive");
+const os = require("std/os");
+const c = a.compress("gz", "hello world hello world");
+const back = a.decompress("gz", c);
+const src = new Uint8Array(256);
+for (let i = 0; i < 256; i++) src[i] = i;
+const rt = a.decompress("gz", a.compress("gz", src));
+let bytesOk = rt.length === 256;
+for (let i = 0; i < 256 && bytesOk; i++) bytesOk = rt[i] === i;
+const blob = a.create("tar", [
+  {name: "a.txt", data: "alpha"},
+  {name: "bin.dat", data: new Uint8Array([0, 1, 255, 128])},
+  {name: "sub/"},
+  {name: "sub/b.txt", data: "beta"}
+]);
+os.writeFileBytes("$BLOB", blob);
+const names = a.list("$BLOB").sort().join(",");
+const items = a.read("$BLOB");
+const m = {};
+for (const e of items) m[e.name] = Array.from(e.data).join(",");
+a.compressFile("gz", "$GZSRC", "$GZ");
+const ident = a.identify("$GZ");
+[c instanceof Uint8Array, c[0] + "," + c[1], back[0] + "," + back[4],
+ bytesOk, blob instanceof Uint8Array, names, m["a.txt"], m["bin.dat"],
+ ident.archive, ident.compression].join("|");
+""".replace("$BLOB", blobPath).replace("$GZSRC", srcPath).replace(
+    "$GZ", gzPath), "")
+  check res.code == 0
+  check res.output ==
+    "true|31,139|104,111|true|true|a.txt,bin.dat,sub,sub/b.txt|" &
+    "97,108,112,104,97|0,1,255,128||gz"
+
+test "vanjit modules: db blob cells are Uint8Array":
+  let res = runWithBase("""
+const driver = require("std/db/driver");
+const s = driver.connectSync("sqlite::memory:");
+s.execSync("CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB)");
+s.execSync("INSERT INTO t (b) VALUES (?)", [new Uint8Array([0, 1, 255])]);
+const r = s.querySync("SELECT b FROM t");
+s.close();
+const cell = r.rows[0].b;
+(cell instanceof Uint8Array) + "|" + cell.join(",");
+""", "")
+  check res.code == 0
+  check res.output == "true|0,1,255"
+
+test "vanjit modules: regex literals, RegExp, and division":
+  let res = runWithBase("""
+const m = /^(https?):\/\/([^\s/?#]+)([\s\S]*)$/.exec("https://x.dev/a?b=1");
+const g = /a/g;
+const gt1 = g.test("a");
+const gl1 = g.lastIndex;
+const gt2 = g.test("a");
+const gl2 = g.lastIndex;
+const gt3 = g.test("a");
+let badFlag = "";
+try { new RegExp("x", "z"); } catch (e) { badFlag = e.name; }
+let x = 8;
+x /= 2;
+const cap = "2026-12-22".match(/(\d+)-(\d+)-(\d+)/);
+const parts = [
+  /^[0-9a-fA-F]+$/.test("deadBEEF"), /^[0-9a-fA-F]+$/.test("xyz"),
+  m[1], m[2], m[3], m.index, m.input,
+  gt1, gl1, gt2, gl2, gt3,
+  String(/x/gi), /x/.source, /x/.flags, typeof /x/,
+  "a1b22c".replace(/[0-9]+/g, "#"),
+  "a1b2".replace(/([a-z])([0-9])/, function (mm, a, b, off) { return b + a + off; }),
+  "John Smith".replace(/(\w+)\s(\w+)/, "$2 $1 $$ $&"),
+  "a1b22c".split(/([0-9]+)/).join("|"),
+  "a  b\tc".split(/\s+/).join(","),
+  "a1b22".match(/[0-9]+/g).join(","),
+  cap[1] + "/" + cap[2] + "/" + cap[3] + "@" + cap.index,
+  "hello".search(/l+/),
+  new RegExp("a+", "i").test("AA"), RegExp("b").source,
+  /x/ instanceof RegExp, ({} instanceof RegExp),
+  10 / 2, (v => v / 2)(10), x, badFlag,
+  /^b/m.test("a\nb"), /\x41/.test("A"), /\//.test("/")
+];
+parts.join("|");
+""", "")
+  check res.code == 0
+  check res.output ==
+    "true|false|https|x.dev|/a?b=1|0|https://x.dev/a?b=1|true|1|false|0|true|" &
+    "/x/gi|x||object|a#b#c|1a0b2|Smith John $ John Smith|a|1|b|22|c|" &
+    "a,b,c|1,22|2026/12/22@0|2|true|b|true|false|5|5|4|SyntaxError|true|true|true"
+
+test "vanjit modules: DataView over ArrayBuffer and typed arrays":
+  let res = runWithBase("""
+const buf = new ArrayBuffer(16);
+const dv = new DataView(buf);
+dv.setInt32(0, 42, true);
+dv.setFloat64(8, 1.5, true);
+dv.setUint8(4, 255);
+const u = new Uint8Array(buf);
+dv.setInt16(2, -3, false);
+const sub = new Uint8Array(buf).subarray(8, 16);
+const dv2 = new DataView(sub);
+let oob = "";
+try { dv.getInt32(14, true); } catch (e) { oob = e.name; }
+const parts = [
+  dv.getInt32(0, true), dv.getFloat64(8, true), dv.getUint8(4),
+  dv.getInt16(2, false), u[0], u[2], u[3],
+  dv.byteOffset, dv.byteLength, dv.buffer === buf,
+  sub.byteOffset, dv2.byteOffset, dv2.byteLength, dv2.getFloat64(0, true),
+  dv instanceof DataView, ({} instanceof DataView), oob
+];
+parts.join("|");
+""", "")
+  check res.code == 0
+  check res.output ==
+    "-33619926|1.5|255|-3|42|255|253|0|16|true|8|8|8|1.5|true|false|RangeError"
+
+test "vanjit modules: postfix and prefix updates evaluate target once":
+  let res = runWithBase("""
+var calls = 0;
+const arr = [10, 9, 30];
+function getArr() { calls++; return arr; }
+function getIdx() { calls++; return 1; }
+const o = {x: 5};
+let i = 0;
+const parts = [
+  getArr()[getIdx()]++, calls, arr[1],
+  o.x++, o.x, ++o.x, o.x,
+  arr[i++] + "," + i, ++i, i
+];
+parts.join("|");
+""", "")
+  check res.code == 0
+  check res.output == "9|2|10|5|6|7|7|10,1|2|2"
+
+test "vanjit modules: Object.is, prototype hasOwnProperty, call/apply, timer values":
+  let res = runWithBase("""
+function addTo(a) { return this.x + a; }
+const parts = [
+  Object.is(NaN, NaN), Object.is(0, -0), Object.is(0, 0),
+  Object.prototype.hasOwnProperty.call({a: 1}, "a"),
+  Object.prototype.hasOwnProperty.call({a: 1}, "b"),
+  addTo.call({x: 1}, 2), addTo.apply({x: 1}, [2]),
+  typeof setTimeout, typeof clearTimeout, typeof setInterval
+];
+parts.join("|");
+""", "")
+  check res.code == 0
+  check res.output == "true|false|true|true|false|3|3|function|function|function"
+
+test "vanjit modules: js std store modules load and run":
+  let home = freshDir("store")
+  defer: removeDir(home)
+  createDir(home / "std" / "js")
+  for name in ["str", "bson", "url", "colors", "test"]:
+    let repoFile = currentSourcePath().parentDir.parentDir /
+      "src" / "carne" / "std" / "js" / (name & ".js")
+    writeFile(home / "std" / "js" / (name & ".js"), readFile(repoFile))
+  putEnv("CARNE_HOME", home)
+  let res = runWithBase("""
+const s = require("std/str");
+const b = require("std/bson");
+const u = require("std/url");
+const c = require("std/colors");
+const t = require("std/test");
+const rt = b.parse(b.stringifyBytes({n: 42, s: "x"}));
+let slugErr = "";
+try { s.slugify("café"); } catch (e) { slugErr = e.name; }
+const parts = [
+  s.escapeHtml("<a>&"), s.words("a  b").join(","), s.isEmail("a@b.co"),
+  rt.n, rt.s, typeof u.parse, typeof c, typeof t.expect, slugErr
+];
+parts.join("|");
+""", home)
+  check res.code == 0
+  check res.output ==
+    "&lt;a&gt;&amp;|a,b|true|42|x|function|object|function|SyntaxError"
+
+test "vanjit modules: Array constructor and null/undefined distinction":
+  let res = runWithBase("""
+const a = new Array(3);
+const b = Array(1, 2);
+const c = new Array();
+const o = {n: null};
+const parts = [
+  a.length, a[0] === undefined, b.join(","), c.length,
+  Array.isArray(a), typeof Array, Array.from([9]).join(","),
+  o.n === null, o.n === undefined, o.missing === undefined,
+  o.missing === null, o.n == undefined, undefined === undefined,
+  null === null, typeof undefined, typeof null
+];
+parts.join("|");
+""", "")
+  check res.code == 0
+  check res.output ==
+    "3|true|1,2|0|true|function|9|true|false|true|false|true|true|true|undefined|object"
 
 test "vanjit modules: native addons are rejected clearly":
   let dir = freshDir("addon")

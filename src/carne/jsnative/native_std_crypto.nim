@@ -29,8 +29,8 @@
 #   crypto.rsa.decrypt(privObj, cipherHex, hash) -> text
 #
 # All binary values cross the boundary as lowercase hex strings.
-# Hash `data` params accept a string or a byte-number array (the
-# vanjit sync subset has no Uint8Array yet). `open`/`decrypt` throw
+# Hash `data` params accept a string, a Uint8Array, or a plain
+# byte-number array. `open`/`decrypt` throw
 # on failure; `verify` returns false on mismatch instead.
 
 import std/[math, strutils, tables]
@@ -91,6 +91,10 @@ proc bytesParam(rt: Runtime, v: Value, fname, pname: string): string =
   ## Raises ValueError with the detail (bodies add the name prefix).
   if isStringValue(v):
     return asString(rt, v)
+  if isBytesValue(v) or isArrayBufferValue(v):
+    let (ok, s) = valueBytes(rt, v)
+    if ok:
+      return s
   if isArrayValue(v):
     var data = newString(arrayLength(v))
     for i in 0 ..< arrayLength(v):

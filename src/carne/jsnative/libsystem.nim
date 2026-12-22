@@ -24,6 +24,7 @@ import vanjit/ffi/client
 
 import ./hostapi
 import ./nativebridge
+import pkg/openparser/regex/[parser, compiler, vm]
 
 proc isFunctionValue(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellFunction
@@ -94,6 +95,10 @@ nativebridge.init proc(module: Module) =
     module.registerFn sysMathAtan2(y: float, x: float):
       ## Math.atan2(y, x) -> number
       doubleValue(arctan2(y, x))
+
+    module.registerFn sysMathAtan(x: float):
+      ## Math.atan(x) -> number
+      doubleValue(arctan(x))
 
     module.registerFn sysMathRandom():
       ## Math.random() -> number in [0, 1)
@@ -265,9 +270,99 @@ nativebridge.init proc(module: Module) =
       discard popRoot(ctx)
       obj
 
+    module.registerFn sysNumIsInteger(v: Value):
+      ## Number.isInteger(value) -> boolean
+      if not isNumber(v):
+        return boolValue(false)
+      let d = asNumber(v)
+      boolValue(d == d and d != Inf and d != -Inf and d == trunc(d))
+
+    module.registerFn sysNumIsSafeInteger(v: Value):
+      ## Number.isSafeInteger(value) -> boolean
+      if not isNumber(v):
+        return boolValue(false)
+      let d = asNumber(v)
+      boolValue(d == d and d != Inf and d != -Inf and d == trunc(d) and
+        abs(d) <= 9007199254740991.0)
+
+    module.registerFn sysNumIsFinite(v: Value):
+      ## Number.isFinite(value) -> boolean
+      if not isNumber(v):
+        return boolValue(false)
+      let d = asNumber(v)
+      boolValue(d == d and d != Inf and d != -Inf)
+
+    module.registerFn sysNumIsNaN(v: Value):
+      ## Number.isNaN(value) -> boolean
+      boolValue(isNumber(v) and asNumber(v) != asNumber(v))
+
     module.registerFn sysArrayIsArray(v: Value):
       ## Array.isArray(value) -> boolean
       boolValue(isArrayValue(v))
+
+    module.registerFn sysObjIs(a: Value, b: Value):
+      ## Object.is(a, b) -> boolean (SameValue: NaN equals NaN,
+      ## +0 differs from -0)
+      if isNumber(a) and isNumber(b):
+        let da = asNumber(a)
+        let db = asNumber(b)
+        if da != da and db != db:
+          return boolValue(true)
+        if da == 0.0 and db == 0.0:
+          return boolValue((1.0 / da) == (1.0 / db))
+        return boolValue(da == db)
+      boolValue(jsStrictEqValue(a, b))
+
+    module.registerFn sysArrayFrom(x: Value):
+      ## Array.from(value) -> any[]
+      if isEmpty(x) or isNullOrUndefined(x):
+        return newArrayValue(ctx, 0)
+      if isBytesValue(x):
+        let arr = newArrayValue(ctx, bytesLength(x))
+        discard pushRoot(ctx, arr)
+        for i in 0 ..< bytesLength(x):
+          let bv = int32Value(int32(bytesGet(x, i)))
+          discard pushRoot(ctx, bv)
+          arrayPush(arr, bv)
+          discard popRoot(ctx)
+        discard popRoot(ctx)
+        return arr
+      if isArrayValue(x):
+        let arr = newArrayValue(ctx, arrayLength(x))
+        discard pushRoot(ctx, arr)
+        for i in 0 ..< arrayLength(x):
+          let elem = arrayGet(x, i)
+          arrayPush(arr, if isEmpty(elem) or isDeleted(elem):
+            undefinedValue() else: elem)
+        discard popRoot(ctx)
+        return arr
+      if isStringCellValue(x):
+        let flat = flattenString(ctx, x)
+        let n = stringLength(flat)
+        let arr = newArrayValue(ctx, n)
+        discard pushRoot(ctx, arr)
+        for i in 0 ..< n:
+          let cv = stringCharAt(ctx, flat, int64(i))
+          discard pushRoot(ctx, cv)
+          arrayPush(arr, cv)
+          discard popRoot(ctx)
+        discard popRoot(ctx)
+        return arr
+      if isObjectValue(x):
+        var n = 0
+        let lenVal = getProp(ctx, x, "length")
+        if isNumber(lenVal):
+          n = max(0, toIntIndex(lenVal))
+        let arr = newArrayValue(ctx, n)
+        discard pushRoot(ctx, arr)
+        for i in 0 ..< n:
+          let elem = getProp(ctx, x, $i)
+          discard pushRoot(ctx, elem)
+          arrayPush(arr, elem)
+          discard popRoot(ctx)
+        discard popRoot(ctx)
+        return arr
+      newArrayValue(ctx, 0)
 
     module.registerFn sysStrFromCharCode(codes: Value):
       ## String.fromCharCode(...codes) -> string (codes array)
@@ -297,6 +392,30 @@ nativebridge.init proc(module: Module) =
         newStringUtf16(ctx,
           cast[ptr UncheckedArray[uint16]](addr units[0]), units.len)
 
+    module.registerFn sysStrFromCodePoint(codes: Value):
+      ## String.fromCodePoint(...codePoints) -> string
+      ## (codePoints array from wrapper; RangeError out of range)
+      var units: seq[uint16] = @[]
+      for i in 0 ..< arrayLength(codes):
+        let d = jsToNumberValue(arrayGet(codes, i))
+        if d != d or d == Inf or d == -Inf or trunc(d) != d or
+            d < 0.0 or d > 1114111.0:
+          return throwError(ctx,
+            "String.fromCodePoint: invalid code point", exception,
+            "RangeError")
+        let cp = int64(d)
+        if cp > 0xFFFF:
+          let v = cp - 0x10000
+          units.add(uint16(0xD800 + (v shr 10)))
+          units.add(uint16(0xDC00 + (v and 0x3FF)))
+        else:
+          units.add(uint16(cp))
+      if units.len == 0:
+        newStringValue(ctx, nil, 0)
+      else:
+        newStringUtf16(ctx,
+          cast[ptr UncheckedArray[uint16]](addr units[0]), units.len)
+
   module.addWrapperLine("""
 const __sysMathObj = {
   floor: function(x) { return __native_sysMathFloor(x); },
@@ -315,6 +434,7 @@ const __sysMathObj = {
   tan: function(x) { return __native_sysMathTan(x); },
   pow: function(a, b) { return __native_sysMathPow(a, b); },
   atan2: function(y, x) { return __native_sysMathAtan2(y, x); },
+  atan: function(x) { return __native_sysMathAtan(x); },
   random: function() { return __native_sysMathRandom(); },
   max: function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysMathMax(arguments); },
   min: function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysMathMin(arguments); },
@@ -331,23 +451,33 @@ const __sysJSONObj = {
   parse: function(s) { return __native_sysJsonParse(s); },
   stringify: function(v) { return __native_sysJsonStringify(v); }
 };
+const __sysObjectProtoObj = {
+  hasOwnProperty: function(k) { return __native_sysObjHasOwn(this, k); }
+};
 const __sysObjectObj = {
   keys: function(o) { return __native_sysObjKeys(o); },
   values: function(o) { return __native_sysObjValues(o); },
   entries: function(o) { return __native_sysObjEntries(o); },
   assign: function(t, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysObjAssign(t, arguments); },
   hasOwn: function(o, k) { return __native_sysObjHasOwn(o, k); },
+  is: function(a, b) { return __native_sysObjIs(a, b); },
+  prototype: __sysObjectProtoObj,
   fromEntries: function(a) { return __native_sysObjFromEntries(a); }
 };
-const __sysArrayObj = {
-  isArray: function(v) { return __native_sysArrayIsArray(v); }
-};
+const __sysArrayObj = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newArray(arguments); };
+__sysArrayObj.isArray = function(v) { return __native_sysArrayIsArray(v); };
+__sysArrayObj.from = function(x) { return __native_sysArrayFrom(x); };
 const __sysStringObj = {
-  fromCharCode: function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysStrFromCharCode(arguments); }
+  fromCharCode: function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysStrFromCharCode(arguments); },
+  fromCodePoint: function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysStrFromCodePoint(arguments); }
 };
 const __sysNumberObj = {
   parseInt: function(s, r) { return __sysParseInt(s, r); },
-  parseFloat: function(s) { return __sysParseFloat(s); }
+  parseFloat: function(s) { return __sysParseFloat(s); },
+  isInteger: function(v) { return __native_sysNumIsInteger(v); },
+  isSafeInteger: function(v) { return __native_sysNumIsSafeInteger(v); },
+  isFinite: function(v) { return __native_sysNumIsFinite(v); },
+  isNaN: function(v) { return __native_sysNumIsNaN(v); }
 };
 const __sysBooleanObj = {};
 const __sysConsoleObj = {
@@ -368,6 +498,47 @@ function __makeBoundMethod(recv, implName) {
     return __native_callProto(implName, recv, arguments);
   };
 }
+const __sysUint8ArrayObj = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newUint8Array(arguments); };
+__sysUint8ArrayObj.from = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newUint8Array(arguments); };
+__sysUint8ArrayObj.of = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newUint8Array([arguments]); };
+const __sysUint8ClampedArrayObj = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newUint8ClampedArray(arguments); };
+__sysUint8ClampedArrayObj.from = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newUint8ClampedArray(arguments); };
+__sysUint8ClampedArrayObj.of = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newUint8ClampedArray([arguments]); };
+const __sysArrayBufferObj = function(n) { return __native_newArrayBuffer(n); };
+exports.Uint8Array = __sysUint8ArrayObj;
+exports.Uint8ClampedArray = __sysUint8ClampedArrayObj;
+exports.ArrayBuffer = __sysArrayBufferObj;
+const __sysRegExpObj = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newRegExp(arguments); };
+exports.RegExp = __sysRegExpObj;
+const __sysDataViewObj = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newDataView(arguments); };
+exports.DataView = __sysDataViewObj;
+function __makeCallMethod(fn) {
+  return function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {
+    var rest = [];
+    for (var i = 1; i < arguments.length; i++) rest.push(arguments[i]);
+    return __native_callFn(fn, arguments[0], rest);
+  };
+}
+function __makeApplyMethod(fn) {
+  return function(t, arr) { return __native_callFn(fn, t, arr); };
+}
+exports.__makeCallMethod = __makeCallMethod;
+exports.__makeApplyMethod = __makeApplyMethod;
+function __sysSetTimeoutFn(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {
+  var rest = [];
+  for (var i = 2; i < arguments.length; i++) rest.push(arguments[i]);
+  return __timerSetTimeout(arguments[0], arguments[1], rest);
+}
+function __sysSetIntervalFn(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {
+  var rest = [];
+  for (var i = 2; i < arguments.length; i++) rest.push(arguments[i]);
+  return __timerSetInterval(arguments[0], arguments[1], rest);
+}
+function __sysClearFn(id) { return __timerClear(id); }
+exports.SetTimeout = __sysSetTimeoutFn;
+exports.SetInterval = __sysSetIntervalFn;
+exports.ClearTimeout = __sysClearFn;
+exports.ClearInterval = __sysClearFn;
 exports.__makeBoundMethod = __makeBoundMethod;
 exports.Math = __sysMathObj;
 exports.JSON = __sysJSONObj;
@@ -386,7 +557,7 @@ exports.Process = __sysProcessObj;
       "sysMathAtan2", "sysMathRandom", "sysMathMax", "sysMathMin",
       "sysJsonParse", "sysJsonStringify", "sysObjKeys",
       "sysObjValues", "sysObjEntries", "sysObjAssign", "sysObjHasOwn",
-      "sysObjFromEntries", "sysArrayIsArray", "sysStrFromCharCode"]:
+      "sysObjFromEntries", "sysArrayIsArray", "sysArrayFrom", "sysObjIs", "sysStrFromCharCode", "sysStrFromCodePoint", "sysNumIsInteger", "sysNumIsSafeInteger", "sysNumIsFinite", "sysNumIsNaN", "sysMathAtan"]:
     module.addWrapperLine("delete exports." & internal & ";\n")
 
 # --- Per-module globals (accessors + conversions) ---------------------
@@ -394,6 +565,9 @@ exports.Process = __sysProcessObj;
 # Accessors return the system module's singleton objects; conversion
 # procs implement the global functions (parseInt family, Number(),
 # Boolean()) whose bodies moved here from the adapter hook.
+
+proc buildRegExp(rt: Runtime, patVal: Value, flagsStr: string,
+    outValue: ptr Value): cint
 
 proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
     impl: HostProcImpl]] =
@@ -415,7 +589,14 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
       ("JSON", "__sysJson"), ("Object", "__sysObject"),
       ("Array", "__sysArray"), ("String", "__sysString"),
       ("Number", "__sysNumber"), ("Boolean", "__sysBoolean"),
-      ("Console", "__sysConsole"), ("Process", "__sysProcess")]:
+      ("Console", "__sysConsole"), ("Process", "__sysProcess"),
+      ("Uint8Array", "__sysUint8Array"),
+      ("Uint8ClampedArray", "__sysUint8ClampedArray"),
+      ("ArrayBuffer", "__sysArrayBuffer"), ("RegExp", "__sysRegExp"),
+      ("DataView", "__sysDataView"), ("SetTimeout", "__sysSetTimeout"),
+      ("SetInterval", "__sysSetInterval"),
+      ("ClearTimeout", "__sysClearTimeout"),
+      ("ClearInterval", "__sysClearInterval")]:
     result.add((procName, accessor(exportName)))
 
   proc printAccessor(rtPtr: pointer, args: ptr UncheckedArray[Value],
@@ -559,6 +740,28 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
   result.add(("__sysParseFloat", parseFloatImpl))
   result.add(("__sysParseInt", parseIntImpl))
 
+  proc undefinedProc(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    discard rtPtr
+    discard args
+    discard argc
+    outValue[] = undefinedValue()
+    hostCallHandled
+
+  result.add(("__sysUndefined", undefinedProc))
+
+  proc regExpLit(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    # Regex literal from the parser: __sysRegExpLit(pattern, flags).
+    let rt = cast[Runtime](rtPtr)
+    let patVal = if argc > 0 and args != nil: args[0]
+      else: undefinedValue()
+    let flagsStr = if argc > 1 and args != nil:
+      valueStringArg(rt, args[1]) else: ""
+    buildRegExp(rt, patVal, flagsStr, outValue)
+
+  result.add(("__sysRegExpLit", regExpLit))
+
 # --- Prototype/member impls (moved from the adapter hook) ---
 # Bodies keep the exact semantics of the old hook cases; the
 # signature gains the run's ProcessState (previously the
@@ -588,13 +791,20 @@ proc arrJoinImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
   discard p
-  if argc < 1 or not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+  if argc < 1 or args == nil:
     return 0
   let sep = if argc > 1 and not isUndefined(args[1]):
     jsDisplayString(rt, args[1])
   else:
     ","
   var parts: seq[string] = @[]
+  if isBytesValue(args[0]):
+    for i in 0 ..< bytesLength(args[0]):
+      parts.add($bytesGet(args[0], i))
+    outValue[] = hostStringValue(rt, parts.join(sep))
+    return 1
+  if not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+    return 0
   for i in 0 ..< arrayLength(args[0]):
     let elem = arrayGet(args[0], i)
     parts.add(if isEmpty(elem) or isUndefined(elem) or isNull(elem): "" else: jsDisplayString(rt, elem))
@@ -605,7 +815,20 @@ proc arrReverseImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
   discard p
-  if argc < 1 or not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+  if argc < 1 or args == nil:
+    return 0
+  if isBytesValue(args[0]):
+    var blo = 0
+    var bhi = bytesLength(args[0]) - 1
+    while blo < bhi:
+      let btmp = bytesGet(args[0], blo)
+      bytesSet(args[0], blo, uint8(bytesGet(args[0], bhi)))
+      bytesSet(args[0], bhi, uint8(btmp))
+      inc blo
+      dec bhi
+    outValue[] = args[0]
+    return 1
+  if not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
     return 0
   var lo = 0
   var hi = arrayLength(args[0]) - 1
@@ -654,7 +877,21 @@ proc arrFillImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
   discard p
-  if argc < 2 or not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+  if argc < 2 or args == nil:
+    return 0
+  if isBytesValue(args[0]):
+    let blen = bytesLength(args[0])
+    var bstart = if argc > 2 and not isUndefined(args[2]): toIntIndex(args[2]) else: 0
+    var bfinish = if argc > 3 and not isUndefined(args[3]): toIntIndex(args[3]) else: blen
+    if bstart < 0: bstart = max(0, blen + bstart)
+    if bfinish < 0: bfinish = max(0, blen + bfinish)
+    bstart = clamp(bstart, 0, blen)
+    bfinish = clamp(bfinish, 0, blen)
+    for i in bstart ..< bfinish:
+      storeByteAt(args[0], i, args[1])
+    outValue[] = args[0]
+    return 1
+  if not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
     return 0
   let len = arrayLength(args[0])
   var start = if argc > 2 and not isUndefined(args[2]): toIntIndex(args[2]) else: 0
@@ -702,7 +939,21 @@ proc arrSortImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
   discard p
-  if argc < 1 or not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+  if argc < 1 or args == nil:
+    return 0
+  if isBytesValue(args[0]):
+    # Default typed array sort is numeric ascending (a comparator
+    # argument routes through the parser loop desugar instead).
+    let bn = bytesLength(args[0])
+    for i in 0 ..< bn:
+      for j in i + 1 ..< bn:
+        if bytesGet(args[0], j) < bytesGet(args[0], i):
+          let btmp = bytesGet(args[0], i)
+          bytesSet(args[0], i, uint8(bytesGet(args[0], j)))
+          bytesSet(args[0], j, uint8(btmp))
+    outValue[] = args[0]
+    return 1
+  if not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
     return 0
   for i in 0 ..< arrayLength(args[0]):
     for j in i + 1 ..< arrayLength(args[0]):
@@ -774,12 +1025,481 @@ proc strSubstrImpl(p: ProcessState, rt: Runtime,
   outValue[] = hostStringValue(rt, s[a ..< min(s.len, a + count)])
   return 1
 
-proc strSplitImpl(p: ProcessState, rt: Runtime,
+# --- RegExp helpers (openparser/regex engine, JS adapter) -------------
+# openparser/regex works on UTF-8 bytes with i/m/s options only; this
+# section adapts it to JS semantics: g/y lastIndex handling in code
+# units (byte<->unit maps), $ substitution in replace, and the String
+# match/search/split wrappers. Compiled Programs are cached by
+# (flags, pattern) for the process; a RegexVM is created per JS-level
+# operation and closed afterwards (its JIT is freed on close).
+# Documented deviations from JS (engine-level): `$` also matches
+# before a trailing newline (PCRE-style, openparser vm.anchorEndAt);
+# `.` and classes match UTF-8 bytes, so patterns that split a
+# multibyte character match bytes rather than code points (ASCII
+# behavior is exact); \s is ASCII-only in the engine.
+
+type RxFlags = object
+  global, ignoreCase, multiline, dotAll, sticky, unicode, hasIndices: bool
+
+proc rxFlagsFromBits(bits: int): RxFlags =
+  result.global = (bits and int(rxFlagGlobal)) != 0
+  result.ignoreCase = (bits and int(rxFlagIgnoreCase)) != 0
+  result.multiline = (bits and int(rxFlagMultiline)) != 0
+  result.dotAll = (bits and int(rxFlagDotAll)) != 0
+  result.sticky = (bits and int(rxFlagSticky)) != 0
+  result.unicode = (bits and int(rxFlagUnicode)) != 0
+  result.hasIndices = (bits and int(rxFlagHasIndices)) != 0
+
+proc rxFlagsBits(f: RxFlags): uint8 =
+  if f.global: result = result or rxFlagGlobal
+  if f.ignoreCase: result = result or rxFlagIgnoreCase
+  if f.multiline: result = result or rxFlagMultiline
+  if f.dotAll: result = result or rxFlagDotAll
+  if f.sticky: result = result or rxFlagSticky
+  if f.unicode: result = result or rxFlagUnicode
+  if f.hasIndices: result = result or rxFlagHasIndices
+
+proc rxOpts(f: RxFlags): RegexOptions =
+  RegexOptions(caseInsensitive: f.ignoreCase, multiLine: f.multiline,
+    dotAll: f.dotAll)
+
+proc rxErrLine(msg: string): string =
+  ## First non-empty line of an openparser compile error (their
+  ## messages carry a source-context block after the summary).
+  var i = 0
+  while i < msg.len:
+    var j = i
+    while j < msg.len and msg[j] != '\n':
+      inc j
+    if j > i:
+      return msg[i ..< j]
+    i = j + 1
+  "invalid regular expression"
+
+var rxProgramCache = initTable[string, Program]()
+
+proc rxProgram(pat: string, flags: RxFlags): tuple[ok: bool,
+    prog: Program, msg: string] =
+  let key = $int(rxFlagsBits(flags)) & "\0" & pat
+  if rxProgramCache.hasKey(key):
+    return (true, rxProgramCache[key], "")
+  let res = tryCompile(pat, rxOpts(flags))
+  if not res.ok:
+    return (false, res.prog, rxErrLine(res.error.msg))
+  rxProgramCache[key] = res.prog
+  (true, res.prog, "")
+
+proc rxSetup(rt: Runtime, patText: string, flags: RxFlags,
+    outValue: ptr Value, vm: var RegexVM): bool =
+  ## Compile (cached) and open a VM for `patText`; on failure the
+  ## SyntaxError is written to `outValue` and false returned.
+  let (ok, prog, msg) = rxProgram(patText, flags)
+  if not ok:
+    discard throwJsError(rt, outValue, "SyntaxError",
+      "Invalid regular expression: /" & patText & "/" &
+      regExpFlagsString(int(rxFlagsBits(flags))) & ": " & msg)
+    return false
+  vm = initRegexVM(prog)
+  true
+
+proc rxSetupRx(rt: Runtime, rx: Value, outValue: ptr Value,
+    vm: var RegexVM, flags: var RxFlags): bool =
+  flags = rxFlagsFromBits(regexFlags(rx))
+  rxSetup(rt, asString(rt, regexPattern(rx)), flags, outValue, vm)
+
+proc rxSetupArg(rt: Runtime, v: Value, outValue: ptr Value,
+    vm: var RegexVM, flags: var RxFlags): bool =
+  ## RegExp value -> its program; anything else compiles from its
+  ## string form with no flags (String-method conversion).
+  if isRegExpValue(v):
+    return rxSetupRx(rt, v, outValue, vm, flags)
+  flags = RxFlags()
+  rxSetup(rt, asString(rt, jsToStringValue(rt, v)), flags, outValue, vm)
+
+proc utf8DecodeAt(s: string, i: int): tuple[cp: int32, size: int] =
+  ## Decode one UTF-8 rune at byte `i` (invalid -> U+FFFD, size 1,
+  ## mirroring std/unicode rune iteration).
+  let b0 = int(uint8(s[i]))
+  if b0 < 0x80:
+    return (int32(b0), 1)
+  var size = 0
+  var cp = 0
+  if b0 in 0xC2 .. 0xDF:
+    size = 2
+    cp = b0 and 0x1F
+  elif b0 in 0xE0 .. 0xEF:
+    size = 3
+    cp = b0 and 0x0F
+  elif b0 in 0xF0 .. 0xF4:
+    size = 4
+    cp = b0 and 0x07
+  else:
+    return (0xFFFD'i32, 1)
+  if i + size > s.len:
+    return (0xFFFD'i32, 1)
+  for k in 1 ..< size:
+    let bx = int(uint8(s[i + k]))
+    if bx < 0x80 or bx > 0xBF:
+      return (0xFFFD'i32, 1)
+    cp = (cp shl 6) or (bx and 0x3F)
+  if (size == 3 and cp < 0x800) or
+      (size == 4 and (cp < 0x10000 or cp > 0x10FFFF)) or
+      (cp >= 0xD800 and cp <= 0xDFFF):
+    return (0xFFFD'i32, 1)
+  (int32(cp), size)
+
+proc rxByteMaps(s: string): tuple[byteToUnit: seq[int],
+    unitToByte: seq[int]] =
+  ## Byte offset -> UTF-16 code unit offset (mid-rune bytes floor to
+  ## their rune's first unit), and the inverse by code unit.
+  result.byteToUnit = newSeq[int](s.len + 1)
+  result.unitToByte = @[0]
+  var bi = 0
+  var ui = 0
+  while bi < s.len:
+    let (cp, size) = utf8DecodeAt(s, bi)
+    let units = if cp > 0xFFFF: 2 else: 1
+    for k in 0 ..< size:
+      result.byteToUnit[bi + k] = ui
+    bi += size
+    ui += units
+    result.unitToByte.add(bi)
+    if units == 2:
+      result.unitToByte.add(bi)
+  result.byteToUnit[s.len] = ui
+
+proc rxNextBoundary(s: string, pos: int): int =
+  ## Byte position after the rune starting at `pos` (pos+1 at end).
+  if pos >= s.len: pos + 1
+  else: pos + utf8DecodeAt(s, pos).size
+
+proc rxSlice(s: string, lo, hi: int): string =
+  if hi > lo: s[lo ..< hi] else: ""
+
+proc buildMatchArray(p: ProcessState, rt: Runtime, subj: Value,
+    text: string, maps: tuple[byteToUnit: seq[int], unitToByte: seq[int]],
+    m: MatchResult): Value =
+  let nGroups = groupCount(m)
+  let arr = newArrayValue(rt, 1 + nGroups)
+  discard pushRoot(rt, arr)
+  discard pushRoot(rt, subj)
+  proc pushPart(lo, hi: int, matched: bool) =
+    var v: Value
+    if not matched:
+      v = undefinedValue()
+    else:
+      v = hostStringValue(rt, rxSlice(text, lo, hi))
+    discard pushRoot(rt, v)
+    arrayPush(arr, v)
+    discard popRoot(rt)
+  pushPart(m.start, m.stop, m.matched)
+  for gi in 1 .. nGroups:
+    let g = m.group(gi)
+    pushPart(g.start, g.stop, g.matched)
+  arrPropSet(p, rt, arr, "index",
+    int32Value(int32(maps.byteToUnit[clamp(m.start, 0, text.len)])))
+  arrPropSet(p, rt, arr, "input", subj)
+  arrPropSet(p, rt, arr, "groups", undefinedValue())
+  discard popRoot(rt)
+  discard popRoot(rt)
+  arr
+
+proc regexExecImpl(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], argc: int32,
+  outValue: ptr Value): cint =
+  if argc < 2 or args == nil or not isRegExpValue(args[0]):
+    return 0
+  let rx = args[0]
+  var flags: RxFlags
+  var vm: RegexVM
+  if not rxSetupRx(rt, rx, outValue, vm, flags):
+    return hostCallThrow
+  defer: closeRegexVM(vm)
+  let subjStr = jsToStringValue(rt, args[1])
+  let text = asString(rt, subjStr)
+  let maps = rxByteMaps(text)
+  let useLast = flags.global or flags.sticky
+  var byteStart = 0
+  if useLast:
+    let last = regexLastIndex(rx)
+    let maxUnit = maps.unitToByte.len - 1
+    if last < 0 or last > maxUnit:
+      setRegexLastIndex(rx, 0)
+      outValue[] = nullValue()
+      return 1
+    byteStart = maps.unitToByte[int(last)]
+  var m = vm.find(text, byteStart)
+  if m.matched and flags.sticky and m.start != byteStart:
+    m = noMatch()
+  if not m.matched:
+    if useLast:
+      setRegexLastIndex(rx, 0)
+    outValue[] = nullValue()
+    return 1
+  if useLast:
+    setRegexLastIndex(rx, int64(maps.byteToUnit[m.stop]))
+  outValue[] = buildMatchArray(p, rt, subjStr, text, maps, m)
+  return 1
+
+proc regexTestImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
   discard p
-  if argc < 1 or not isStringCellValue(args[0]):
+  if argc < 2 or args == nil or not isRegExpValue(args[0]):
     return 0
+  let rx = args[0]
+  var flags: RxFlags
+  var vm: RegexVM
+  if not rxSetupRx(rt, rx, outValue, vm, flags):
+    return hostCallThrow
+  defer: closeRegexVM(vm)
+  let text = asString(rt, jsToStringValue(rt, args[1]))
+  let maps = rxByteMaps(text)
+  let useLast = flags.global or flags.sticky
+  var byteStart = 0
+  if useLast:
+    let last = regexLastIndex(rx)
+    let maxUnit = maps.unitToByte.len - 1
+    if last < 0 or last > maxUnit:
+      setRegexLastIndex(rx, 0)
+      outValue[] = boolValue(false)
+      return 1
+    byteStart = maps.unitToByte[int(last)]
+  var m = vm.find(text, byteStart)
+  if m.matched and flags.sticky and m.start != byteStart:
+    m = noMatch()
+  if useLast:
+    setRegexLastIndex(rx, if m.matched: int64(maps.byteToUnit[m.stop]) else: 0)
+  outValue[] = boolValue(m.matched)
+  return 1
+
+proc strMatchImpl(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], argc: int32,
+  outValue: ptr Value): cint =
+  if argc < 2 or args == nil or not isStringCellValue(args[0]):
+    return 0
+  var vm: RegexVM
+  var flags: RxFlags
+  if not rxSetupArg(rt, args[1], outValue, vm, flags):
+    return hostCallThrow
+  defer: closeRegexVM(vm)
+  let subj = args[0]
+  let text = asString(rt, subj)
+  let maps = rxByteMaps(text)
+  if flags.global:
+    let arr = newArrayValue(rt, 0)
+    discard pushRoot(rt, arr)
+    var pos = 0
+    var count = 0
+    while pos <= text.len:
+      let m = vm.find(text, pos)
+      if not m.matched:
+        break
+      let sv = hostStringValue(rt, rxSlice(text, m.start, m.stop))
+      discard pushRoot(rt, sv)
+      arrayPush(arr, sv)
+      discard popRoot(rt)
+      inc count
+      pos = if m.stop == m.start: rxNextBoundary(text, m.stop) else: m.stop
+    discard popRoot(rt)
+    outValue[] = if count == 0: nullValue() else: arr
+    return 1
+  let m = vm.find(text, 0)
+  if not m.matched:
+    outValue[] = nullValue()
+    return 1
+  outValue[] = buildMatchArray(p, rt, subj, text, maps, m)
+  return 1
+
+proc strSearchImpl(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], argc: int32,
+  outValue: ptr Value): cint =
+  discard p
+  if argc < 2 or args == nil or not isStringCellValue(args[0]):
+    return 0
+  var vm: RegexVM
+  var flags: RxFlags
+  if not rxSetupArg(rt, args[1], outValue, vm, flags):
+    return hostCallThrow
+  defer: closeRegexVM(vm)
+  let text = asString(rt, args[0])
+  let maps = rxByteMaps(text)
+  let m = vm.find(text, 0)
+  outValue[] = int32Value(if m.matched:
+    int32(maps.byteToUnit[m.start]) else: -1)
+  return 1
+
+proc replacementText(p: ProcessState, rt: Runtime, repl: Value,
+    subjVal: Value, text: string,
+    maps: tuple[byteToUnit: seq[int], unitToByte: seq[int]],
+    m: MatchResult, outValue: ptr Value): tuple[ok: bool, text: string] =
+  discard p
+  if isCell(repl) and kindOfCell(repl) == cellFunction:
+    var argv: seq[Value] = @[]
+    var rooted = 0
+    proc pushArg(v: Value) =
+      argv.add(v)
+      discard pushRoot(rt, v)
+      inc rooted
+    pushArg(hostStringValue(rt, rxSlice(text, m.start, m.stop)))
+    for gi in 1 .. groupCount(m):
+      let g = m.group(gi)
+      if g.matched:
+        pushArg(hostStringValue(rt, rxSlice(text, g.start, g.stop)))
+      else:
+        pushArg(undefinedValue())
+    pushArg(int32Value(int32(maps.byteToUnit[clamp(m.start, 0, text.len)])))
+    pushArg(subjVal)
+    let (res, status) = callJsFunction(rt, repl, argv, undefinedValue())
+    for _ in 0 ..< rooted:
+      discard popRoot(rt)
+    if status == runUncaughtThrow:
+      outValue[] = res
+      return (false, "")
+    if status notin {runDone, runReturn}:
+      discard throwJsError(rt, outValue, "Error",
+        "replace callback failed")
+      return (false, "")
+    return (true, asString(rt, jsToStringValue(rt, res)))
+  let tpl = asString(rt, jsToStringValue(rt, repl))
+  var result = ""
+  var i = 0
+  while i < tpl.len:
+    let c = tpl[i]
+    if c != '$' or i + 1 >= tpl.len:
+      result.add(c)
+      inc i
+      continue
+    let nxt = tpl[i + 1]
+    if nxt == '$':
+      result.add('$')
+      inc i, 2
+    elif nxt == '&':
+      result.add(rxSlice(text, m.start, m.stop))
+      inc i, 2
+    elif nxt == '`':
+      result.add(rxSlice(text, 0, m.start))
+      inc i, 2
+    elif nxt == '\'':
+      result.add(rxSlice(text, m.stop, text.len))
+      inc i, 2
+    elif nxt in {'0'..'9'}:
+      let d1 = ord(nxt) - ord('0')
+      var used = 2
+      var gnum = d1
+      if i + 2 < tpl.len and tpl[i + 2] in {'0'..'9'}:
+        let nn = d1 * 10 + (ord(tpl[i + 2]) - ord('0'))
+        if nn >= 1 and nn <= groupCount(m):
+          gnum = nn
+          used = 3
+      if gnum >= 1 and gnum <= groupCount(m):
+        let g = m.group(gnum)
+        if g.matched:
+          result.add(rxSlice(text, g.start, g.stop))
+        i += used
+      else:
+        result.add(c)
+        inc i
+    else:
+      result.add(c)
+      inc i
+  (true, result)
+
+proc regexReplace(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], outValue: ptr Value): cint =
+  let rx = args[1]
+  var vm: RegexVM
+  var flags: RxFlags
+  if not rxSetupRx(rt, rx, outValue, vm, flags):
+    return hostCallThrow
+  defer: closeRegexVM(vm)
+  let subjVal = args[0]
+  let text = asString(rt, subjVal)
+  let maps = rxByteMaps(text)
+  var result = ""
+  var lastEnd = 0
+  var pos = 0
+  while pos <= text.len:
+    let m = vm.find(text, pos)
+    if not m.matched:
+      break
+    result.add(rxSlice(text, lastEnd, m.start))
+    let (ok, replText) = replacementText(p, rt, args[2], subjVal, text,
+      maps, m, outValue)
+    if not ok:
+      return hostCallThrow
+    result.add(replText)
+    lastEnd = m.stop
+    if not flags.global:
+      break
+    pos = if m.stop == m.start: rxNextBoundary(text, m.stop) else: m.stop
+  result.add(rxSlice(text, lastEnd, text.len))
+  outValue[] = hostStringValue(rt, result)
+  return 1
+
+proc regexSplit(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], argc: int32,
+  outValue: ptr Value): cint =
+  let rx = args[1]
+  var vm: RegexVM
+  var flags: RxFlags
+  if not rxSetupRx(rt, rx, outValue, vm, flags):
+    return hostCallThrow
+  defer: closeRegexVM(vm)
+  discard flags
+  let text = asString(rt, args[0])
+  let limit = if argc > 2 and not isUndefined(args[2]):
+    toIntIndex(args[2]) else: 0
+  let arr = newArrayValue(rt, 0)
+  discard pushRoot(rt, arr)
+  proc pushPart(lo, hi: int) =
+    let sv = hostStringValue(rt, rxSlice(text, lo, hi))
+    discard pushRoot(rt, sv)
+    arrayPush(arr, sv)
+    discard popRoot(rt)
+  proc pushUndef() =
+    let uv = undefinedValue()
+    discard pushRoot(rt, uv)
+    arrayPush(arr, uv)
+    discard popRoot(rt)
+  var lastEnd = 0
+  var pos = 0
+  var done = false
+  while pos <= text.len and not done:
+    let m = vm.find(text, pos)
+    if not m.matched:
+      break
+    if m.start == m.stop and m.start == lastEnd:
+      pos = rxNextBoundary(text, m.stop)
+      continue
+    pushPart(lastEnd, m.start)
+    if limit > 0 and arrayLength(arr) >= limit:
+      done = true
+      break
+    for gi in 1 .. groupCount(m):
+      if limit > 0 and arrayLength(arr) >= limit:
+        done = true
+        break
+      let g = m.group(gi)
+      if g.matched:
+        pushPart(g.start, g.stop)
+      else:
+        pushUndef()
+    lastEnd = m.stop
+    pos = m.stop
+  if not done:
+    pushPart(lastEnd, text.len)
+  discard popRoot(rt)
+  outValue[] = arr
+  return 1
+
+proc strSplitImpl(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], argc: int32,
+  outValue: ptr Value): cint =
+  if argc < 1 or args == nil or not isStringCellValue(args[0]):
+    return 0
+  if argc > 1 and isRegExpValue(args[1]):
+    return regexSplit(p, rt, args, argc, outValue)
   let s = asString(rt, args[0])
   let sep = if argc > 1 and not isUndefined(args[1]): jsDisplayString(rt, args[1]) else: ""
   let limit = if argc > 2 and not isUndefined(args[2]): toIntIndex(args[2]) else: 0
@@ -878,16 +1598,38 @@ proc strRepeatImpl(p: ProcessState, rt: Runtime,
 proc strReplaceImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
-  discard p
-  if argc < 3 or not isStringCellValue(args[0]):
+  if argc < 3 or args == nil or not isStringCellValue(args[0]):
     return 0
+  if isRegExpValue(args[1]):
+    return regexReplace(p, rt, args, outValue)
   let s = asString(rt, args[0])
   let w = jsDisplayString(rt, args[1])
+  if isCell(args[2]) and kindOfCell(args[2]) == cellFunction:
+    # String pattern with a function replacer: fn(match, offset, str).
+    let at = if w.len == 0: 0 else: strutils.find(s, w)
+    if at < 0:
+      outValue[] = args[0]
+      return 1
+    let matchVal = hostStringValue(rt, w)
+    discard pushRoot(rt, matchVal)
+    let (res, status) = callJsFunction(rt, args[2],
+      [matchVal, int32Value(int32(at)), args[0]], undefinedValue())
+    discard popRoot(rt)
+    if status == runUncaughtThrow:
+      outValue[] = res
+      return hostCallThrow
+    if status notin {runDone, runReturn}:
+      return throwJsError(rt, outValue, "Error",
+        "replace callback failed")
+    let replText = asString(rt, jsToStringValue(rt, res))
+    outValue[] = hostStringValue(rt,
+      s[0 ..< at] & replText & s[at + w.len ..< s.len])
+    return 1
   let r = jsDisplayString(rt, args[2])
   if w.len == 0:
     outValue[] = hostStringValue(rt, r & s)
   else:
-    let at = s.find(w)
+    let at = strutils.find(s, w)
     outValue[] = if at >= 0:
       hostStringValue(rt, s[0 ..< at] & r & s[at + w.len ..< s.len])
     else:
@@ -960,6 +1702,14 @@ proc arrSpreadImpl(p: ProcessState, rt: Runtime,
       arrayPush(arr, ch)
       discard popRoot(rt)
     discard popRoot(rt)
+    discard popRoot(rt)
+    outValue[] = arr
+    return 1
+  if isBytesValue(src):
+    let arr = newArrayValue(rt, bytesLength(src))
+    discard pushRoot(rt, arr)
+    for i in 0 ..< bytesLength(src):
+      arrayPush(arr, int32Value(int32(bytesGet(src, i))))
     discard popRoot(rt)
     outValue[] = arr
     return 1
@@ -1108,6 +1858,10 @@ proc deletePropImpl(p: ProcessState, rt: Runtime,
       arraySet(target, idx, emptyValue())
     outValue[] = boolValue(true)
     return 1
+  if isBytesValue(target) or isArrayBufferValue(target):
+    # Typed array elements and ArrayBuffer props are non-configurable.
+    outValue[] = boolValue(false)
+    return 1
   outValue[] = boolValue(true)
   return 1
 
@@ -1152,6 +1906,18 @@ proc jsSliceImpl(p: ProcessState, rt: Runtime,
       arrayPush(res, arrayGet(v, i))
     discard popRoot(rt)
     outValue[] = res
+    return 1
+  if isBytesValue(v):
+    let n = bytesLength(v)
+    let lo = if argc > 1 and not (isEmpty(args[1]) or isNullOrUndefined(args[1])):
+      resolveSliceIndex(toIntIndex(args[1]), n) else: 0
+    let hi = if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
+      resolveSliceIndex(toIntIndex(args[2]), n) else: n
+    if hi <= lo:
+      outValue[] = uint8ArrayFromBytes(rt, nil, 0, bytesClamped(v))
+    else:
+      let all = bytesToString(v)
+      outValue[] = bytesValue(rt, all[lo ..< hi], bytesClamped(v))
     return 1
   if isStringCellValue(v):
     let units = stringUnitsOf(rt, v)
@@ -1214,6 +1980,19 @@ proc jsIndexOfImpl(p: ProcessState, rt: Runtime,
       toIntIndex(args[2]) else: 0
     outValue[] = int32Value(int32(indexInArray(rt, v, args[1], start, false)))
     return 1
+  if isBytesValue(v):
+    let n = bytesLength(v)
+    var start = if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
+      toIntIndex(args[2]) else: 0
+    if start < 0: start = max(0, n + start)
+    let needle = toUint8Value(args[1])
+    var found = -1
+    for i in start ..< n:
+      if uint8(bytesGet(v, i)) == needle:
+        found = i
+        break
+    outValue[] = int32Value(int32(found))
+    return 1
   if isStringCellValue(v):
     let hay = asString(rt, v)
     let needle = valueStringArg(rt, args[1])
@@ -1239,6 +2018,20 @@ proc jsLastIndexOfImpl(p: ProcessState, rt: Runtime,
       let raw = toIntIndex(args[2])
       start = if raw < 0: n + raw else: min(raw, n - 1)
     outValue[] = int32Value(int32(indexInArray(rt, v, args[1], start, true)))
+    return 1
+  if isBytesValue(v):
+    let n = bytesLength(v)
+    var start = n - 1
+    if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
+      let raw = toIntIndex(args[2])
+      start = if raw < 0: n + raw else: min(raw, n - 1)
+    let needle = toUint8Value(args[1])
+    var found = -1
+    for i in countdown(min(start, n - 1), 0):
+      if uint8(bytesGet(v, i)) == needle:
+        found = i
+        break
+    outValue[] = int32Value(int32(found))
     return 1
   if isStringCellValue(v):
     let hay = asString(rt, v)
@@ -1267,6 +2060,19 @@ proc jsIncludesImpl(p: ProcessState, rt: Runtime,
       toIntIndex(args[2]) else: 0
     outValue[] = boolValue(indexInArray(rt, v, args[1], start, false) >= 0)
     return 1
+  if isBytesValue(v):
+    let n = bytesLength(v)
+    var start = if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
+      toIntIndex(args[2]) else: 0
+    if start < 0: start = max(0, n + start)
+    let needle = toUint8Value(args[1])
+    var found = false
+    for i in start ..< n:
+      if uint8(bytesGet(v, i)) == needle:
+        found = true
+        break
+    outValue[] = boolValue(found)
+    return 1
   if isStringCellValue(v):
     let hay = asString(rt, v)
     let needle = valueStringArg(rt, args[1])
@@ -1291,6 +2097,14 @@ proc jsAtImpl(p: ProcessState, rt: Runtime,
     let idx = if raw < 0: n + raw else: raw
     if idx >= 0 and idx < n:
       outValue[] = arrayGet(v, idx)
+    else:
+      outValue[] = undefinedValue()
+    return 1
+  if isBytesValue(v):
+    let n = bytesLength(v)
+    let idx = if raw < 0: n + raw else: raw
+    if idx >= 0 and idx < n:
+      outValue[] = int32Value(int32(bytesGet(v, idx)))
     else:
       outValue[] = undefinedValue()
     return 1
@@ -1437,6 +2251,38 @@ proc makeSysConsoleLogProc*(p: ProcessState): HostProcImpl =
     outValue[] = undefinedValue()
     hostCallHandled
 
+proc makeCallFnProc*(p: ProcessState): HostProcImpl =
+  ## `__native_callFn(fn, thisArg, argsArray)` (system module scope):
+  ## Function.prototype call/apply dispatch. Throws propagate
+  ## verbatim through the host-call throw channel.
+  discard p
+  result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint =
+    let rt = cast[Runtime](rtPtr)
+    if argc < 3 or args == nil or not isCell(args[0]) or
+        kindOfCell(args[0]) != cellFunction:
+      outValue[] = makeJsErrorValue(rt, "TypeError",
+        "value is not a function")
+      return hostCallThrow
+    var argv: seq[Value] = @[]
+    if isArrayValue(args[2]):
+      for i in 0 ..< arrayLength(args[2]):
+        argv.add(arrayGet(args[2], i))
+    discard pushRoot(rt, args[0])
+    discard pushRoot(rt, args[1])
+    let (res, status) = callJsFunction(rt, args[0], argv, args[1])
+    discard popRoot(rt)
+    discard popRoot(rt)
+    if status == runUncaughtThrow:
+      outValue[] = res
+      return hostCallThrow
+    if status notin {runDone, runReturn, runSuspended}:
+      outValue[] = makeJsErrorValue(rt, "Error",
+        "function invocation failed")
+      return hostCallThrow
+    outValue[] = res
+    hostCallHandled
+
 when defined(posix):
   var environPosix {.importc: "environ".}: cstringArray
 
@@ -1502,6 +2348,411 @@ proc makeSysProcessProcs*(p: ProcessState): seq[tuple[name: string,
   result.add(("__native_sysProcessEnv", envProc))
   result.add(("__native_sysProcessExit", exitProc))
 
+# --- Typed array impls and constructors -------------------------------
+
+proc byteListFor(rt: Runtime, src: Value, clamped: bool): string =
+  ## Host bytes for a typed-array constructor/`set` source, with
+  ## elements converted under the target's wrap/clamp rule.
+  proc convert(v: Value): char =
+    char(if clamped: toClampedByte(v) else: toUint8Value(v))
+  if isBytesValue(src):
+    return bytesToString(src)
+  if isArrayBufferValue(src):
+    let (ok, s) = valueBytes(rt, src)
+    return if ok: s else: ""
+  if isArrayValue(src):
+    result = newString(arrayLength(src))
+    for i in 0 ..< arrayLength(src):
+      let elem = arrayGet(src, i)
+      result[i] = if isEmpty(elem) or isDeleted(elem): '\0'
+        else: convert(elem)
+    return
+  if isStringCellValue(src):
+    let units = stringUnitsOf(rt, src)
+    result = newString(units.len)
+    for i, u in units:
+      result[i] = convert(int32Value(u))
+    return
+  if isObjectValue(src):
+    var n = 0
+    let lenVal = getProp(rt, src, "length")
+    if isNumber(lenVal):
+      n = max(0, toIntIndex(lenVal))
+    result = newString(n)
+    for i in 0 ..< n:
+      result[i] = convert(getProp(rt, src, $i))
+    return
+  ""
+
+proc bytesSubarrayImpl(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], argc: int32,
+  outValue: ptr Value): cint =
+  discard p
+  if argc < 1 or args == nil or not isBytesValue(args[0]):
+    return 0
+  let v = args[0]
+  let n = bytesLength(v)
+  let lo = if argc > 1 and not (isEmpty(args[1]) or
+      isNullOrUndefined(args[1])):
+    resolveSliceIndex(toIntIndex(args[1]), n) else: 0
+  let hi = if argc > 2 and not (isEmpty(args[2]) or
+      isNullOrUndefined(args[2])):
+    resolveSliceIndex(toIntIndex(args[2]), n) else: n
+  let len = max(0, hi - lo)
+  outValue[] = newUint8ArrayValue(rt, bytesBuffer(v),
+    bytesByteOffset(v) + lo, len, bytesClamped(v))
+  return 1
+
+proc bytesSetImpl(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], argc: int32,
+  outValue: ptr Value): cint =
+  discard p
+  if argc < 2 or args == nil or not isBytesValue(args[0]):
+    return 0
+  var offset = 0
+  if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
+    offset = toIntIndex(args[2])
+  let data = byteListFor(rt, args[1], bytesClamped(args[0]))
+  if offset < 0 or offset + data.len > bytesLength(args[0]):
+    return throwJsError(rt, outValue, "RangeError",
+      "offset is out of bounds")
+  for i in 0 ..< data.len:
+    bytesSet(args[0], offset + i, uint8(data[i]))
+  outValue[] = undefinedValue()
+  return 1
+
+proc bytesToStringImpl(p: ProcessState, rt: Runtime,
+  args: ptr UncheckedArray[Value], argc: int32,
+  outValue: ptr Value): cint =
+  discard p
+  if argc < 1 or args == nil or not isBytesValue(args[0]):
+    return 0
+  outValue[] = hostStringValue(rt, asString(rt,
+    jsToStringValue(rt, args[0])))
+  return 1
+
+proc buildTypedArray(rt: Runtime, argsArr: Value, clamped: bool,
+    outValue: ptr Value): cint =
+  ## `new Uint8Array(...)` / `new Uint8ClampedArray(...)` body over
+  ## the packed arguments array from the wrapper.
+  let n = if isArrayValue(argsArr): arrayLength(argsArr) else: 0
+  if n == 0:
+    outValue[] = uint8ArrayFromBytes(rt, nil, 0, clamped)
+    return 1
+  let first = arrayGet(argsArr, 0)
+  if isArrayBufferValue(first):
+    let bufLen = arrayBufferLength(first)
+    var offset = 0
+    if n > 1:
+      let offVal = arrayGet(argsArr, 1)
+      if not (isEmpty(offVal) or isNullOrUndefined(offVal)):
+        offset = toIntIndex(offVal)
+    if offset < 0 or offset > bufLen:
+      return throwJsError(rt, outValue, "RangeError",
+        "byteOffset out of bounds")
+    var len = bufLen - offset
+    if n > 2:
+      let lenVal = arrayGet(argsArr, 2)
+      if not (isEmpty(lenVal) or isNullOrUndefined(lenVal)):
+        len = toIntIndex(lenVal)
+        if len < 0 or offset + len > bufLen:
+          return throwJsError(rt, outValue, "RangeError",
+            "length out of bounds")
+    outValue[] = newUint8ArrayValue(rt, first, offset, len, clamped)
+    return 1
+  if isNumber(first) or isBool(first):
+    let d = jsToNumberValue(first)
+    if d != d:
+      outValue[] = uint8ArrayFromBytes(rt, nil, 0, clamped)
+      return 1
+    if d < 0.0:
+      return throwJsError(rt, outValue, "RangeError",
+        "length cannot be negative")
+    if d == Inf or d > 268435456.0:
+      return throwJsError(rt, outValue, "RangeError",
+        "length too large")
+    let len = int(trunc(d))
+    let buf = newArrayBufferValue(rt, len)
+    discard pushRoot(rt, buf)
+    outValue[] = newUint8ArrayValue(rt, buf, 0, len, clamped)
+    discard popRoot(rt)
+    return 1
+  let data = byteListFor(rt, first, clamped)
+  outValue[] = bytesValue(rt, data, clamped)
+  1
+
+proc makeArrayCtorProc*(p: ProcessState): HostProcImpl =
+  ## `__native_newArray(argsArray)`: `new Array(...)` / `Array(...)`
+  ## (system module scope).
+  discard p
+  result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint =
+    let rt = cast[Runtime](rtPtr)
+    let argsArr = if argc > 0 and args != nil: args[0]
+      else: undefinedValue()
+    let n = if isArrayValue(argsArr): arrayLength(argsArr) else: 0
+    if n == 1 and isNumber(arrayGet(argsArr, 0)):
+      let d = asNumber(arrayGet(argsArr, 0))
+      if d != d:
+        outValue[] = newArrayValue(rt, 0)
+        return hostCallHandled
+      if d < 0.0 or d > 4294967295.0:
+        outValue[] = makeJsErrorValue(rt, "RangeError",
+          "Invalid array length")
+        return hostCallThrow
+      let len = int(trunc(d))
+      if len > 268435456:
+        outValue[] = makeJsErrorValue(rt, "RangeError",
+          "Invalid array length")
+        return hostCallThrow
+      let arr = newArrayValue(rt, len)
+      if len > 0:
+        arraySetLength(arr, len)
+      outValue[] = arr
+      return hostCallHandled
+    let arr = newArrayValue(rt, n)
+    discard pushRoot(rt, arr)
+    for i in 0 ..< n:
+      let elem = arrayGet(argsArr, i)
+      discard pushRoot(rt, elem)
+      arrayPush(arr, elem)
+      discard popRoot(rt)
+    discard popRoot(rt)
+    outValue[] = arr
+    hostCallHandled
+
+proc makeTypedArrayProcs*(p: ProcessState): seq[tuple[name: string,
+    impl: HostProcImpl]] =
+  ## `__native_newUint8Array(argsArray)` and friends for the system
+  ## module (declared by the loader, like `__native_callProto`).
+  discard p
+  result = @[]
+
+  proc mk(clamped: bool): HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      let arr = if argc > 0 and args != nil: args[0]
+        else: undefinedValue()
+      buildTypedArray(rt, arr, clamped, outValue)
+
+  proc bufferProc(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let d = if argc > 0 and args != nil: jsToNumberValue(args[0])
+      else: 0.0
+    if d != d:
+      outValue[] = newArrayBufferValue(rt, 0)
+      return hostCallHandled
+    if d < 0.0:
+      return throwJsError(rt, outValue, "RangeError",
+        "length cannot be negative")
+    if d == Inf or d > 268435456.0:
+      return throwJsError(rt, outValue, "RangeError",
+        "length too large")
+    outValue[] = newArrayBufferValue(rt, int(trunc(d)))
+    hostCallHandled
+
+  result.add(("__native_newUint8Array", mk(false)))
+  result.add(("__native_newUint8ClampedArray", mk(true)))
+  result.add(("__native_newArrayBuffer", bufferProc))
+
+proc buildRegExp(rt: Runtime, patVal: Value, flagsStr: string,
+    outValue: ptr Value): cint =
+  ## Validate and mint a RegExp cell from a pattern value (string
+  ## cell or convertible) and a flags string.
+  let (fok, fbits, fmsg) = parseRegExpFlags(flagsStr)
+  let patCell = if isStringCellValue(patVal): patVal
+    else: jsToStringValue(rt, patVal)
+  let patText = asString(rt, patCell)
+  if not fok:
+    return throwJsError(rt, outValue, "SyntaxError",
+      "Invalid regular expression: /" & patText & "/" & flagsStr &
+      ": " & fmsg)
+  let flags = rxFlagsFromBits(fbits)
+  let (ok, _, msg) = rxProgram(patText, flags)
+  if not ok:
+    return throwJsError(rt, outValue, "SyntaxError",
+      "Invalid regular expression: /" & patText & "/" & flagsStr &
+      ": " & msg)
+  discard pushRoot(rt, patCell)
+  outValue[] = newRegExpValue(rt, patCell, rxFlagsBits(flags))
+  discard popRoot(rt)
+  hostCallHandled
+
+proc makeRegExpCtorProc*(p: ProcessState): HostProcImpl =
+  ## `__native_newRegExp(argsArray)` for the system module:
+  ## `new RegExp(pattern[, flags])` / `RegExp(pattern[, flags])`.
+  discard p
+  result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint =
+    let rt = cast[Runtime](rtPtr)
+    let argsArr = if argc > 0 and args != nil: args[0]
+      else: undefinedValue()
+    let n = if isArrayValue(argsArr): arrayLength(argsArr) else: 0
+    var source: Value
+    var flagsStr = ""
+    var flagsGiven = false
+    if n > 0:
+      source = arrayGet(argsArr, 0)
+    else:
+      source = undefinedValue()
+    if n > 1:
+      let fv = arrayGet(argsArr, 1)
+      if not (isEmpty(fv) or isUndefined(fv)):
+        flagsStr = valueStringArg(rt, fv)
+        flagsGiven = true
+    if isRegExpValue(source) and not flagsGiven:
+      let pat = regexPattern(source)
+      discard pushRoot(rt, pat)
+      outValue[] = newRegExpValue(rt, pat, uint8(regexFlags(source)))
+      discard popRoot(rt)
+      return hostCallHandled
+    if isRegExpValue(source):
+      source = regexPattern(source)
+    if isEmpty(source) or isUndefined(source):
+      source = hostStringValue(rt, "(?:)")
+    buildRegExp(rt, source, flagsStr, outValue)
+
+# --- DataView -----------------------------------------------------------
+
+proc makeDataViewCtorProc*(p: ProcessState): HostProcImpl =
+  ## `__native_newDataView(argsArray)`: `new DataView(buffer[,
+  ## byteOffset[, byteLength]])` over an ArrayBuffer or typed array.
+  discard p
+  result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint =
+    let rt = cast[Runtime](rtPtr)
+    let argsArr = if argc > 0 and args != nil: args[0]
+      else: undefinedValue()
+    let n = if isArrayValue(argsArr): arrayLength(argsArr) else: 0
+    if n < 1:
+      return throwJsError(rt, outValue, "TypeError",
+        "First argument to DataView constructor must be an ArrayBuffer")
+    let first = arrayGet(argsArr, 0)
+    var buffer: Value
+    var baseOffset = 0
+    var avail = 0
+    if isArrayBufferValue(first):
+      buffer = first
+      avail = arrayBufferLength(first)
+    elif isBytesValue(first):
+      buffer = bytesBuffer(first)
+      baseOffset = bytesByteOffset(first)
+      avail = bytesLength(first)
+    else:
+      return throwJsError(rt, outValue, "TypeError",
+        "First argument to DataView constructor must be an ArrayBuffer")
+    var rel = 0
+    if n > 1:
+      let ov = arrayGet(argsArr, 1)
+      if not (isEmpty(ov) or isNullOrUndefined(ov)):
+        rel = toIntIndex(ov)
+    if rel < 0 or rel > avail:
+      return throwJsError(rt, outValue, "RangeError",
+        "byteOffset out of bounds")
+    var len = avail - rel
+    if n > 2:
+      let lv = arrayGet(argsArr, 2)
+      if not (isEmpty(lv) or isNullOrUndefined(lv)):
+        len = toIntIndex(lv)
+        if len < 0 or rel + len > avail:
+          return throwJsError(rt, outValue, "RangeError",
+            "byteLength out of bounds")
+    discard pushRoot(rt, buffer)
+    outValue[] = newDataViewValue(rt, buffer, baseOffset + rel, len)
+    discard popRoot(rt)
+    hostCallHandled
+
+proc dvView(rt: Runtime, dv: Value): Value =
+  ## Fresh typed array view over the DataView region for byte ops.
+  newUint8ArrayValue(rt, dataviewBuffer(dv), dataviewByteOffset(dv),
+    dataviewByteLength(dv))
+
+proc dvAssemble(view: Value, off: int, size: int, le: bool): uint64 =
+  for i in 0 ..< size:
+    let b = uint64(bytesGet(view, off + i))
+    if le:
+      result = result or (b shl (8 * i))
+    else:
+      result = (result shl 8) or b
+
+proc dvDisassemble(view: Value, off: int, size: int, le: bool,
+    u: uint64) =
+  for i in 0 ..< size:
+    let shift = if le: 8 * i else: 8 * (size - 1 - i)
+    bytesSet(view, off + i, uint8((u shr shift) and 0xFF))
+
+proc dvOffset(args: ptr UncheckedArray[Value], outValue: ptr Value,
+    rt: Runtime, dv: Value, size: int): tuple[ok: bool, off: int] =
+  let off = toIntIndex(args[1])
+  if off < 0 or off + size > dataviewByteLength(dv):
+    discard throwJsError(rt, outValue, "RangeError",
+      "offset is out of bounds")
+    return (false, 0)
+  (true, off)
+
+type
+  BuiltinImpl* = proc (p: ProcessState, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.closure.}
+
+proc dvGetImpl(size: int, signed: bool, isFloat: bool): BuiltinImpl =
+  result = proc (p: ProcessState, rt: Runtime,
+      args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint {.closure.} =
+    discard p
+    if argc < 2 or args == nil or not isDataViewValue(args[0]):
+      return 0
+    let dv = args[0]
+    let (ok, off) = dvOffset(args, outValue, rt, dv, size)
+    if not ok:
+      return hostCallThrow
+    let le = argc > 2 and isTruthyValue(args[2])
+    let u = dvAssemble(dvView(rt, dv), off, size, le)
+    if isFloat:
+      if size == 4:
+        outValue[] = doubleValue(float64(cast[float32](uint32(u))))
+      else:
+        outValue[] = doubleValue(cast[float64](u))
+    elif signed:
+      let bits = int64(u)
+      let v = if size < 8 and (u and (1'u64 shl (8 * size - 1))) != 0:
+        bits - int64(1'u64 shl (8 * size))
+      else:
+        bits
+      outValue[] = if v >= int64(low(int32)) and v <= int64(high(int32)):
+        int32Value(int32(v)) else: doubleValue(float64(v))
+    else:
+      outValue[] = if u <= uint64(high(int32)):
+        int32Value(int32(u)) else: doubleValue(float64(u))
+    return 1
+
+proc dvSetImpl(size: int, isFloat: bool): BuiltinImpl =
+  result = proc (p: ProcessState, rt: Runtime,
+      args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint {.closure.} =
+    discard p
+    if argc < 3 or args == nil or not isDataViewValue(args[0]):
+      return 0
+    let dv = args[0]
+    let (ok, off) = dvOffset(args, outValue, rt, dv, size)
+    if not ok:
+      return hostCallThrow
+    let le = argc > 3 and isTruthyValue(args[3])
+    var u: uint64
+    if isFloat:
+      let d = jsToNumberValue(args[2])
+      u = if size == 4: uint64(cast[uint32](float32(d)))
+        else: cast[uint64](d)
+    else:
+      u = uint64(cast[uint32](jsToInt32Value(args[2])))
+      if size == 8:
+        u = cast[uint64](int64(jsToInt32Value(args[2])))
+    dvDisassemble(dvView(rt, dv), off, size, le, u)
+    outValue[] = undefinedValue()
+    return 1
+
 # --- Builtin impl registry (thetos) -----------------------------------
 # Write-once at startup, read-only afterwards, shared across runs and
 # threads without locks. The generic `__native_callProto` dispatcher
@@ -1512,14 +2763,10 @@ import thetos/triemap
 
 import ./classlib
 
-type
-  BuiltinImpl* = proc (p: ProcessState, rt: Runtime,
-    args: ptr UncheckedArray[Value], argc: int32,
-    outValue: ptr Value): cint {.closure.}
-
 proc buildBuiltinTable(): TrieMap[string, BuiltinImpl] =
   result = initTrieMap[string, BuiltinImpl]()
-  for (name, impl) in [("arrPush", arrPushImpl), ("arrPop", arrPopImpl), ("arrJoin", arrJoinImpl), ("arrReverse", arrReverseImpl), ("arrShift", arrShiftImpl), ("arrUnshift", arrUnshiftImpl), ("arrFill", arrFillImpl), ("arrSplice", arrSpliceImpl), ("arrSort", arrSortImpl), ("strCharCodeAt", strCharCodeAtImpl), ("strCharAt", strCharAtImpl), ("strSubstring", strSubstringImpl), ("strSubstr", strSubstrImpl), ("strSplit", strSplitImpl), ("strUpper", strUpperImpl), ("strLower", strLowerImpl), ("strTrim", strTrimImpl), ("strStartsWith", strStartsWithImpl), ("strEndsWith", strEndsWithImpl), ("strRepeat", strRepeatImpl), ("strReplace", strReplaceImpl), ("patRoot", patRootImpl), ("patRootArr", patRootArrImpl), ("isArray", isArrayImpl), ("arrSpread", arrSpreadImpl), ("arrConcat", arrConcatImpl), ("arrTail", arrTailImpl), ("objRest", objRestImpl), ("objSpread", objSpreadImpl), ("deleteProp", deletePropImpl), ("objKeys", objKeysImpl), ("jsSlice", jsSliceImpl), ("jsConcat", jsConcatImpl), ("jsIndexOf", jsIndexOfImpl), ("jsLastIndexOf", jsLastIndexOfImpl), ("jsIncludes", jsIncludesImpl), ("jsAt", jsAtImpl), ("len", lenImpl), ("strTrimStart", strTrimStartImpl), ("strTrimLeft", strTrimLeftImpl), ("strTrimEnd", strTrimEndImpl), ("strTrimRight", strTrimRightImpl), ("strPadStart", strPadStartImpl), ("strPadEnd", strPadEndImpl), ("toStr", toStrImpl)]:
+  let pairs: seq[tuple[name: string, impl: BuiltinImpl]] = @[("arrPush", arrPushImpl), ("arrPop", arrPopImpl), ("arrJoin", arrJoinImpl), ("arrReverse", arrReverseImpl), ("arrShift", arrShiftImpl), ("arrUnshift", arrUnshiftImpl), ("arrFill", arrFillImpl), ("arrSplice", arrSpliceImpl), ("arrSort", arrSortImpl), ("strCharCodeAt", strCharCodeAtImpl), ("strCharAt", strCharAtImpl), ("strSubstring", strSubstringImpl), ("strSubstr", strSubstrImpl), ("strSplit", strSplitImpl), ("strUpper", strUpperImpl), ("strLower", strLowerImpl), ("strTrim", strTrimImpl), ("strStartsWith", strStartsWithImpl), ("strEndsWith", strEndsWithImpl), ("strRepeat", strRepeatImpl), ("strReplace", strReplaceImpl), ("patRoot", patRootImpl), ("patRootArr", patRootArrImpl), ("isArray", isArrayImpl), ("arrSpread", arrSpreadImpl), ("arrConcat", arrConcatImpl), ("arrTail", arrTailImpl), ("objRest", objRestImpl), ("objSpread", objSpreadImpl), ("deleteProp", deletePropImpl), ("objKeys", objKeysImpl), ("jsSlice", jsSliceImpl), ("jsConcat", jsConcatImpl), ("jsIndexOf", jsIndexOfImpl), ("jsLastIndexOf", jsLastIndexOfImpl), ("jsIncludes", jsIncludesImpl), ("jsAt", jsAtImpl), ("len", lenImpl), ("strTrimStart", strTrimStartImpl), ("strTrimLeft", strTrimLeftImpl), ("strTrimEnd", strTrimEndImpl), ("strTrimRight", strTrimRightImpl), ("strPadStart", strPadStartImpl), ("strPadEnd", strPadEndImpl), ("toStr", toStrImpl), ("bytesSubarray", bytesSubarrayImpl), ("bytesSet", bytesSetImpl), ("bytesToString", bytesToStringImpl), ("regexTest", regexTestImpl), ("regexExec", regexExecImpl), ("strMatch", strMatchImpl), ("strSearch", strSearchImpl), ("dvGetInt8", dvGetImpl(1, true, false)), ("dvGetUint8", dvGetImpl(1, false, false)), ("dvGetInt16", dvGetImpl(2, true, false)), ("dvGetUint16", dvGetImpl(2, false, false)), ("dvGetInt32", dvGetImpl(4, true, false)), ("dvGetUint32", dvGetImpl(4, false, false)), ("dvGetFloat32", dvGetImpl(4, false, true)), ("dvGetFloat64", dvGetImpl(8, false, true)), ("dvSetInt8", dvSetImpl(1, false)), ("dvSetUint8", dvSetImpl(1, false)), ("dvSetInt16", dvSetImpl(2, false)), ("dvSetUint16", dvSetImpl(2, false)), ("dvSetInt32", dvSetImpl(4, false)), ("dvSetUint32", dvSetImpl(4, false)), ("dvSetFloat32", dvSetImpl(4, true)), ("dvSetFloat64", dvSetImpl(8, true))]
+  for (name, impl) in pairs:
     result = result.put(name, impl)
   # Coverage: every classlib member row with an impl must resolve.
   for c in classlib.JsBuiltinClasses:
@@ -1548,6 +2795,26 @@ proc buildProtoTable(className: string): TrieMap[string, string] =
 var arrProtoTable = buildProtoTable("Array")
 var strProtoTable = buildProtoTable("String")
 
+var dvProtoTable = initTrieMap[string, string]()
+for (jsName, implName) in [("getInt8", "dvGetInt8"), ("getUint8", "dvGetUint8"),
+    ("getInt16", "dvGetInt16"), ("getUint16", "dvGetUint16"),
+    ("getInt32", "dvGetInt32"), ("getUint32", "dvGetUint32"),
+    ("getFloat32", "dvGetFloat32"), ("getFloat64", "dvGetFloat64"),
+    ("setInt8", "dvSetInt8"), ("setUint8", "dvSetUint8"),
+    ("setInt16", "dvSetInt16"), ("setUint16", "dvSetUint16"),
+    ("setInt32", "dvSetInt32"), ("setUint32", "dvSetUint32"),
+    ("setFloat32", "dvSetFloat32"), ("setFloat64", "dvSetFloat64")]:
+  dvProtoTable = dvProtoTable.put(jsName, implName)
+
+var bytesProtoTable = initTrieMap[string, string]()
+for (jsName, implName) in [("subarray", "bytesSubarray"),
+    ("set", "bytesSet"), ("slice", "jsSlice"), ("fill", "arrFill"),
+    ("join", "arrJoin"), ("indexOf", "jsIndexOf"),
+    ("lastIndexOf", "jsLastIndexOf"), ("includes", "jsIncludes"),
+    ("at", "jsAt"), ("reverse", "arrReverse"), ("sort", "arrSort"),
+    ("toString", "bytesToString")]:
+  bytesProtoTable = bytesProtoTable.put(jsName, implName)
+
 proc protoImplFor*(v: Value, jsName: string): string =
   ## Prototype impl name for a method access on an array/string
   ## receiver ("" when the type has no such method).
@@ -1557,6 +2824,17 @@ proc protoImplFor*(v: Value, jsName: string): string =
   elif isStringCellValue(v):
     if strProtoTable.hasKey(jsName):
       return strProtoTable[jsName]
+  elif isBytesValue(v):
+    if bytesProtoTable.hasKey(jsName):
+      return bytesProtoTable[jsName]
+  elif isRegExpValue(v):
+    if jsName == "test":
+      return "regexTest"
+    if jsName == "exec":
+      return "regexExec"
+  elif isDataViewValue(v):
+    if dvProtoTable.hasKey(jsName):
+      return dvProtoTable[jsName]
   ""
 
 proc makeBoundMethod*(p: ProcessState, rt: Runtime, recv: Value,
@@ -1578,6 +2856,30 @@ proc makeBoundMethod*(p: ProcessState, rt: Runtime, recv: Value,
   let (res, status) = callJsFunction(rt, fn, [recv, nameVal],
     undefinedValue())
   discard popRoot(rt)
+  discard popRoot(rt)
+  if status in {runDone, runReturn, runSuspended}:
+    res
+  else:
+    emptyValue()
+
+proc makeCallMethod*(p: ProcessState, rt: Runtime, fn: Value,
+    applyMode: bool): Value =
+  ## Mint a Function.prototype call/apply wrapper closure via the
+  ## system factory (`__makeCallMethod(fn)` / `__makeApplyMethod(fn)`),
+  ## for `jsGetMethod` hits named call/apply on a function value.
+  ## Empty on any failure.
+  if p == nil or rt == nil or p.sysObject == nil:
+    return emptyValue()
+  discard p.sysObject(rt, "Math") # ensures the system module compiled
+  if isEmpty(p.sysExports):
+    return emptyValue()
+  let factoryName = if applyMode: "__makeApplyMethod"
+    else: "__makeCallMethod"
+  let fn2 = getProp(rt, p.sysExports, factoryName)
+  if isEmpty(fn2) or not isCell(fn2) or kindOfCell(fn2) != cellFunction:
+    return emptyValue()
+  discard pushRoot(rt, fn)
+  let (res, status) = callJsFunction(rt, fn2, [fn], undefinedValue())
   discard popRoot(rt)
   if status in {runDone, runReturn, runSuspended}:
     res

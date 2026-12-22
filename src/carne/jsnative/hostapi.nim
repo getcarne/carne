@@ -163,6 +163,11 @@ type
       ## function cells have no own-property storage in the heap
       ## layout, so `F.prototype` and expando props live here.
     fnPropsReady*: bool
+    arrProps*: Table[string, Value]
+      ## Array-cell expando side table (key: array bits + name):
+      ## array cells have no property storage, so props like a
+      ## match array's `index`/`input` live here.
+    arrPropsReady*: bool
 
   NativeStdContext* = object
     script*: Script
@@ -235,6 +240,8 @@ type
     hvString
     hvArray
     hvObject
+    hvBytes
+      ## Uint8Array/ArrayBuffer snapshot (raw bytes in `strVal`).
     hvOther
 
   HostValue* = object
@@ -246,7 +253,7 @@ type
       intVal*: int64
     of hvFloat:
       floatVal*: float64
-    of hvString:
+    of hvString, hvBytes:
       strVal*: string
     of hvArray:
       arrVal*: seq[HostValue]
@@ -268,6 +275,8 @@ proc hvArray*(xs: seq[HostValue]): HostValue =
   HostValue(kind: hvArray, arrVal: xs)
 proc hvObject*(xs: OrderedTable[string, HostValue]): HostValue =
   HostValue(kind: hvObject, objVal: xs)
+proc hvBytes*(s: string): HostValue =
+  HostValue(kind: hvBytes, strVal: s)
 
 proc hostTypeName*(v: HostValue): string =
   case v.kind
@@ -278,6 +287,7 @@ proc hostTypeName*(v: HostValue): string =
   of hvString: "string"
   of hvArray: "array"
   of hvObject: "object"
+  of hvBytes: "Uint8Array"
   of hvOther: "value"
 
 proc toHostValue*(rt: Runtime, v: Value,
@@ -302,6 +312,11 @@ proc toHostValue*(rt: Runtime, v: Value,
     return hvFloat(d)
   if isStringValue(v):
     return hvString(asString(rt, v))
+  if isBytesValue(v):
+    return hvBytes(bytesToString(v))
+  if isArrayBufferValue(v):
+    let view = newUint8ArrayValue(rt, v, 0, arrayBufferLength(v))
+    return hvBytes(bytesToString(view))
   if isArrayValue(v):
     let n = arrayLength(v)
     if n > maxHostValueArrayLen:
@@ -363,6 +378,8 @@ proc fromHostValue*(rt: Runtime, hv: HostValue): Value =
       discard popRoot(rt)
     discard popRoot(rt)
     obj
+  of hvBytes:
+    uint8ArrayFromString(rt, hv.strVal)
   of hvOther:
     undefinedValue()
 
@@ -537,6 +554,103 @@ proc jsToNumberValue*(v: Value): float64 =
       return 0.0 / 0.0
   0.0 / 0.0
 
+proc toUint8Value*(v: Value): uint8 =
+  ## JS ToUint8: ToNumber, truncate toward zero, modulo 256.
+  ## NaN and infinities become 0.
+  let d = jsToNumberValue(v)
+  if d != d or d == Inf or d == -Inf:
+    return 0
+  let rem = d - trunc(d / 256.0) * 256.0
+  result = uint8(int64(trunc(rem)) mod 256)
+  if result < 0:
+    result = uint8(int64(result) + 256)
+
+proc toClampedByte*(v: Value): uint8 =
+  ## JS ToUint8Clamp: NaN is 0, otherwise round half to even and
+  ## clamp into 0..255.
+  let d = jsToNumberValue(v)
+  if d != d or d <= 0.0:
+    return 0
+  if d >= 255.0:
+    return 255
+  let f = floor(d)
+  let frac = d - f
+  let r = if frac < 0.5: f
+    elif frac > 0.5: f + 1.0
+    else: (if f == trunc(f / 2.0) * 2.0: f else: f + 1.0)
+  uint8(int64(r))
+
+proc storeByteAt*(view: Value, idx: int, src: Value) =
+  ## Store `src` into a typed array view with its wrap/clamp rule.
+  if bytesClamped(view):
+    bytesSet(view, idx, toClampedByte(src))
+  else:
+    bytesSet(view, idx, toUint8Value(src))
+
+proc bytesValue*(rt: Runtime, s: string, clamped: bool = false): Value =
+  ## Mint a typed array owning a copy of the host bytes.
+  uint8ArrayFromString(rt, s, clamped)
+
+proc valueBytes*(rt: Runtime, v: Value): tuple[ok: bool, s: string] =
+  ## Host bytes for string / typed array / ArrayBuffer / plain
+  ## number array values (the binary stopgap shape). `ok` is false
+  ## for anything else.
+  if isStringValue(v):
+    return (true, asString(rt, v))
+  if isBytesValue(v):
+    return (true, bytesToString(v))
+  if isArrayBufferValue(v):
+    let view = newUint8ArrayValue(rt, v, 0, arrayBufferLength(v))
+    return (true, bytesToString(view))
+  if isArrayValue(v):
+    result = (true, newString(arrayLength(v)))
+    for i in 0 ..< arrayLength(v):
+      let elem = arrayGet(v, i)
+      result.s[i] = char(toUint8Value(
+        if isEmpty(elem) or isDeleted(elem): undefinedValue() else: elem))
+    return
+  (false, "")
+
+const
+  rxFlagGlobal* = 1'u8
+  rxFlagIgnoreCase* = 2'u8
+  rxFlagMultiline* = 4'u8
+  rxFlagDotAll* = 8'u8
+  rxFlagSticky* = 16'u8
+  rxFlagUnicode* = 32'u8
+  rxFlagHasIndices* = 64'u8
+
+proc regExpFlagsString*(bits: int): string =
+  ## Canonical JS flag order: d g i m s u y.
+  if (bits and int(rxFlagHasIndices)) != 0: result.add('d')
+  if (bits and int(rxFlagGlobal)) != 0: result.add('g')
+  if (bits and int(rxFlagIgnoreCase)) != 0: result.add('i')
+  if (bits and int(rxFlagMultiline)) != 0: result.add('m')
+  if (bits and int(rxFlagDotAll)) != 0: result.add('s')
+  if (bits and int(rxFlagUnicode)) != 0: result.add('u')
+  if (bits and int(rxFlagSticky)) != 0: result.add('y')
+
+proc parseRegExpFlags*(s: string): tuple[ok: bool, bits: int,
+    msg: string] =
+  ## Validate a JS flag string (d g i m s u v y; no duplicates).
+  result = (true, 0, "")
+  var seen: set[char] = {}
+  for c in s:
+    if c in seen:
+      return (false, 0, "duplicate regular expression flag")
+    seen.incl(c)
+    case c
+    of 'd': result.bits = result.bits or int(rxFlagHasIndices)
+    of 'g': result.bits = result.bits or int(rxFlagGlobal)
+    of 'i': result.bits = result.bits or int(rxFlagIgnoreCase)
+    of 'm': result.bits = result.bits or int(rxFlagMultiline)
+    of 's': result.bits = result.bits or int(rxFlagDotAll)
+    of 'u': result.bits = result.bits or int(rxFlagUnicode)
+    of 'v': result.bits = result.bits or int(rxFlagUnicode)
+    of 'y': result.bits = result.bits or int(rxFlagSticky)
+    else:
+      return (false, 0, "invalid regular expression flag")
+
 proc jsToStringValue*(rt: Runtime, v: Value): Value =
   if isCell(v) and kindOfCell(v) == cellString:
     return v
@@ -550,6 +664,19 @@ proc jsToStringValue*(rt: Runtime, v: Value): Value =
     return hostStringValue(rt, $asInt32(v))
   if isDouble(v):
     return newStringValueZ(rt, formatJsNumber(asDouble(v)).cstring)
+  if isDataViewValue(v):
+    return newStringValueZ(rt, "[object DataView]")
+  if isRegExpValue(v):
+    return hostStringValue(rt, "/" &
+      asString(rt, regexPattern(v)) & "/" &
+      regExpFlagsString(regexFlags(v)))
+  if isBytesValue(v):
+    var parts: seq[string] = @[]
+    for i in 0 ..< bytesLength(v):
+      parts.add($bytesGet(v, i))
+    return hostStringValue(rt, parts.join(","))
+  if isArrayBufferValue(v):
+    return newStringValueZ(rt, "[object ArrayBuffer]")
   if isCell(v) and kindOfCell(v) == cellArray:
     var parts: seq[string] = @[]
     for i in 0 ..< arrayLength(v):
@@ -568,14 +695,11 @@ proc isStringCellValue*(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellString
 
 proc jsStrictEqValue*(a, b: Value): bool =
-  # Nil-family conflation (documented subset deviation, like the
-  # parser emitting one nil for both `null` and `undefined`
-  # literals): empty/null/undefined all compare equal here, so
-  # `missingProp !== undefined` behaves as in JS.
-  let aNil = isEmpty(a) or isNull(a) or isUndefined(a)
-  let bNil = isEmpty(b) or isNull(b) or isUndefined(b)
-  if aNil or bNil:
-    return aNil and bNil
+  # Strict equality by encoding: numbers by value, strings by
+  # content, everything else by bits. The parser distinguishes the
+  # `null` and `undefined` literals (nkNil vs __sysUndefined), so
+  # no nil-family conflation is needed here; loose equality still
+  # treats null == undefined via jsLooseEqValue.
   if isNumber(a) and isNumber(b):
     return asNumber(a) == asNumber(b)
   if isCell(a) and isCell(b) and kindOfCell(a) == cellString and
@@ -705,6 +829,9 @@ proc propertyEntries*(rt: Runtime, src: Value): seq[(string, Value)] =
     let n = stringLength(flat)
     for i in 0 ..< n:
       result.add(($i, stringChar(rt, stringUnitAt(flat, i))))
+  of cellUint8Array:
+    for i in 0 ..< bytesLength(src):
+      result.add(($i, int32Value(int32(bytesGet(src, i)))))
   else:
     discard
 
@@ -782,6 +909,15 @@ proc valueToJsonNode*(rt: Runtime, v: Value, stack: var seq[uint64],
         result.add(node)
     discard stack.pop()
     return
+  if isDataViewValue(v) or isRegExpValue(v):
+    return newJObject()
+  if isBytesValue(v):
+    result = newJObject()
+    for i in 0 ..< bytesLength(v):
+      result[$i] = newJInt(int64(bytesGet(v, i)))
+    return
+  if isArrayBufferValue(v):
+    return newJObject()
   if isCell(v) and kindOfCell(v) == cellObject:
     let id = uint64(v)
     if id in stack:
@@ -938,6 +1074,29 @@ proc fnPrototype*(p: ProcessState, rt: Runtime, fn: Value,
   let obj = newObjectValue(rt)
   fnPropSet(p, rt, fn, "prototype", obj)
   obj
+
+proc arrPropGet*(p: ProcessState, arr: Value,
+    key: string): tuple[found: bool, v: Value] =
+  ## Array-cell expando read (see `ProcessState.arrProps`).
+  if p == nil or not p.arrPropsReady:
+    return (false, emptyValue())
+  let k = $bitsOf(arr) & "\0" & key
+  if p.arrProps.hasKey(k):
+    (true, p.arrProps[k])
+  else:
+    (false, emptyValue())
+
+proc arrPropSet*(p: ProcessState, rt: Runtime, arr: Value, key: string,
+    v: Value) =
+  ## Array-cell expando write; the value is rooted for the run.
+  if p == nil:
+    return
+  if not p.arrPropsReady:
+    p.arrProps = initTable[string, Value]()
+    p.arrPropsReady = true
+  p.arrProps[$bitsOf(arr) & "\0" & key] = v
+  if rt != nil and not isEmpty(v):
+    rootAsyncValue(p, rt, v)
 
 proc throwError*(rt: Runtime, outValue: ptr Value, msg: string,
     name = "Error"): cint =

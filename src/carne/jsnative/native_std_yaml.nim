@@ -42,7 +42,7 @@ proc hostToYaml(v: HostValue, depth: int): YamlNode =
     raise newException(CatchableError,
       "value is too deeply nested or circular")
   case v.kind
-  of hvUndefined, hvOther:
+  of hvUndefined, hvBytes, hvOther:
     raise newException(CatchableError, "value is not YAML-serializable")
   of hvNull:
     YamlNode(kind: yamlNull)

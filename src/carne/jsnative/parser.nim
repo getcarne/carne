@@ -108,7 +108,10 @@
 # Explicitly rejected with a clear error (JSC fallback: drop `--vanjit`):
 # `import/export`, generators/`yield`,
 # getters/setters, generator methods,
-# tagged templates, regex literals (a `/` starts division).
+# tagged templates. Regex literals are supported (openparser/regex
+# engine behind a code-unit adapter in libsystem) and lex by the
+# previous-token heuristic, so a `/` after `}` or `)` is division
+# while a `/` starting an operand is a literal.
 # Async functions/arrows/methods and top-level await (entry scripts
 # only; the program wraps in an async function at parse time) are
 # supported: `await` suspends the VM context on the operand promise
@@ -136,16 +139,22 @@
 # (nil conflation), bare assignment destructuring completes undefined
 # (JS: the right-hand value), bare patterns only assign to existing
 # bindings (undeclared names stay block-local, like all bare
-# block-level assignments), `for await` desugars to sync, regex
-# literals lex as division. Dynamic method calls bind the receiver
+# block-level assignments), `for await` desugars to sync. Dynamic
+# method calls bind the receiver
 # to a temp (evaluated once); builtin desugars may re-evaluate it
 # per step (multi-push/fold shapes), as does `super`; `new` on an
 # undeclared name degrades silently
-# (gradual `any`, like any undeclared call).
+# (gradual `any`, like any undeclared call). Known backend issue:
+# `arguments` inside JIT-compiled wrapper closures (console and
+# bound-method wrappers) can materialize empty after tier-up, so
+# hot loops over those calls blank or runError; single-shot calls
+# are unaffected.
 
 import std/[strutils, tables, unicode]
 import ./vanjit_wires
 import ./classlib
+import ./hostapi
+import pkg/openparser/regex/[parser, compiler]
 import vanjit/frontend/ast
 
 type
@@ -159,11 +168,12 @@ type
     tkIn, tkOf, tkInstanceof,
     tkSwitch, tkCase, tkDefault, tkTry, tkCatch, tkFinally,
     tkClass, tkExtends, tkThrow, tkImport, tkExport, tkNew,
-    tkThis, tkSuper, tkDebugger, tkWith, tkPunct, tkOp
+    tkThis, tkSuper, tkDebugger, tkWith, tkPunct, tkOp, tkRegexp
 
   Tok = object
     kind: TokKind
     s: string
+    flags: string ## Regexp flags (tkRegexp tokens only).
     i: int64
     f: float64
     b: bool
@@ -247,6 +257,11 @@ type
       ## wrapped in an async function at parse end (required modules
       ## keep the loud error, matching JSC's entry-only wrap).
     hasTopAwait: bool
+      ## Set when a top-level (depth 0) await was parsed.
+    regexAllowed: bool
+      ## Lexer heuristic state: a `/` starts a regex literal when
+      ## the previously lexed token could not end an expression
+      ## (updated in `fill` from the token stream).
       ## Set when a top-level (depth 0) await was parsed.
 
 proc lineContext*(src: string, ln, col: int, maxContext = 80): string =
@@ -427,6 +442,49 @@ proc readTok(p: var Parser): Tok =
   let startLn = p.ln
   let startCol = p.col
   let c = p.src[p.pos]
+  # regex literals (only where an operand can start; tracked by
+  # `regexAllowed` from the previously lexed token)
+  if c == '/' and p.regexAllowed and p.pos + 1 < p.src.len and
+      p.src[p.pos + 1] notin {'/', '*'}:
+    var i = p.pos + 1
+    var inClass = false
+    var classFresh = false
+    var closed = false
+    while i < p.src.len:
+      let ch = p.src[i]
+      if ch == '\n':
+        break
+      if ch == '\\':
+        inc i, 2
+        classFresh = false
+        continue
+      if inClass:
+        if ch == ']' and not classFresh:
+          inClass = false
+        elif ch != '^':
+          classFresh = false
+        inc i
+        continue
+      if ch == '[':
+        inClass = true
+        classFresh = true
+      elif ch == '/':
+        closed = true
+        break
+      inc i
+    if not closed:
+      raise (ref JsParseError)(msg: "unterminated regular expression " &
+        "literal", ln: startLn, col: startCol)
+    let pattern = p.src[p.pos + 1 ..< i]
+    inc p.col, (i + 1) - p.pos
+    p.pos = i + 1
+    var flags = ""
+    while p.pos < p.src.len and p.src[p.pos] in {'a'..'z', 'A'..'Z'}:
+      flags.add(p.src[p.pos])
+      inc p.pos
+      inc p.col
+    return Tok(kind: tkRegexp, s: pattern, flags: flags,
+      ln: startLn, col: startCol)
   # strings ("...")
   if c in {'"', '\''}:
     let quote = c
@@ -628,9 +686,27 @@ proc readTok(p: var Parser): Tok =
   # single-char op
   return Tok(kind: tkOp, s: $c, ln: startLn, col: startCol)
 
+proc regexAllowedAfter(t: Tok): bool {.inline.} =
+  ## Whether a `/` right after `t` can start a regex literal: true
+  ## unless `t` could end an expression (then `/` is division).
+  ## `}` counts as expression-start (statement position wins over
+  ## object-literal division, which is vanishingly rare).
+  case t.kind
+  of tkIdent, tkInt, tkFloat, tkString, tkTemplate, tkBool, tkNull,
+      tkUndef, tkThis, tkSuper, tkRegexp:
+    false
+  of tkPunct:
+    t.s notin [")", "]", "."]
+  of tkOp:
+    t.s notin ["++", "--"]
+  else:
+    true
+
 proc fill(p: var Parser, n: int) {.inline.} =
   while p.ahead.len < n:
-    p.ahead.add(p.readTok())
+    let t = p.readTok()
+    p.ahead.add(t)
+    p.regexAllowed = regexAllowedAfter(t)
 
 proc peekAt(p: var Parser, i: int): Tok =
   p.fill(i + 1)
@@ -1090,6 +1166,11 @@ proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
       of "__sysNumber": "Number"
       of "__sysBoolean": "Boolean"
       of "__sysObject": "Object"
+      of "__sysUint8Array": "Uint8Array"
+      of "__sysUint8ClampedArray": "Uint8ClampedArray"
+      of "__sysArrayBuffer": "ArrayBuffer"
+      of "__sysRegExp": "RegExp"
+      of "__sysDataView": "DataView"
       else: ""
     if ctorName.len > 0:
       return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
@@ -1104,10 +1185,11 @@ proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
     raise err(t, "only `instanceof` with a plain constructor name is " &
       "supported in the vanjit engine (run without --vanjit to use " &
       "JavaScriptCore)")
-  if rhs.ident in ["Date", "Uint8Array"]:
-    # No Date/typed-array values exist in the subset; pass the name
-    # so the runtime can answer false instead of evaluating an
-    # undeclared constructor identifier.
+  if rhs.ident in ["Date"]:
+    # No Date values exist in the subset; pass the name so the
+    # runtime can answer false instead of evaluating an undeclared
+    # constructor identifier. (Typed arrays desugar to accessor
+    # calls above and pass their real names.)
     return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
       ast.newStringLit(rhs.ident))
   if not classlib.isBuiltinCtor(rhs.ident):
@@ -1199,7 +1281,8 @@ proc reparseCond(p: var Parser, pos, ln, col: int, ahead: seq[Tok],
   ## throwaway parser seeded with the current (decayed) type env.
   ## The main parser is untouched, so no lexer-state restore is
   ## needed; `ok` requires the terminator token after the expr.
-  var q = Parser(src: p.src, pos: pos, ln: ln, col: col)
+  var q = Parser(src: p.src, pos: pos, ln: ln, col: col,
+    regexAllowed: p.regexAllowed)
   q.ahead = ahead
   q.tyEnv = p.tyEnvSnapshot()
   q.loopDepth = p.loopDepth
@@ -1809,7 +1892,8 @@ proc parseTemplateLit(p: var Parser, inner: string, ln, col: int): Node =
   var nodes: seq[Node] = @[]
   for (isExpr, text) in parts:
     if isExpr:
-      var sub = Parser(src: text, pos: 0, ln: ln, col: col)
+      var sub = Parser(src: text, pos: 0, ln: ln, col: col,
+        regexAllowed: true)
       let e = sub.parseExpr()
       if sub.peek().kind != tkEof:
         raise err(sub.peek(),
@@ -2009,15 +2093,32 @@ proc parsePrimary(p: var Parser): Node =
   of tkString:
     discard p.next()
     result = ast.newStringLit(t.s)
+  of tkRegexp:
+    discard p.next()
+    # Validation is deferred to evaluation (__sysRegExpLit throws
+    # SyntaxError there, via buildRegExp): parse-time validation
+    # would reject whole modules for patterns the subset engine
+    # cannot compile even when the literal sits in an uncalled
+    # function. Flags are validated the same way at runtime.
+    result = ast.newTree(nkCall,
+      ast.newIdent("__sysRegExpLit", t.ln, t.col),
+      ast.newStringLit(t.s), ast.newStringLit(t.flags))
   of tkTemplate:
     discard p.next()
     result = p.parseTemplateLit(t.s, t.ln, t.col)
   of tkBool:
     discard p.next()
     result = ast.newBoolLit(t.b)
-  of tkNull, tkUndef:
+  of tkNull:
     discard p.next()
     result = ast.newNil()
+  of tkUndef:
+    discard p.next()
+    # Distinct from null: the undefined value via its own global
+    # (nkNil alone cannot express it), so `null === undefined`
+    # and `missingProp === undefined` both match JS.
+    result = ast.newTree(nkCall,
+      ast.newIdent("__sysUndefined", t.ln, t.col))
   of tkIdent:
     discard p.next()
     if t.s == "void":
@@ -2054,7 +2155,9 @@ proc parsePrimary(p: var Parser): Node =
       return ast.newTree(nkCall,
         ast.newIdent("__promiseCtorObj", t.ln, t.col))
     if t.s in ["Math", "JSON", "Object", "Array", "String", "Number",
-        "Boolean", "console", "process", "print"]:
+        "Boolean", "console", "process", "print", "Uint8Array",
+        "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView",
+        "setTimeout", "setInterval", "clearTimeout", "clearInterval"]:
       # Libsystem singletons (real objects from the system module);
       # user bindings with these names are shadowed at use sites,
       # like the timer/Promise globals above. `print` resolves to
@@ -2069,6 +2172,15 @@ proc parsePrimary(p: var Parser): Node =
         of "console": "__sysConsole"
         of "process": "__sysProcess"
         of "print": "__sysPrint"
+        of "Uint8Array": "__sysUint8Array"
+        of "Uint8ClampedArray": "__sysUint8ClampedArray"
+        of "ArrayBuffer": "__sysArrayBuffer"
+        of "RegExp": "__sysRegExp"
+        of "DataView": "__sysDataView"
+        of "setTimeout": "__sysSetTimeout"
+        of "setInterval": "__sysSetInterval"
+        of "clearTimeout": "__sysClearTimeout"
+        of "clearInterval": "__sysClearInterval"
         else: "__sysBoolean"
       return ast.newTree(nkCall, ast.newIdent(acc, t.ln, t.col))
     result = ast.newIdent(t.s, t.ln, t.col)
@@ -2101,6 +2213,23 @@ proc parsePrimary(p: var Parser): Node =
       result = ast.newTree(nkCall,
         ast.newIdent("__promiseNew", nt.ln, nt.col))
       result.add(if args.len > 0: args[0] else: ast.newNil())
+      return result
+    if nt.s in ["Uint8Array", "Uint8ClampedArray", "ArrayBuffer",
+        "RegExp", "DataView", "Array"]:
+      # Typed array constructors: call the libsystem wrapper
+      # directly (it returns the view/buffer value; the plain-call
+      # form constructs too, a documented deviation from JSC which
+      # throws there).
+      let acc = case nt.s
+        of "Uint8Array": "__sysUint8Array"
+        of "Uint8ClampedArray": "__sysUint8ClampedArray"
+        of "RegExp": "__sysRegExp"
+        of "DataView": "__sysDataView"
+        of "Array": "__sysArray"
+        else: "__sysArrayBuffer"
+      let ctorCall = ast.newTree(nkCall, ast.newIdent(acc, nt.ln, nt.col))
+      result = ast.newTree(nkCall, ctorCall)
+      for a in args: result.add(a)
       return result
     if nt.s in classlib.JsErrorCtors:
       # `new Error(...)` is the factory call (constructors build
@@ -2387,21 +2516,16 @@ proc parsePrimary(p: var Parser): Node =
         else:
           dynUnNode("+", operand)
     elif t.s in ["++", "--"]:
-      # prefix inc/dec -> `x = x +/- 1` (void; valid as a statement only,
-      # like the postfix form: misuse as a value is a compile error).
-      # Full postfix target so `++a[i]` works (routes through the
-      # core `=` desugar below).
+      # Prefix inc/dec is a real nkPrefix node (op identifier plus
+      # the target parsed once); codegen resolves it through the
+      # unary guard, which compiles the target address once.
       let target = p.parsePostfix(p.parsePrimary())
       let okTarget = target.kind in {nkIdent, nkDot, nkBracket}
       if not okTarget:
         raise err(t, "'" & t.s & "' needs an assignable target")
-      let baseOp = if t.s == "++": "+" else: "-"
-      # `dynOp` keeps the int infix fast path for jtInt targets and
-      # routes everything else through the core dynamic operator.
-      let incVal = p.dynOp(baseOp, target, ast.newIntLit(1))
-      if target.kind == nkIdent:
-        p.recordTy(target.ident, p.inferTy(incVal))
-      result = assignDesugar(target, incVal)
+      if target.kind == nkIdent and p.inferTy(target) == jtInt:
+        p.recordTy(target.ident, jtInt)
+      result = ast.newTree(nkPrefix, ast.newIdent(t.s), target)
     else:
       raise err(t, "unexpected operator '" & t.s & "'")
   of tkEof:
@@ -2738,6 +2862,22 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
       return result
     of "__sysBoolean":
       result = ast.newTree(nkCall, ast.newIdent("__sysBooleanConv"))
+      result.add(if args.len > 0: args[0] else: ast.newNil())
+      return result
+    of "__sysSetTimeout", "__sysSetInterval":
+      # Direct timer calls keep the packed host-proc fast path; the
+      # accessor wrapper serves value positions (typeof, aliasing).
+      result = ast.newTree(nkCall, ast.newIdent(
+        if callee[0].ident == "__sysSetTimeout": "__timerSetTimeout"
+        else: "__timerSetInterval"))
+      result.add(if args.len > 0: args[0] else: ast.newNil())
+      result.add(if args.len > 1: args[1] else: ast.newNil())
+      var rest: seq[Node] = @[]
+      for i in 2 ..< args.len: rest.add(args[i])
+      result.add(arrLit(rest))
+      return result
+    of "__sysClearTimeout", "__sysClearInterval":
+      result = ast.newTree(nkCall, ast.newIdent("__timerClear"))
       result.add(if args.len > 0: args[0] else: ast.newNil())
       return result
     else:
@@ -3092,20 +3232,19 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       else:
         result = desugarCall(result, args)
     elif t.kind == tkOp and t.s in ["++", "--"]:
-      # postfix inc/dec desugars to assignment (`x = x + 1`): vancode's
-      # native `nkPostfix` only handles int *locals* and assignment is
-      # uniform (locals even fold back to incL/decL). Member targets and
-      # dynamic subscripts route through the `=` desugar (core stores).
-      # Void like the prefix form; misuse as a value is a compile error.
+      # Postfix inc/dec completes with the OLD value. Emitted as a
+      # real nkPostfix node (op identifier plus the target parsed
+      # once); codegen resolves it through the postfix guard,
+      # which compiles the target address exactly once. (The old
+      # plain-assignment desugar wrongly completed with the new
+      # value when used as a value: `queue[idx++]` read slot 1.)
       discard p.next()
-      let baseOp = if t.s == "++": "+" else: "-"
       let okTarget = result.kind in {nkIdent, nkDot, nkBracket}
       if not okTarget:
         raise err(t, "'" & t.s & "' needs an assignable target")
-      let postVal = p.dynOp(baseOp, result, ast.newIntLit(1))
-      if result.kind == nkIdent:
-        p.recordTy(result.ident, p.inferTy(postVal))
-      result = assignDesugar(result, postVal)
+      if result.kind == nkIdent and p.inferTy(result) == jtInt:
+        p.recordTy(result.ident, jtInt)
+      result = ast.newTree(nkPostfix, ast.newIdent(t.s), result)
     else:
       break
 
@@ -4147,6 +4286,20 @@ proc parseClassDecl(p: var Parser): Node =
   p.expectPunct("}")
   p.optSemi()
 
+proc parseCommaSeq(p: var Parser): Node =
+  ## Comma operator sequence (for-header clauses): one flat nkTuple,
+  ## evaluated left to right, yielding the last value. Each operand
+  ## is parsed once into the tuple.
+  result = p.parseExpr()
+  var items: seq[Node] = @[result]
+  while p.atPunct(","):
+    discard p.next()
+    items.add(p.parseExpr())
+  if items.len > 1:
+    result = ast.newTree(nkTuple)
+    for it in items:
+      result.add(it)
+
 proc parseStmt(p: var Parser): Node =
   # `async function` declarations compile as coroutine procs.
   if p.peek().kind == tkIdent and p.peek().s == "async" and
@@ -4413,7 +4566,7 @@ proc parseStmt(p: var Parser): Node =
           # directly to the condition.
         else:
           let pa = p.tryParsePatAssign()
-          let e = if pa != nil: pa else: p.parseExpr()
+          let e = if pa != nil: pa else: p.parseCommaSeq()
           # bare `for (;;)` has empty init: handled above via atPunct(";")
           initN = e
           p.expectPunct(";")
@@ -4435,12 +4588,12 @@ proc parseStmt(p: var Parser): Node =
         condAhead = @(p.ahead)
         condSnap = p.tyEnvSnapshot()
         hoistsBeforeCond = p.hoists.len
-        condN = p.parseExpr()
+        condN = p.parseCommaSeq()
       let hoistsAfterCond = p.hoists.len
       p.expectPunct(";")
       var updN = ast.newEmpty()
       if not p.atPunct(")"):
-        updN = p.parseExpr()
+        updN = p.parseCommaSeq()
       p.expectPunct(")")
       inc p.loopDepth
       let body =
@@ -4735,7 +4888,7 @@ proc parseJsToVanCode*(code: string, sourcePath = "script.js",
   ## With `allowTLA` (entry scripts only), top-level await parses and
   ## the program is wrapped in an async function when used.
   var p = Parser(src: code, pos: 0, ln: 1, col: 1,
-    allowTopAwait: allowTLA)
+    allowTopAwait: allowTLA, regexAllowed: true)
   try:
     var nodes = p.parseProgram()
     if p.hasTopAwait:

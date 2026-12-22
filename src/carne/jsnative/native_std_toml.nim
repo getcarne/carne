@@ -41,7 +41,7 @@ proc hostToToml(v: HostValue, depth: int): TomlNode =
   if depth > maxHostValueDepth:
     raise newException(CatchableError, "is too deeply nested or circular")
   case v.kind
-  of hvUndefined, hvOther:
+  of hvUndefined, hvBytes, hvOther:
     raise newException(CatchableError, "value is not TOML-serializable")
   of hvNull:
     raise newException(CatchableError, "null has no TOML representation")

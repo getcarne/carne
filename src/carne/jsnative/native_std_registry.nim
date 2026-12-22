@@ -34,6 +34,8 @@ import ./native_std_http as httpNative
 import ./native_std_watcher as watcherNative
 import ./native_std_ws as wsNative
 import ./native_std_db as dbNative
+import ./native_std_buffer as bufferNative
+import ./native_std_archive as archiveNative
 
 var registered = false
 
@@ -72,3 +74,5 @@ proc ensureNativeStdRegistered*() =
   registerNativeStd("std/watcher", watcherNative.install)
   registerNativeStd("std/ws", wsNative.install)
   registerNativeStd("std/db/driver", dbNative.install)
+  registerNativeStd("std/buffer", bufferNative.install)
+  registerNativeStd("std/archive", archiveNative.install)
