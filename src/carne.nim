@@ -21,12 +21,14 @@ when isMainModule:
   import ./carne/pkg/loader
   import ./carne/pkg/stdsync
   import ./carne/pkg/build
-  import ./carne/jsnative/loader
   import ./carne/gen/docs as gendocs
   import ./carne/gen/ast as genast
   import ./carne/gen/addon as genaddon
   import ./carne/gen/bundle as genbundle
 
+  # Kept for the future vanjit `require("pkg/...")` wiring, mirroring
+  # the old native engine's pkg hook over the shared pkg store.
+  #[
   proc initNativePkgHook() =
     ## Wires native `require("pkg/...")` resolution over the shared
     ## pkg store (same resolveInstalledPath + resolvePkgImport pair
@@ -42,15 +44,15 @@ when isMainModule:
         return ""
       let sub = if rest.len > 0: "/" & rest else: ""
       result = cfg.resolvePkgImport("pkg/" & name & sub, ver).get("")
+  ]#
 
   proc runScriptFile(filePath: string; extraArgs: seq[string];
       engine: EngineKind = ekJsc; jit = false; stackTrace = false): int =
     ## Execute JS from a file
-    if engine == ekNative:
-      initNativePkgHook()
+    if engine == ekVanjit:
       try:
         let res = runFileEx(filePath, extraArgs, engine, jit = jit,
-          stackTrace = stackTrace)
+          stackTrace = stackTrace, compat = compatNpm)
         if res.output.len > 0:
           echo res.output
         return res.code
@@ -479,7 +481,7 @@ when isMainModule:
     var buildRelease = false
     var isattyFlag = ""
     var hasIsatty = false
-    var useNative = false
+    var useVanjit = false
     var useStackTrace = false
     # Verbatim script tail: for `run <script> ...` (and a bare
     # `<script> ...`) everything after the script path bypasses
@@ -568,12 +570,10 @@ when isMainModule:
           # --compat (bare flag): bare require("name") resolves from
           # installed packages, like pkg/name (npm/Node compat).
           compatNpm = true
-        of "native":
-          # --native (bare flag, or =false/=0 to force off): pure-Nim
-          # VanCode engine with dynasm JIT (experimental, sync subset).
-          # Honored before the script via the option parser and after
-          # it via the tail extraction below.
-          useNative = val notin ["false", "0"]
+        of "vanjit":
+          # --vanjit (bare flag, or =false/=0 to force off): pure-Nim
+          # vanjit interpreter via the JS adapter (experimental).
+          useVanjit = val notin ["false", "0"]
         of "stack-trace":
           # --stack-trace (bare flag, or =false/=0 to force off):
           # native engine captures VM call stacks (uncaught errors
@@ -600,8 +600,8 @@ when isMainModule:
           key = tok[0 ..< eq]
           val = tok[eq + 1 .. ^1]
       case key
-      of "--native":
-        useNative = val notin ["false", "0"]
+      of "--vanjit":
+        useVanjit = val notin ["false", "0"]
       of "--stack-trace":
         useStackTrace = val notin ["false", "0"]
       of "--compat":
@@ -656,7 +656,7 @@ when isMainModule:
         displayError("script is required")
         printHelp()
         return 1
-      let eng = if useNative: ekNative else: ekJsc
+      let eng = if useVanjit: ekVanjit else: ekJsc
       return runScriptFile(positionals[0], tailArgs, eng, jit = true,
         stackTrace = useStackTrace)
     of "pkg":
@@ -674,7 +674,7 @@ when isMainModule:
       return runUpgrade(positionals, pkgDryRun)
     of "test":
       # test runner over tests/**/*.test.js
-      let eng = if useNative: ekNative else: ekJsc
+      let eng = if useVanjit: ekVanjit else: ekJsc
       return runTestCommand(positionals, eng, jit = true,
         stackTrace = useStackTrace)
     of "build":
@@ -711,7 +711,7 @@ when isMainModule:
     else:
       # default command: a bare script path runs like `run <script>`
       if positionals.len >= 0 and fileExists(command):
-        let eng = if useNative: ekNative else: ekJsc
+        let eng = if useVanjit: ekVanjit else: ekJsc
         return runScriptFile(command, tailArgs, eng, jit = true,
           stackTrace = useStackTrace)
       displayError("unknown command `" & command & "`")

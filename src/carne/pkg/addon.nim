@@ -23,11 +23,9 @@ import javascriptcore
 
 import ../bridge
 import ../cli
+import ./paths
 
-const addonExts* = [".addon", ".so", ".dylib", ".node"]
-  ## Loadable native addon extensions. `.addon` is the canonical,
-  ## platform-independent name (`carne build` emits it); platform
-  ## files and Node-style `.node` load as-is.
+export paths
 
 type
   CarneAddonInitFn* = proc(ctx: JSContextRef;
@@ -52,25 +50,6 @@ proc ensureAddonLock() =
     else:
       while addonLockState != 2:
         cpuRelax()
-
-proc isAddonPath*(path: string): bool =
-  ## True when `path` names a native addon by extension.
-  let ext = splitFile(path).ext
-  for e in addonExts:
-    if ext == e:
-      return true
-  false
-
-proc insideDir*(root, candidate: string): bool =
-  ## True when `candidate` resolves inside `root` (both through
-  ## realpath, so symlinks pointing out fail closed). Non-existent
-  ## paths fail closed too.
-  try:
-    let r = expandFilename(root)
-    let p = expandFilename(candidate)
-    p == r or p.startsWith(r & DirSep)
-  except OSError:
-    false
 
 proc hostCarneMajor(): int =
   ## Major of the running binary's version (carne.nimble, via cli).

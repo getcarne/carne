@@ -9,7 +9,8 @@
 # (capped snippet + `^` caret + `Error (ln:col) msg`, attached at the
 # `runNativeCodeEx` boundary so `JsParseError.msg` stays clean).
 #
-# Supported (sync only, no modules):
+# Supported (sync only, no static import/export; runtime `require` is handled
+# by the native module loader):
 # - `let|const|var x = expr [, ...]`, `function f(a, b) { ... }`,
 #   `return expr?;`, `break`, `continue`, `do s while (c);`
 #   destructuring declarations `let|const|var {a, ...} = init` /
@@ -40,7 +41,9 @@
 #   `unshift`, `at`, `fill`, `splice`, default `sort`, and the `String`
 #   method twins below (all resolved through the `classlib` builtin
 #   class table — `Object`/`Array`/`String`/`Math`/`JSON` statics plus
-#   prototype members; callbacks rejected, comparators unsupported).
+#   prototype members; callback methods (`map`/`filter`/`forEach`/
+#   `find`/`findIndex`/`every`/`some`/`reduce`/`reduceRight`/`flatMap`)
+#   and `sort(cmp)` desugar to loops invoking the callback value).
 #   `[...a, b]` array spread folds through the core `arrConcat`
 #   shape op with `arrSpread` sources (arrays spread one level,
 #   strings by rune,
@@ -102,17 +105,31 @@
 #   loud errors). Unknown `.m(...)` calls dispatch dynamically through
 #   the runtime method lookup (same for object-literal methods, which
 #   are now callable)
-# Explicitly rejected with a clear error (JSC fallback: drop `--native`):
-# `import/export`, generators/`yield`, `await`,
+# Explicitly rejected with a clear error (JSC fallback: drop `--vanjit`):
+# `import/export`, generators/`yield`,
 # getters/setters, generator methods,
 # tagged templates, regex literals (a `/` starts division).
-# First-class proc values from function expressions round-trip
-# through storage and dynamic dispatch; unbound method extraction
-# still does not round-trip (call on the receiver), callback-taking
-# builtin methods stay rejected, and `a?.b()` optional method calls
-# are unsupported.
+# Async functions/arrows/methods and top-level await (entry scripts
+# only; the program wraps in an async function at parse time) are
+# supported: `await` suspends the VM context on the operand promise
+# (see promises.nim). `Promise`, `Math`, `JSON`, `Object`, `Array`,
+# `String`, `Number`, `Boolean`, `console`, `process`, and `print`
+# identifiers desugar to libsystem singletons (`__sysXxx()` accessor
+# calls; user bindings with those names are shadowed at use sites,
+# like the timer globals); `new F(...)` on plain constructor
+# functions goes through the host `__jsNew` with prototype-shaped
+# instances and real `this` binding. Extracted builtin methods
+# (array/string prototypes) stay BOUND to their receiver when
+# extracted (deviation from JS, where they would lose `this` and
+# usually throw; plain `this` in unbound calls reads undefined).
+# First-class proc values (function expressions and arrows) round-trip
+# through storage and dynamic dispatch. Callback methods
+# desugar to loops for all receiver shapes except `require` namespaces
+# (own exports win there); `a?.b()` / `a?.[k]()` optional calls wrap
+# at the `?.` site (the receiver evaluates twice, like other `?.`
+# desugars; chained `a?.b.c()` stays a loud error).
 # Known desugar caveats (documented in plans/js-native-vancode.md):
-# arrows do not close over locals, `??`/`?.`/dynamic-key-rest evaluate
+# `??`/`?.`/dynamic-key-rest evaluate
 # a side-effectful LHS twice, member compound assignment evaluates the
 # receiver twice, `??` may not mix with `&&`/`||` in real JS (accepted
 # here), destructuring defaults apply to null as well as undefined
@@ -124,13 +141,12 @@
 # to a temp (evaluated once); builtin desugars may re-evaluate it
 # per step (multi-push/fold shapes), as does `super`; `new` on an
 # undeclared name degrades silently
-# (gradual `any`, like any undeclared call); extracted method values
-# do not round-trip (call them on the receiver).
+# (gradual `any`, like any undeclared call).
 
 import std/[strutils, tables, unicode]
-import ./wires
+import ./vanjit_wires
 import ./classlib
-import pkg/vancode/interpreter/ast
+import vanjit/frontend/ast
 
 type
   JsParseError* = object of ValueError
@@ -190,11 +206,11 @@ type
       ## Sliced (never mutated in place) so save/restore copies stay
       ## independent for backtracking.
     hoists: seq[Node]
-      ## Gensym arrow procs pending flush at the current statement list.
-    bareArrows: Table[string, tuple[ln, col: int]]
-      ## Gensym arrow idents produced as values but not yet consumed by
-      ## an immediate call; any survivor at statement end is an error
-      ## (first-class proc values cannot round-trip through the VM yet).
+      ## Gensym arrow/function-expression procs pending flush at the
+      ## current statement list. Arrow values are first-class: the
+      ## hoisted proc name is the value (assignments, object fields,
+      ## call arguments, returns all round-trip like function
+      ## expressions do).
     tmpSeq: int
       ## Counter for hygienic `__baseN` temporaries.
     loopDepth: int
@@ -223,6 +239,15 @@ type
       ## the outermost enclosing `try` (so nested cleanups order
       ## innermost-first). Reset to 0 inside function and arrow bodies:
       ## their `return`s never target an outer region.
+    asyncDepth: int
+      ## 1 inside an async function/arrow/method body (await allowed),
+      ## 0 elsewhere. Reset at every function boundary like loopDepth.
+    allowTopAwait: bool
+      ## Entry scripts may use top-level await: the whole program is
+      ## wrapped in an async function at parse end (required modules
+      ## keep the loud error, matching JSC's entry-only wrap).
+    hasTopAwait: bool
+      ## Set when a top-level (depth 0) await was parsed.
 
 proc lineContext*(src: string, ln, col: int, maxContext = 80): string =
   ## Source window around (`ln`, `col`) with a `^` caret marker.
@@ -257,6 +282,12 @@ proc isIdentStart(c: char): bool =
   c in {'a'..'z', 'A'..'Z', '_', '$'}
 proc isIdentChar(c: char): bool =
   c in {'a'..'z', 'A'..'Z', '0'..'9', '_', '$'}
+
+proc isWordTok(t: Tok): bool {.inline.} =
+  ## A token usable as a property/member name (JS IdentifierName:
+  ## reserved words are legal keys like `default`, `new`, `class`).
+  t.s.len > 0 and t.kind notin {tkEof, tkPunct, tkOp, tkInt, tkFloat,
+    tkString, tkTemplate}
 
 proc skipWsAndComments(p: var Parser) =
   while p.pos < p.src.len:
@@ -450,7 +481,7 @@ proc readTok(p: var Parser): Tok =
         raise (ref JsParseError)(msg: "bad numeric literal", ln: startLn, col: startCol)
       if j < p.src.len and p.src[j] == 'n':
         raise (ref JsParseError)(msg: "BigInt literals are not yet supported " &
-          "in the native engine (run without --native to use JavaScriptCore)",
+          "in the vanjit engine (run without --vanjit to use JavaScriptCore)",
           ln: startLn, col: startCol)
       try:
         let v = parseRadixInt(digits, base)
@@ -479,7 +510,7 @@ proc readTok(p: var Parser): Tok =
         hasDot = true
     if j < p.src.len and p.src[j] == 'n':
       raise (ref JsParseError)(msg: "BigInt literals are not yet supported " &
-        "in the native engine (run without --native to use JavaScriptCore)",
+        "in the vanjit engine (run without --vanjit to use JavaScriptCore)",
         ln: startLn, col: startCol)
     var lex = p.src[p.pos ..< j]
     # numeric separators have no value
@@ -634,11 +665,12 @@ proc parsePrimary(p: var Parser): Node
 proc parsePostfix(p: var Parser, base: Node): Node
 proc parseBlock(p: var Parser): Node
 proc parseVarDecl(p: var Parser, kind: NodeKind): Node
-proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil): Node
+proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
+    isAsync: bool = false): Node
 proc parseClassDecl(p: var Parser): Node
 proc parseArrow(p: var Parser, nameOpt: Node): Node
 proc parseArrowValue(p: var Parser): Node
-proc parseFunctionExpr(p: var Parser): Node
+proc parseFunctionExpr(p: var Parser, isAsync: bool = false): Node
 proc isArrowAhead(p: var Parser): bool
 proc isArrowParenAheadFrom(p: var Parser): bool
 proc flushHoists(p: var Parser): seq[Node]
@@ -646,6 +678,7 @@ proc toStrCall(a: Node): Node
 proc desugarCall(callee: Node, args: seq[Node]): Node
 proc fixContinues(n: Node, repl: Node): Node
 proc assignDesugar(target, rhs: Node): Node
+proc copyTree(n: Node): Node
 
 proc flushHoists(p: var Parser): seq[Node] =
   ## Take pending gensym arrow procs, clearing the list.
@@ -653,15 +686,8 @@ proc flushHoists(p: var Parser): seq[Node] =
   p.hoists = @[]
 
 proc drainStmt(p: var Parser, blk: Node, s: Node) =
-  ## Append a parsed statement plus its pending arrow hoists (hoists
-  ## first) to a statement-list block. Rejects arrow values that never
-  ## became an immediate call: first-class proc values cannot
-  ## round-trip through the VM yet.
-  for name, pos in p.bareArrows.pairs:
-    raise err(Tok(kind: tkIdent, s: name, ln: pos.ln, col: pos.col),
-      "arrow function used as a value is not yet supported " &
-      "(assign it to a name with `let f = ... => ...` or call it immediately)")
-  p.bareArrows.clear()
+  ## Append a parsed statement plus its pending hoists (hoists
+  ## first) to a statement-list block.
   for h in p.flushHoists():
     blk.add(h)
   blk.add(s)
@@ -855,8 +881,8 @@ proc checkLabelRef(p: var Parser, lt: Tok, node: Node,
   if not p.labels[idx].isLoop:
     raise err(lt, "'" & lt.s & "' labels a " &
       (if isContinue: "non-loop construct: 'continue <label>'" else: "non-loop construct: 'break <label>'") &
-      " is not yet supported in the native engine (labels work on " &
-      "loops; run without --native to use JavaScriptCore)")
+      " is not yet supported in the vanjit engine (labels work on " &
+      "loops; run without --vanjit to use JavaScriptCore)")
   node
 
 proc collectLabelRefs(n: Node, label: string, needBrk, needCont: var bool) =
@@ -992,7 +1018,7 @@ proc applyLabel(p: var Parser, lt: Tok, stmt: Node, isLoop: bool): Node =
   if not isLoop:
     raise err(lt, "label '" & lt.s & "' is on a non-loop statement: " &
       "labeled `break`/`continue` is only supported on loops in the " &
-      "native engine (run without --native to use JavaScriptCore)")
+      "vanjit engine (run without --vanjit to use JavaScriptCore)")
   # Locate the target loop: the statement itself, or the trailing
   # `while` of a for-desugar wrapper block (init/let decls first).
   var target: Node = nil
@@ -1004,7 +1030,7 @@ proc applyLabel(p: var Parser, lt: Tok, stmt: Node, isLoop: bool): Node =
   else:
     raise err(lt, "label '" & lt.s & "' is on a non-loop statement: " &
       "labeled `break`/`continue` is only supported on loops in the " &
-      "native engine (run without --native to use JavaScriptCore)")
+      "vanjit engine (run without --vanjit to use JavaScriptCore)")
   let brk = ast.newIdent("__brk" & lt.s & $p.tmpSeq)
   inc p.tmpSeq
   let cont = ast.newIdent("__cont" & lt.s & $p.tmpSeq)
@@ -1048,6 +1074,26 @@ proc desugarCoalesce(a, b: Node): Node =
     ast.newTree(nkBlock, a))
 
 proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
+  # `x instanceof Promise`: the Promise ident desugars to a ctor call
+  # node in parsePrimary; the runtime answers from tracked promises.
+  if rhs.kind == nkCall and rhs.len >= 1 and
+      rhs[0].kind == nkIdent and rhs[0].ident == "__promiseCtorObj":
+    return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs, rhs)
+  if rhs.kind == nkCall and rhs.len >= 1 and
+      rhs[0].kind == nkIdent:
+    # Libsystem singletons: pass the constructor name (the runtime
+    # answers from value kinds; Math/JSON fall through to the loud
+    # error below, like any non-callable RHS).
+    let ctorName = case rhs[0].ident
+      of "__sysArray": "Array"
+      of "__sysString": "String"
+      of "__sysNumber": "Number"
+      of "__sysBoolean": "Boolean"
+      of "__sysObject": "Object"
+      else: ""
+    if ctorName.len > 0:
+      return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
+        ast.newStringLit(ctorName))
   ## `a instanceof B`. Builtin constructors (the class table plus
   ## primitives/Function) pass their name (runtime checks the value
   ## kind); anything else passes the RHS value itself (user classes
@@ -1056,8 +1102,14 @@ proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
   ## left-associative via the caller loop.
   if rhs.kind != nkIdent:
     raise err(t, "only `instanceof` with a plain constructor name is " &
-      "supported in the native engine (run without --native to use " &
+      "supported in the vanjit engine (run without --vanjit to use " &
       "JavaScriptCore)")
+  if rhs.ident in ["Date", "Uint8Array"]:
+    # No Date/typed-array values exist in the subset; pass the name
+    # so the runtime can answer false instead of evaluating an
+    # undeclared constructor identifier.
+    return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
+      ast.newStringLit(rhs.ident))
   if not classlib.isBuiltinCtor(rhs.ident):
     return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs, rhs)
   ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
@@ -1439,7 +1491,7 @@ proc inferTy(p: Parser, n: Node): JsTy =
       if op == "+" and ta == jtString and tb == jtString:
         return jtString
       return jtUnknown
-    if op in ["==", "!=", "<", "<=", ">", ">=", "and", "or"]:
+    if op in ["==", "!=", "===", "!==", "<", "<=", ">", ">=", "and", "or"]:
       return jtBool
     jtUnknown
   of nkDynOp:
@@ -1450,7 +1502,7 @@ proc inferTy(p: Parser, n: Node): JsTy =
       case n[0].ident
       of "+", "&", "|", "^", "<<", ">>", ">>>": jtUnknown
       of "-", "*", "/", "%", "**": jtFloat
-      of "==", "!=", "<", "<=", ">", ">=": jtBool
+      of "==", "!=", "===", "!==", "<", "<=", ">", ">=": jtBool
       else: jtUnknown
     elif n.len == 2:
       case n[0].ident
@@ -1536,7 +1588,7 @@ proc dynOp(p: var Parser, op: string, a, b: Node): Node =
   of "**":
     # no builtin exponent opcodes exist; always dynamic (float pow)
     return dynOpNode("**", a, b)
-  of "==", "!=":
+  of "==", "!=", "===", "!==":
     if (numA and numB) or (ta == jtBool and tb == jtBool) or
         (ta == jtString and tb == jtString):
       return ast.newTree(nkInfix, ast.newIdent(op), a, b)
@@ -1750,9 +1802,9 @@ proc splitTemplate(raw: string, ln, col: int): seq[tuple[isExpr: bool, text: str
 
 proc parseTemplateLit(p: var Parser, inner: string, ln, col: int): Node =
   ## Template literal to a `+` concatenation chain (string parts stay
-  ## literals, interpolations go through `toStr`). Arrow hoists and
-  ## bare-arrow marks from substitutions propagate to the outer parser
-  ## so statement-level flushing still applies.
+  ## literals, interpolations go through `toStr`). Arrow hoists from
+  ## substitutions propagate to the outer parser so statement-level
+  ## flushing still applies.
   let parts = splitTemplate(inner, ln, col)
   var nodes: seq[Node] = @[]
   for (isExpr, text) in parts:
@@ -1764,8 +1816,6 @@ proc parseTemplateLit(p: var Parser, inner: string, ln, col: int): Node =
           "unexpected token in template substitution")
       for h in sub.flushHoists():
         p.hoists.add(h)
-      for name, pos in sub.bareArrows.pairs:
-        p.bareArrows[name] = pos
       nodes.add(toStrCall(e))
     else:
       nodes.add(ast.newStringLit(cookTemplateChunk(text, ln, col)))
@@ -1777,13 +1827,16 @@ proc parseTemplateLit(p: var Parser, inner: string, ln, col: int): Node =
 
 proc parseArrow(p: var Parser, nameOpt: Node): Node =
   ## Parse arrow params and body; the `=>` shape was validated with
-  ## `isArrowAhead`. `async` markers desugar to sync (see header).
+  ## `isArrowAhead`. An `async` marker makes the arrow async
+  ## (`nkCoroutine` node; await allowed in the body).
   let start = p.peek()
   var params: seq[Node] = @[]
+  var isAsync = false
   if p.peek().kind == tkIdent and p.peek().s == "async" and
       (p.peekAt(1).kind == tkIdent or
        (p.peekAt(1).kind == tkPunct and p.peekAt(1).s == "(")):
     discard p.next() # async marker
+    isAsync = true
   if p.peek().kind == tkIdent:
     let nm = p.next()
     params.add(ast.newIdent(nm.s, nm.ln, nm.col))
@@ -1813,6 +1866,13 @@ proc parseArrow(p: var Parser, nameOpt: Node): Node =
   let savedEnv = p.tyEnv
   let savedLabelsArr = p.labels
   let savedDefer = p.tryDefer
+  let savedAsync = p.asyncDepth
+  p.asyncDepth = if isAsync: 1 else: 0
+  # Hoists produced while parsing the body belong to the body (nested
+  # values close over this arrow's params/locals); hoists pending from
+  # the enclosing statement stay pending outside.
+  let savedHoists = p.hoists
+  p.hoists = @[]
   p.loopDepth = 0
   p.labels = @[]
   p.tryDefer = 0
@@ -1821,10 +1881,19 @@ proc parseArrow(p: var Parser, nameOpt: Node): Node =
   if p.atPunct("{"):
     for s in p.parseBlock(): body.add(s)
   else:
-    body.add(ast.newTree(nkReturn, p.parseExpr()))
+    let e = p.parseExpr()
+    for h in p.flushHoists(): body.add(h)
+    body.add(ast.newTree(nkReturn, e))
+  # Leftovers (contexts the block drain did not flush) still belong
+  # to the body and must precede its statements.
+  let leftovers = p.flushHoists()
+  for i in countdown(leftovers.len - 1, 0):
+    body.children.insert(leftovers[i], 0)
+  p.hoists = savedHoists
   p.loopDepth = savedDepth
   p.labels = savedLabelsArr
   p.tryDefer = savedDefer
+  p.asyncDepth = savedAsync
   p.tyEnv = savedEnv
   let name =
     if nameOpt != nil: nameOpt
@@ -1835,17 +1904,16 @@ proc parseArrow(p: var Parser, nameOpt: Node): Node =
   var formal = ast.newTree(nkFormalParams, ast.newIdent("any"))
   for prm in params:
     formal.add(ast.newTree(nkIdentDefs, prm, ast.newIdent("any"), ast.newEmpty()))
-  ast.newTree(nkProc, name, ast.newEmpty(), formal, body)
+  ast.newTree(if isAsync: nkCoroutine else: nkProc, name,
+    ast.newEmpty(), formal, body)
 
 proc parseArrowValue(p: var Parser): Node =
-  ## Arrow in value position: hoist a gensym proc and return its name.
-  ## An immediate call consumes it (the postfix `(` removes the mark);
-  ## any other use is rejected at the enclosing statement (drainStmt):
-  ## first-class proc values cannot round-trip through the VM yet.
+  ## Arrow in value position: hoist a gensym proc and return its name
+  ## as the value (stored, returned, passed and called like a
+  ## function-expression value).
   let procNode = p.parseArrow(nil)
   p.hoists.add(procNode)
   let gname = procNode[0].ident
-  p.bareArrows[gname] = (ln: procNode[0].ln, col: procNode[0].col)
   ast.newIdent(gname, procNode[0].ln, procNode[0].col)
 
 proc isArrowParenAt(p: var Parser, start: int): bool =
@@ -1912,10 +1980,24 @@ proc infixPrec(op: string): int =
   else: -1
 
 proc parsePrimary(p: var Parser): Node =
-  # arrow in value position (hoisted gensym; immediate call consumes it,
-  # anything else is rejected at the enclosing statement via drainStmt)
+  # arrow in value position (hoisted gensym proc; the name is the
+  # first-class value)
   if p.isArrowAhead():
     return p.parseArrowValue()
+  # `await expr` (unary precedence): only inside async functions, or
+  # at the top level of an entry script (wrapped async there).
+  if p.peek().kind == tkIdent and p.peek().s == "await" and
+      (p.asyncDepth > 0 or p.allowTopAwait):
+    let at = p.next()
+    if p.asyncDepth == 0:
+      p.hasTopAwait = true
+    let operand = p.parsePostfix(p.parsePrimary())
+    return ast.newTree(nkAwait, operand)
+  # `async function` in expression position.
+  if p.peek().kind == tkIdent and p.peek().s == "async" and
+      p.peekAt(1).kind == tkFunction:
+    discard p.next() # async marker; parseFunctionExpr eats `function`
+    return p.parseFunctionExpr(true)
   let t = p.peek()
   case t.kind
   of tkInt:
@@ -1959,9 +2041,36 @@ proc parsePrimary(p: var Parser): Node =
           ast.newNil(), ast.newStringLit(target.ident))
       return ast.newTree(nkTuple, target,
         ast.newBoolLit(true))
-    if t.s in ["await", "yield"]:
-      raise err(t, "'" & t.s & "' is not yet supported in the native " &
-        "engine (run without --native to use JavaScriptCore)")
+    if t.s == "await":
+      raise err(t, "'await' is only allowed in async functions (or " &
+        "top-level await in the entry script) in the native engine")
+    if t.s == "yield":
+      raise err(t, "'yield' is not yet supported in the native " &
+        "engine (run without --vanjit to use JavaScriptCore)")
+    if t.s == "Promise":
+      # The Promise constructor object (host-built per run, like the
+      # Error family); a user binding named Promise is shadowed at
+      # use sites, like the timer globals.
+      return ast.newTree(nkCall,
+        ast.newIdent("__promiseCtorObj", t.ln, t.col))
+    if t.s in ["Math", "JSON", "Object", "Array", "String", "Number",
+        "Boolean", "console", "process", "print"]:
+      # Libsystem singletons (real objects from the system module);
+      # user bindings with these names are shadowed at use sites,
+      # like the timer/Promise globals above. `print` resolves to
+      # the console log function value itself.
+      let acc = case t.s
+        of "Math": "__sysMath"
+        of "JSON": "__sysJson"
+        of "Object": "__sysObject"
+        of "Array": "__sysArray"
+        of "String": "__sysString"
+        of "Number": "__sysNumber"
+        of "console": "__sysConsole"
+        of "process": "__sysProcess"
+        of "print": "__sysPrint"
+        else: "__sysBoolean"
+      return ast.newTree(nkCall, ast.newIdent(acc, t.ln, t.col))
     result = ast.newIdent(t.s, t.ln, t.col)
   of tkTypeof:
     discard p.next()
@@ -1976,7 +2085,7 @@ proc parsePrimary(p: var Parser): Node =
     let nt = p.next()
     if nt.kind != tkIdent:
       raise err(nt, "only `new F()` on plain names is supported in " &
-        "the native engine (run without --native to use JavaScriptCore)")
+        "the vanjit engine (run without --vanjit to use JavaScriptCore)")
     var args: seq[Node] = @[]
     if p.atPunct("("):
       discard p.next()
@@ -1987,6 +2096,18 @@ proc parsePrimary(p: var Parser): Node =
             discard p.next()
           else: break
       p.expectPunct(")")
+    if nt.s == "Promise":
+      # `new Promise(executor)` -> host deferred factory call.
+      result = ast.newTree(nkCall,
+        ast.newIdent("__promiseNew", nt.ln, nt.col))
+      result.add(if args.len > 0: args[0] else: ast.newNil())
+      return result
+    if nt.s in classlib.JsErrorCtors:
+      # `new Error(...)` is the factory call (constructors build
+      # `{message, name}` objects; user classes stay nkJsNew).
+      result = ast.newTree(nkCall, ast.newIdent(nt.s, nt.ln, nt.col))
+      result.add(if args.len > 0: args[0] else: ast.newNil())
+      return result
     result = ast.newTree(nkJsNew, ast.newIdent(nt.s, nt.ln, nt.col))
     for a in args: result.add(a)
   of tkThis:
@@ -2032,8 +2153,8 @@ proc parsePrimary(p: var Parser): Node =
       raise err(t, "expected `(` or `.method` after 'super'")
   of tkInstanceof:
     raise err(t, "'instanceof' needs a left-hand value " &
-      "(like `x instanceof Array`) in the native engine (run without " &
-      "--native to use JavaScriptCore)")
+      "(like `x instanceof Array`) in the vanjit engine (run without " &
+      "--vanjit to use JavaScriptCore)")
   of tkFunction:
     result = p.parseFunctionExpr()
   of tkPunct:
@@ -2132,10 +2253,10 @@ proc parsePrimary(p: var Parser): Node =
             else: break
           if p.peek().kind == tkOp and p.peek().s == "*":
             raise err(p.peek(), "generator methods are not yet supported " &
-              "in the native engine (run without --native to use JavaScriptCore)")
+              "in the vanjit engine (run without --vanjit to use JavaScriptCore)")
           var kt = p.next()
-          # `async m() {}`: async marker + ident + `(` is a sync method
-          # (like async functions); otherwise `async` is a plain key.
+          # `async m() {}`: async marker + ident + `(` is an async
+          # method; otherwise `async` is a plain key.
           var asyncM = false
           if kt.kind == tkIdent and kt.s == "async" and
               p.peek().kind == tkIdent and p.peekAt(1).kind == tkPunct and
@@ -2145,7 +2266,7 @@ proc parsePrimary(p: var Parser): Node =
           if not asyncM and kt.kind == tkIdent and
               kt.s in ["get", "set"] and p.peek().kind == tkIdent:
             raise err(kt, "object getters and setters are " &
-              "not yet supported in the native engine (run without --native to use JavaScriptCore)")
+              "not yet supported in the vanjit engine (run without --vanjit to use JavaScriptCore)")
           # method shorthand: `m() {}`, `"m"() {}`, `0() {}`, `[k]() {}`.
           # A `(` after the key name can only be a method (properties
           # need `:`), so there is no ambiguity with plain keys.
@@ -2164,6 +2285,10 @@ proc parsePrimary(p: var Parser): Node =
           elif kt.kind == tkPunct and kt.s == "[":
             mDynKey = p.parseExpr()
             p.expectPunct("]")
+          elif isWordTok(kt):
+            # reserved-word key (`{default: 1}`, `{new: 2}` are legal)
+            mKey = ast.newIdent(kt.s, kt.ln, kt.col)
+            mBase = kt.s
           else:
             raise err(kt, "expected object key")
           if p.atPunct("("):
@@ -2182,7 +2307,7 @@ proc parsePrimary(p: var Parser): Node =
             let savedHoists = p.hoists
             p.hoists = @[]
             let procNode = p.parseFunctionDecl(
-              ast.newIdent(gtmp.ident, kt.ln, kt.col))
+              ast.newIdent(gtmp.ident, kt.ln, kt.col), isAsync = asyncM)
             p.hoists = savedHoists
             p.hoists.add(procNode)
             let mVal = ast.newIdent(gtmp.ident, kt.ln, kt.col)
@@ -2282,8 +2407,8 @@ proc parsePrimary(p: var Parser): Node =
   of tkEof:
     raise err(t, "unexpected end of input")
   of tkIn:
-    raise err(t, "'in' is not yet supported in the native engine " &
-      "(no dynamic object model yet; run without --native to use JavaScriptCore)")
+    raise err(t, "'in' needs a left-hand value (like `k in obj`) " &
+      "in the vanjit engine (run without --vanjit to use JavaScriptCore)")
   else:
     raise err(t, "unexpected '" & t.s & "'")
 
@@ -2292,18 +2417,22 @@ var dispatchSeq = 0
   ## Parsing is single-threaded per run, so a module counter is
   ## hygienic enough (names only need uniqueness within one script).
 
-proc jsDispatch(recv, key: Node, args: seq[Node]): Node =
+proc jsDispatch(recv, key: Node, args: seq[Node],
+    ownOnly = false): Node =
   ## Dynamic method call: indirect through the runtime method lookup
   ## (own proc-valued fields, class chain, class statics, builtin
   ## prototype fallback). The receiver binds to a temp first (the
   ## cmp-idiom tuple shape), so it evaluates exactly once even for
-  ## side-effectful receivers (`a.splice(1, 2).join(...)`).
+  ## side-effectful receivers (`a.splice(1, 2).join(...)`). CommonJS
+  ## namespace receivers (`jtRequire`) use `ownOnly` so builtin names
+  ## like `join` resolve the module's own export.
   inc dispatchSeq
   let tmp = "__recv" & $dispatchSeq
   var tup = ast.newTree(nkTuple)
   tup.add(ast.newTree(nkInfix, ast.newIdent("="),
     ast.newIdent(tmp), recv))
-  var call = ast.newTree(nkJsCallInd,
+  let kind = if ownOnly: nkJsCallIndOwn else: nkJsCallInd
+  var call = ast.newTree(kind,
     ast.newTree(nkCall, ast.newIdent("jsGetMethod"),
       ast.newIdent(tmp), key))
   call.add(ast.newIdent(tmp))
@@ -2311,17 +2440,234 @@ proc jsDispatch(recv, key: Node, args: seq[Node]): Node =
   tup.add(call)
   result = tup
 
+var callbackSeq = 0
+  ## Monotonic temp suffix for callback-method desugars (same
+  ## single-threaded hygienic counter idea as `dispatchSeq`).
+
+proc cbTmpName(base: string): string =
+  inc callbackSeq
+  "__cb" & base & $callbackSeq
+
+proc cbLenOf(recv: string): Node =
+  ast.newTree(nkDot, ast.newIdent(recv), ast.newIdent("length"))
+
+proc cbElemOf(recv, idx: string): Node =
+  ast.newTree(nkBracket, ast.newIdent(recv), ast.newIdent(idx))
+
+proc cbCall(fn: string, callArgs: seq[Node]): Node =
+  result = ast.newTree(nkCall, ast.newIdent(fn))
+  for a in callArgs: result.add(a)
+
+proc cbInvoke(fn, recv, idx: string): Node =
+  ## `fn(recv[idx], idx, recv)` (JS callback argument shape).
+  cbCall(fn, @[cbElemOf(recv, idx), ast.newIdent(idx),
+    ast.newIdent(recv)])
+
+proc cbAssign(target, val: Node): Node =
+  ast.newTree(nkInfix, ast.newIdent("="), target, val)
+
+proc cbPush(outTmp: string, v: Node): Node =
+  hostCall("arrPush", ast.newIdent(outTmp), @[v], 1)
+
+proc desugarCallbackMethod(obj: Node, m: string, args: seq[Node],
+    at: Tok): Node =
+  ## `arr.map(cb)` and friends as an `nkIf`-expression block: the
+  ## receiver and callback bind to temps once, an indexed `while`
+  ## loop invokes the (first-class) callback value, and the final
+  ## expression statement yields the result. A `thisArg` second
+  ## argument is ignored (documented caveat).
+  let recv = cbTmpName("r")
+  let fn = cbTmpName("f")
+  let outTmp = cbTmpName("o")
+  let idx = cbTmpName("i")
+  let done = cbTmpName("d")
+  let isReduce = m in ["reduce", "reduceRight"]
+  let backwards = m == "reduceRight"
+  let hasInit = args.len >= 2
+  let cbArg = if args.len > 0: args[0] else: ast.newNil()
+  var blk = ast.newTree(nkBlock)
+  blk.add(letDecl(ast.newIdent(recv), obj))
+  blk.add(letDecl(ast.newIdent(fn), cbArg))
+  proc idxInit(): Node =
+    if backwards:
+      let fromIdx = if isReduce and not hasInit: 2 else: 1
+      ast.newTree(nkInfix, ast.newIdent("-"), cbLenOf(recv),
+        ast.newIntLit(fromIdx.int64))
+    elif isReduce and not hasInit:
+      ast.newIntLit(1)
+    else:
+      ast.newIntLit(0)
+  if isReduce and not hasInit:
+    blk.add(letDecl(ast.newIdent(outTmp), ast.newNil()))
+    let throwNode = ast.newTree(nkThrow, ast.newTree(nkCall,
+      ast.newIdent("TypeError"),
+      ast.newStringLit("Reduce of empty array with no initial value")))
+    throwNode.ln = at.ln
+    throwNode.col = at.col
+    blk.add(ast.newTree(nkIf,
+      ast.newTree(nkInfix, ast.newIdent("=="), cbLenOf(recv),
+        ast.newIntLit(0)),
+      ast.newTree(nkBlock, throwNode)))
+    let startIdx =
+      if backwards:
+        ast.newTree(nkInfix, ast.newIdent("-"), cbLenOf(recv),
+          ast.newIntLit(1))
+      else:
+        ast.newIntLit(0)
+    blk.add(cbAssign(ast.newIdent(outTmp),
+      ast.newTree(nkBracket, ast.newIdent(recv), startIdx)))
+  else:
+    var outInit: Node
+    case m
+    of "find": outInit = ast.newNil()
+    of "findIndex": outInit = ast.newIntLit(-1)
+    of "every": outInit = ast.newBoolLit(true)
+    of "some": outInit = ast.newBoolLit(false)
+    of "forEach": outInit = ast.newNil()
+    else:
+      if isReduce: outInit = args[1]
+      else: outInit = ast.newTree(nkArray)
+    blk.add(letDecl(ast.newIdent(outTmp), outInit))
+  blk.add(letDecl(ast.newIdent(idx), idxInit()))
+  if m in ["find", "findIndex", "every", "some"]:
+    blk.add(letDecl(ast.newIdent(done), ast.newBoolLit(false)))
+  var body = ast.newTree(nkBlock)
+  case m
+  of "map":
+    body.add(cbPush(outTmp, cbInvoke(fn, recv, idx)))
+  of "forEach":
+    body.add(cbInvoke(fn, recv, idx))
+  of "filter":
+    body.add(ast.newTree(nkIf, cbInvoke(fn, recv, idx),
+      ast.newTree(nkBlock, cbPush(outTmp, cbElemOf(recv, idx)))))
+  of "flatMap":
+    let rTmp = cbTmpName("v")
+    body.add(letDecl(ast.newIdent(rTmp), cbInvoke(fn, recv, idx)))
+    let j = cbTmpName("j")
+    var inner = ast.newTree(nkBlock)
+    inner.add(letDecl(ast.newIdent(j), ast.newIntLit(0)))
+    var jbody = ast.newTree(nkBlock)
+    jbody.add(cbPush(outTmp,
+      ast.newTree(nkBracket, ast.newIdent(rTmp), ast.newIdent(j))))
+    jbody.add(cbAssign(ast.newIdent(j),
+      ast.newTree(nkInfix, ast.newIdent("+"), ast.newIdent(j),
+        ast.newIntLit(1))))
+    inner.add(ast.newTree(nkWhile,
+      ast.newTree(nkInfix, ast.newIdent("<"), ast.newIdent(j),
+        ast.newTree(nkDot, ast.newIdent(rTmp),
+          ast.newIdent("length"))),
+      jbody))
+    body.add(ast.newTree(nkIf,
+      patOpNode("isArray", ast.newIdent(rTmp)), inner,
+      ast.newTree(nkBlock, cbPush(outTmp, ast.newIdent(rTmp)))))
+  of "find", "findIndex":
+    var inner = ast.newTree(nkBlock)
+    inner.add(cbAssign(ast.newIdent(outTmp),
+      if m == "find": cbElemOf(recv, idx) else: ast.newIdent(idx)))
+    inner.add(cbAssign(ast.newIdent(done), ast.newBoolLit(true)))
+    body.add(ast.newTree(nkIf,
+      ast.newTree(nkInfix, ast.newIdent("and"),
+        ast.newTree(nkPrefix, ast.newIdent("not"),
+          ast.newIdent(done)),
+        cbInvoke(fn, recv, idx)),
+      inner))
+  of "every":
+    var inner = ast.newTree(nkBlock)
+    inner.add(cbAssign(ast.newIdent(outTmp), ast.newBoolLit(false)))
+    inner.add(cbAssign(ast.newIdent(done), ast.newBoolLit(true)))
+    body.add(ast.newTree(nkIf,
+      dynUnNode("!", cbInvoke(fn, recv, idx)), inner))
+  of "some":
+    var inner = ast.newTree(nkBlock)
+    inner.add(cbAssign(ast.newIdent(outTmp), ast.newBoolLit(true)))
+    inner.add(cbAssign(ast.newIdent(done), ast.newBoolLit(true)))
+    body.add(ast.newTree(nkIf, cbInvoke(fn, recv, idx), inner))
+  of "reduce", "reduceRight":
+    body.add(cbAssign(ast.newIdent(outTmp),
+      cbCall(fn, @[ast.newIdent(outTmp), cbElemOf(recv, idx),
+        ast.newIdent(idx), ast.newIdent(recv)])))
+  else:
+    discard
+  let stepOp = if backwards: "-" else: "+"
+  body.add(cbAssign(ast.newIdent(idx),
+    ast.newTree(nkInfix, ast.newIdent(stepOp), ast.newIdent(idx),
+      ast.newIntLit(1))))
+  var cond: Node
+  if backwards:
+    cond = ast.newTree(nkInfix, ast.newIdent(">="), ast.newIdent(idx),
+      ast.newIntLit(0))
+  else:
+    cond = ast.newTree(nkInfix, ast.newIdent("<"), ast.newIdent(idx),
+      cbLenOf(recv))
+  if m in ["find", "findIndex", "every", "some"]:
+    cond = ast.newTree(nkInfix, ast.newIdent("and"), cond,
+      ast.newTree(nkPrefix, ast.newIdent("not"), ast.newIdent(done)))
+  blk.add(ast.newTree(nkWhile, cond, body))
+  blk.add(if m == "forEach": ast.newNil() else: ast.newIdent(outTmp))
+  result = ast.newTree(nkIf, ast.newBoolLit(true), blk,
+    ast.newTree(nkBlock, ast.newNil()))
+
+proc desugarSortCmp(obj, cmp: Node): Node =
+  ## `arr.sort(cmp)` as an insertion-sort `nkIf`-expression block
+  ## (stable; the comparator returns a number, like JS). The array
+  ## sorts in place and the receiver is the result, like JS.
+  let recv = cbTmpName("r")
+  let fn = cbTmpName("f")
+  let i = cbTmpName("i")
+  let j = cbTmpName("j")
+  let k = cbTmpName("k")
+  var blk = ast.newTree(nkBlock)
+  blk.add(letDecl(ast.newIdent(recv), obj))
+  blk.add(letDecl(ast.newIdent(fn), cmp))
+  blk.add(letDecl(ast.newIdent(i), ast.newIntLit(1)))
+  var body = ast.newTree(nkBlock)
+  body.add(letDecl(ast.newIdent(k), cbElemOf(recv, i)))
+  body.add(letDecl(ast.newIdent(j),
+    ast.newTree(nkInfix, ast.newIdent("-"), ast.newIdent(i),
+      ast.newIntLit(1))))
+  var jbody = ast.newTree(nkBlock)
+  proc shiftedIdx(): Node =
+    ast.newTree(nkInfix, ast.newIdent("+"), ast.newIdent(j),
+      ast.newIntLit(1))
+  jbody.add(cbAssign(
+    ast.newTree(nkBracket, ast.newIdent(recv), shiftedIdx()),
+    ast.newTree(nkBracket, ast.newIdent(recv), ast.newIdent(j))))
+  jbody.add(cbAssign(ast.newIdent(j),
+    ast.newTree(nkInfix, ast.newIdent("-"), ast.newIdent(j),
+      ast.newIntLit(1))))
+  let cmpCond = ast.newTree(nkInfix, ast.newIdent(">"),
+    cbCall(fn, @[ast.newTree(nkBracket, ast.newIdent(recv),
+      ast.newIdent(j)), ast.newIdent(k)]),
+    ast.newIntLit(0))
+  body.add(ast.newTree(nkWhile,
+    ast.newTree(nkInfix, ast.newIdent("and"),
+      ast.newTree(nkInfix, ast.newIdent(">="), ast.newIdent(j),
+        ast.newIntLit(0)),
+      cmpCond),
+    jbody))
+  body.add(cbAssign(
+    ast.newTree(nkBracket, ast.newIdent(recv), shiftedIdx()),
+    ast.newIdent(k)))
+  body.add(cbAssign(ast.newIdent(i),
+    ast.newTree(nkInfix, ast.newIdent("+"), ast.newIdent(i),
+      ast.newIntLit(1))))
+  blk.add(ast.newTree(nkWhile,
+    ast.newTree(nkInfix, ast.newIdent("<"), ast.newIdent(i),
+      cbLenOf(recv)),
+    body))
+  blk.add(ast.newIdent(recv))
+  result = ast.newTree(nkIf, ast.newBoolLit(true), blk,
+    ast.newTree(nkBlock, ast.newNil()))
+
 proc desugarBuiltinMethod(obj: Node, m: string, args: seq[Node],
     at: Tok): tuple[found: bool, node: Node] =
   ## One prototype-method call through the class table: `findProtoMember`
   ## selects the row, `kind` selects the desugar shape (same shapes the
-  ## old per-name case list had). Callback-taking methods raise loudly;
-  ## unknown names return `found = false` so the caller dispatches
-  ## dynamically instead.
+  ## old per-name case list had). Callback-taking methods desugar to
+  ## loops invoking the callback value; unknown names return
+  ## `found = false` so the caller dispatches dynamically instead.
   if m in classlib.JsCallbackMethods:
-    raise err(at, "`" & m & "` with a callback is not yet supported in " &
-      "the native engine (callbacks cannot round-trip yet; use loops " &
-      "or run without --native to use JavaScriptCore)")
+    return (true, desugarCallbackMethod(obj, m, args, at))
   let hit = classlib.findProtoMember(m)
   if not hit.found:
     return (false, nil)
@@ -2364,9 +2710,7 @@ proc desugarBuiltinMethod(obj: Node, m: string, args: seq[Node],
     return (true, res)
   of dkSort:
     if args.len > 0:
-      raise err(at, "`sort` with a comparator is not yet supported in " &
-        "the native engine (use the default order or run without " &
-        "--native to use JavaScriptCore)")
+      return (true, desugarSortCmp(obj, args[0]))
     return (true, hostCall(row.impl, obj, args, row.arity - 1))
   of dkCallbackReject, dkAssignPack:
     # Not prototype shapes (unreachable through member lookup).
@@ -2374,83 +2718,90 @@ proc desugarBuiltinMethod(obj: Node, m: string, args: seq[Node],
   else:
     return (true, hostCall(row.impl, obj, args, row.arity - 1))
 
-proc desugarBuiltinStatic(recv: Node, st: JsStatic, args: seq[Node],
-    at: Tok): Node =
-  ## Builtin static via an alias (`let A = Array; A.isArray(..)`):
-  ## direct host call with NO receiver (statics take none, like the
-  ## literal `Array.isArray` path, which never evaluates a receiver).
-  ## A flat `nkTuple` keeps a side-effectful receiver evaluated once;
-  ## the value itself is ignored. `objAssign` packs sources and
-  ## `max`/`min` fold variadically, mirroring the literal paths in
-  ## `desugarCall`.
-  var call: Node
-  case st.kind
-  of skConst:
-    raise err(at, "`" & st.jsName & "` is not a function in the " &
-      "native engine (run without --native to use JavaScriptCore)")
-  of skFold:
-    if args.len == 0:
-      let inf = dynOpNode("/", ast.newIntLit(1), ast.newIntLit(0))
-      call = if st.impl == "Math_max":
-        dynUnNode("-", inf)
-      else:
-        inf
-    elif args.len == 1:
-      call = args[0]
-    else:
-      call = ast.newTree(nkCall, ast.newIdent(st.impl), args[0], args[1])
-      for i in 2 ..< args.len:
-        call = ast.newTree(nkCall, ast.newIdent(st.impl), call, args[i])
-  of skPack:
-    call = ast.newTree(nkCall, ast.newIdent(st.impl), arrLit(args))
-  else:
-    if st.impl == "objAssign":
-      if args.len == 0:
-        raise err(at, "`Object.assign` needs a target object in the " &
-          "native engine (run without --native to use JavaScriptCore)")
-      var sources: seq[Node] = @[]
-      for i in 1 ..< args.len: sources.add(args[i])
-      call = ast.newTree(nkCall, ast.newIdent(st.impl), args[0],
-        arrLit(sources))
-    else:
-      call = ast.newTree(nkCall, ast.newIdent(st.impl))
-      for a in args: call.add(a)
-  result = ast.newTree(nkTuple, recv, call)
-
 proc desugarCall(callee: Node, args: seq[Node]): Node =
-  # console.log/print/info/debug -> echo(toStr(a) + " " + ...);
-  # console.warn/error -> echoErr(...). Single echo(string)/echoErr(string)
-  # overloads keep the host surface tiny.
   # `String(x)` desugars to toStr (a `string` type shadows a same-named
-  # proc, so a host binding would never be reached).
-  proc consoleTarget(c: Node): char =
-    if c.kind == nkDot and c[0].kind == nkIdent and
-        c[0].ident == "console" and c[1].kind == nkIdent:
-      case c[1].ident
-      of "log", "info", "debug": return 'o'
-      of "warn", "error": return 'e'
-      else: return '\0'
-    if c.kind == nkIdent and c.ident == "print":
-      return 'o'
-    '\0'
+  # proc, so a host binding would never be reached). console/process
+  # are libsystem singletons reached through accessor calls.
+  if callee.kind == nkCall and callee.len >= 1 and
+      callee[0].kind == nkIdent:
+    # Libsystem accessor callees: `String(x)` conversion keeps the
+    # toStrCall shape; `Number(x)`/`Boolean(x)` conversions route to
+    # the declared global procs (exact arity, like Error ctors).
+    case callee[0].ident
+    of "__sysString":
+      if args.len == 0:
+        return ast.newStringLit("")
+      return toStrCall(args[0])
+    of "__sysNumber":
+      result = ast.newTree(nkCall, ast.newIdent("__sysNumberConv"))
+      result.add(if args.len > 0: args[0] else: ast.newNil())
+      return result
+    of "__sysBoolean":
+      result = ast.newTree(nkCall, ast.newIdent("__sysBooleanConv"))
+      result.add(if args.len > 0: args[0] else: ast.newNil())
+      return result
+    else:
+      discard
+  if callee.kind == nkIdent and callee.ident in ["parseInt",
+      "parseFloat", "isNaN", "isFinite"]:
+    # Global conversion functions live in libsystem now (declared
+    # per module like the timer procs).
+    result = ast.newTree(nkCall, ast.newIdent("__sys" &
+      callee.ident[0].toUpperAscii() & callee.ident[1 .. ^1]))
+    result.add(if args.len > 0: args[0] else: ast.newNil())
+    if callee.ident == "parseInt":
+      result.add(if args.len > 1: args[1] else: ast.newNil())
+    return result
   if callee.kind == nkIdent and callee.ident == "String":
     if args.len == 0:
       return ast.newStringLit("")
     return toStrCall(args[0])
+  if callee.kind == nkIdent and callee.ident in ["setTimeout",
+      "setInterval"]:
+    # Timer globals: pack rest args so the registered host proc sees
+    # exact arity (fn, delay, argsArray). Like `console.*` above, a
+    # user shadow named setTimeout is hijacked at direct call sites.
+    result = ast.newTree(nkCall, ast.newIdent(
+      if callee.ident == "setTimeout": "__timerSetTimeout"
+      else: "__timerSetInterval"))
+    result.add(if args.len > 0: args[0] else: ast.newNil())
+    result.add(if args.len > 1: args[1] else: ast.newNil())
+    var rest: seq[Node] = @[]
+    for i in 2 ..< args.len: rest.add(args[i])
+    result.add(arrLit(rest))
+    return result
+  if callee.kind == nkIdent and callee.ident == "sleep":
+    # `sleep(ms)` global (promises the timer wheel): host proc sees
+    # exact arity (delay). User shadows are hijacked at direct call
+    # sites, like the timer globals above.
+    result = ast.newTree(nkCall, ast.newIdent("__sleep"))
+    result.add(if args.len > 0: args[0] else: ast.newNil())
+    return result
+  if callee.kind == nkIdent and callee.ident in ["clearTimeout",
+      "clearInterval"]:
+    result = ast.newTree(nkCall, ast.newIdent("__timerClear"))
+    result.add(if args.len > 0: args[0] else: ast.newNil())
+    return result
+  if callee.kind == nkIdent and callee.ident in classlib.JsErrorCtors:
+    # Error-family factory call: exactly one argument (host proc
+    # arity must match for the codegen host-call path).
+    result = ast.newTree(nkCall, callee)
+    result.add(if args.len > 0: args[0] else: ast.newNil())
+    return result
   if callee.kind == nkIdent and callee.ident in ["Array", "Object"]:
     raise err(Tok(kind: tkIdent, s: callee.ident,
         ln: callee.ln, col: callee.col),
       "`" & callee.ident & "` constructors are not " &
-      "supported in the native engine (use array/object literals; " &
-      "run without --native to use JavaScriptCore)")
+      "supported in the vanjit engine (use array/object literals; " &
+      "run without --vanjit to use JavaScriptCore)")
   if callee.kind == nkIdent and callee.ident == "objAssign":
     # `Object.assign(target, ...sources)`: pack sources so the host
     # proc sees exact arity (target, sources array).
     if args.len == 0:
       raise err(Tok(kind: tkIdent, s: "assign",
           ln: callee.ln, col: callee.col),
-        "`Object.assign` needs a target object in the native engine " &
-        "(run without --native to use JavaScriptCore)")
+        "`Object.assign` needs a target object in the vanjit engine " &
+        "(run without --vanjit to use JavaScriptCore)")
     var sources: seq[Node] = @[]
     for i in 1 ..< args.len: sources.add(args[i])
     return ast.newTree(nkCall, callee, args[0], arrLit(sources))
@@ -2472,19 +2823,7 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     for i in 2 ..< args.len:
       result = ast.newTree(nkCall, callee, result, args[i])
     return result
-  let ct = consoleTarget(callee)
-  if ct != '\0':
-    let echoName = if ct == 'e': "echoErr" else: "echo"
-    if args.len == 0:
-      result = ast.newTree(nkCall, ast.newIdent(echoName), ast.newStringLit(""))
-    else:
-      var expr = toStrCall(args[0])
-      for i in 1 ..< args.len:
-        let withSep = ast.newTree(nkInfix, ast.newIdent("+"), expr,
-          ast.newStringLit(" "))
-        expr = ast.newTree(nkInfix, ast.newIdent("+"), withSep, toStrCall(args[i]))
-      result = ast.newTree(nkCall, ast.newIdent(echoName), expr)
-  elif callee.kind == nkDot and callee[1].kind == nkIdent:
+  if callee.kind == nkDot and callee[1].kind == nkIdent:
     # Prototype methods resolve through the class table (the receiver
     # type is unknown statically, so array/string twins share a
     # combined host proc). Anything else dispatches dynamically (see
@@ -2507,45 +2846,78 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     result = ast.newTree(nkCall, callee)
     for a in args: result.add(a)
 
+proc optCallWrap(recv, callNode: Node): Node =
+  ## `recv == nil ? undefined : callNode` for `recv?.m(args)` and
+  ## `recv?.[k](args)` (the receiver evaluates twice, the usual `?.`
+  ## double-eval caveat; the call arguments run only on the non-nil
+  ## path, like JS).
+  ast.newTree(nkIf, dynOpNode("==", copyTree(recv), ast.newNil()),
+    ast.newTree(nkBlock, ast.newIdent("undefined")),
+    ast.newTree(nkBlock, callNode))
+
 proc parsePostfix(p: var Parser, base: Node): Node =
   result = base
   # `?.` links are nil-safe through the core dynamic get (a nil base
   # or miss yields nil), so later links in the same chain need no
-  # special casing. `dyn` only marks the chain for the call-position
-  # error below (calling an optional-chain result stays rejected).
+  # special casing. `dyn` marks the chain for the call-position
+  # error below (calling a chained optional result like `a?.b.c()`
+  # stays rejected; a direct `a?.b()` wraps at the `?.` site).
   var dyn = false
   while true:
     let t = p.peek()
     if t.kind == tkTemplate:
       raise err(t, "tagged templates are not yet supported in the " &
-        "native engine (run without --native to use JavaScriptCore)")
+        "vanjit engine (run without --vanjit to use JavaScriptCore)")
     if t.kind == tkOp and t.s == "?.":
       discard p.next()
       dyn = true
       let f = p.next()
-      if f.kind == tkIdent:
+      if f.kind == tkIdent or isWordTok(f):
         if p.atPunct("("):
-          raise err(f, "optional method calls are not yet supported in " &
-            "the native engine (only `f?.(args)` on plain names; run " &
-            "without --native to use JavaScriptCore)")
-        result = ast.newTree(nkDot, result,
-          ast.newIdent(f.s, f.ln, f.col))
+          # optional method call `recv?.m(args)`: nil receiver
+          # short-circuits to undefined without evaluating args.
+          discard p.next()
+          var args: seq[Node] = @[]
+          if not p.atPunct(")"):
+            while true:
+              args.add(p.parseExpr())
+              if p.atPunct(","):
+                discard p.next()
+              else: break
+          p.expectPunct(")")
+          let dot = ast.newTree(nkDot, result,
+            ast.newIdent(f.s, f.ln, f.col))
+          result = optCallWrap(result, desugarCall(dot, args))
+        else:
+          result = ast.newTree(nkDot, result,
+            ast.newIdent(f.s, f.ln, f.col))
       elif f.kind == tkString:
         result = ast.newTree(nkDot, result,
           ast.newIdent(f.s, f.ln, f.col))
       elif f.kind == tkPunct and f.s == "[":
         let idx = p.parseExpr()
         p.expectPunct("]")
-        result = ast.newTree(nkBracket, result, idx)
+        if p.atPunct("("):
+          discard p.next()
+          var args: seq[Node] = @[]
+          if not p.atPunct(")"):
+            while true:
+              args.add(p.parseExpr())
+              if p.atPunct(","):
+                discard p.next()
+              else: break
+          p.expectPunct(")")
+          let br = ast.newTree(nkBracket, result, idx)
+          result = optCallWrap(result, desugarCall(br, args))
+        else:
+          result = ast.newTree(nkBracket, result, idx)
       elif f.kind == tkPunct and f.s == "(":
         # optional direct call `f?.(args)`; the callee must be a plain
         # name (dynamic dispatch is unsupported)
         if result.kind != nkIdent:
           raise err(f, "optional call is only supported on plain names " &
-            "like `f?.(args)` in the native engine (run without --native " &
+            "like `f?.(args)` in the vanjit engine (run without --vanjit " &
             "to use JavaScriptCore)")
-        if p.bareArrows.hasKey(result.ident):
-          p.bareArrows.del(result.ident)
         var args: seq[Node] = @[]
         if not p.atPunct(")"):
           while true:
@@ -2570,31 +2942,15 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           raise err(pf, "expected private name after '#'")
         if p.atPunct("("):
           raise err(pf, "private methods are not yet supported in the " &
-            "native engine (private fields only; run without --native " &
+            "vanjit engine (private fields only; run without --vanjit " &
             "to use JavaScriptCore)")
         result = ast.newTree(nkCall, ast.newIdent("jsPrivGet"),
           result, ast.newEmpty(), ast.newStringLit(pf.s))
         dyn = true
         continue
-      if f.kind != tkIdent:
+      if f.kind != tkIdent and not isWordTok(f):
         raise err(f, "expected field name after '.'")
-      if result.kind == nkIdent and result.ident == "process":
-        case f.s
-        of "argv":
-          result = ast.newTree(nkCall, ast.newIdent("processArgv"))
-        of "exit":
-          result = ast.newIdent("processExit")
-        of "env":
-          result = ast.newIdent("__process_env")
-        else:
-          raise err(f, "unknown `process." & f.s & "` " &
-            "(supported: argv, exit, env; run without --native " &
-            "to use JavaScriptCore)")
-      elif result.kind == nkIdent and result.ident == "__process_env":
-        # `process.env.NAME`
-        result = ast.newTree(nkCall, ast.newIdent("processEnv"),
-          ast.newStringLit(f.s))
-      elif result.kind == nkIdent and
+      if result.kind == nkIdent and
           classlib.findClass(result.ident).found:
         # Builtin class statics resolve through the class table (the
         # call itself stays generic, except folds/packs keyed on the
@@ -2606,8 +2962,8 @@ proc parsePostfix(p: var Parser, base: Node): Node =
             if i > 0: supported.add("/")
             supported.add(s.jsName)
           raise err(f, "only `" & result.ident & "." & supported &
-            "` are supported in the native engine (run without " &
-            "--native to use JavaScriptCore)")
+            "` are supported in the vanjit engine (run without " &
+            "--vanjit to use JavaScriptCore)")
         case st.kind
         of classlib.skConst:
           result = ast.newFloatLit(st.constVal)
@@ -2640,12 +2996,12 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       p.expectPunct(")")
       if result.kind in {nkInt, nkFloat, nkString, nkBool, nkNil}:
         raise err(t, "cannot call a literal value here (only plain named " &
-          "functions can be called in the native engine)")
+          "functions can be called in the vanjit engine)")
       if result.kind == nkDot and result.len == 2 and
           result[1].kind == nkIdent:
         if dyn:
           raise err(t, "cannot call an optional-chain result in the native " &
-            "engine (run without --native to use JavaScriptCore)")
+            "engine (run without --vanjit to use JavaScriptCore)")
         # Method call on a dynamic read: builtins keep their desugars
         # (rebuilt as a dotted call so `desugarCall` handles arities
         # and callback rejections); everything else dispatches through
@@ -2677,28 +3033,31 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           # array/string receivers still reach builtin rows through
           # jsGetMethod's runtime fallback on the dispatch path.
           let rty = p.inferTy(recv)
-          if rty in {jtArray, jtString} or
+          if rty != jtRequire and (mname in classlib.JsCallbackMethods or
+              (mname == "sort" and args.len > 0)):
+            # Callback methods desugar to loops for every receiver
+            # shape (call/dot receivers are usually array-valued);
+            # require namespaces keep dynamic dispatch so an own
+            # `map` export wins. Own `map` fields on plain objects
+            # are hijacked like other builtin namesakes (documented).
+            result = desugarBuiltinMethod(recv, mname, args, at).node
+          elif rty in {jtArray, jtString} or
               (recv.kind in {nkIdent, nkBracket} and rty != jtRequire):
             let (found, bm) = desugarBuiltinMethod(recv, mname,
               args, at)
             if found:
               result = bm
-            elif recv.kind == nkIdent:
-              # Builtin static via an alias (`let M = Math; M.max(..)`
-              # folds/packs like the literal path).
-              let (sfound, sst) = classlib.findBuiltinStatic(mname)
-              if sfound and sst.kind != classlib.skConst:
-                result = desugarBuiltinStatic(recv, sst, args, at)
-              else:
-                result = jsDispatch(recv, skey, args)
             else:
-              result = jsDispatch(recv, skey, args)
+              # Statics via an alias (`let M = Math; M.max(..)`)
+              # dispatch dynamically: M holds the libsystem singleton
+              # object, so the wrapper property answers.
+              result = jsDispatch(recv, skey, args, rty == jtRequire)
           else:
-            result = jsDispatch(recv, skey, args)
+            result = jsDispatch(recv, skey, args, rty == jtRequire)
       elif result.kind == nkBracket and result.len == 2:
         if dyn:
           raise err(t, "cannot call an optional-chain result in the native " &
-            "engine (run without --native to use JavaScriptCore)")
+            "engine (run without --vanjit to use JavaScriptCore)")
         # Method call on a dynamic subscript: the key is dynamic, so
         # stringify it first, then follow the builtin/static/
         # dynamic-dispatch ladder above.
@@ -2713,30 +3072,24 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           let at = Tok(kind: tkIdent, s: name.stringVal, ln: t.ln,
             col: t.col)
           let rty = p.inferTy(recv)
-          if rty in {jtArray, jtString} or
+          if rty != jtRequire and
+              (name.stringVal in classlib.JsCallbackMethods or
+               (name.stringVal == "sort" and args.len > 0)):
+            result = desugarBuiltinMethod(recv, name.stringVal,
+              args, at).node
+          elif rty in {jtArray, jtString} or
               (recv.kind in {nkIdent, nkBracket} and rty != jtRequire):
             let (found, bm) = desugarBuiltinMethod(recv,
               name.stringVal, args, at)
             if found:
               result = bm
-            elif recv.kind == nkIdent:
-              let (sfound, sst) =
-                classlib.findBuiltinStatic(name.stringVal)
-              if sfound and sst.kind != classlib.skConst:
-                result = desugarBuiltinStatic(recv, sst, args, at)
-              else:
-                result = jsDispatch(recv, name, args)
             else:
-              result = jsDispatch(recv, name, args)
+              result = jsDispatch(recv, name, args, rty == jtRequire)
           else:
-            result = jsDispatch(recv, name, args)
+            result = jsDispatch(recv, name, args, rty == jtRequire)
         else:
           result = jsDispatch(recv, name, args)
       else:
-        # an immediately-called arrow is legal; anything else carrying a
-        # bare-arrow mark is rejected at statement level (drainStmt)
-        if result.kind == nkIdent and p.bareArrows.hasKey(result.ident):
-          p.bareArrows.del(result.ident)
         result = desugarCall(result, args)
     elif t.kind == tkOp and t.s in ["++", "--"]:
       # postfix inc/dec desugars to assignment (`x = x + 1`): vancode's
@@ -2779,12 +3132,19 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
         let rhs = p.parseExpr(9)
         lhs = desugarInstanceof(lhs, rhs, t)
         continue
+      if t.kind == tkIn:
+        # `k in obj`: relational precedence, host `jsIn` shape op
+        # (own properties; arrays/strings by index/length).
+        if 8 < minPrec: break
+        discard p.next()
+        let rhs = p.parseExpr(9)
+        lhs = patOpNode("jsIn", lhs, rhs)
+        continue
       break
     var op = t.s
-    # normalize JS spellings to vancode ops
-    if op == "===": op = "=="
-    elif op == "!==": op = "!="
-    elif op == "&&": op = "and"
+    # normalize JS spellings to backend ops (`===`/`!==` stay distinct:
+    # they are strict equality, unlike loose `==`/`!=`)
+    if op == "&&": op = "and"
     elif op == "||": op = "or"
     # nullish coalescing (own desugar; `??` may not mix with
     # `&&`/`||` in real JS — accepted here at `||` precedence)
@@ -2863,13 +3223,14 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
         # `+ - * % ** == != < <= > >=` go through int-fast-path gating
         # (both sides known numeric stays infix; anything `any` takes
         # the core dynamic operator).
-        if op in ["+", "-", "*", "%", "**", "==", "!=", "<", "<=", ">", ">="]:
+        if op in ["+", "-", "*", "%", "**", "==", "!=", "===", "!==", "<", "<=", ">", ">="]:
           lhs = p.dynOp(op, lhs, rhs)
         else:
           lhs = ast.newTree(nkInfix, ast.newIdent(op), lhs, rhs)
   lhs
 
-proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil): Node =
+proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
+    isAsync: bool = false): Node =
   ## `function name(params) body`; params and return are `any` (dynamic).
   ## With `nameOpt` (from `let f = function...`), the name is supplied
   ## by the declaration site.
@@ -2901,6 +3262,12 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil): Node =
       let savedEnv = p.tyEnv
       let savedLabels = p.labels
       let savedDefer = p.tryDefer
+      let savedAsync = p.asyncDepth
+      p.asyncDepth = if isAsync: 1 else: 0
+      # As in parseArrow: body-local hoists stay in the body;
+      # enclosing-statement hoists stay pending outside.
+      let savedHoists = p.hoists
+      p.hoists = @[]
       p.loopDepth = 0
       p.labels = @[]
       p.tryDefer = 0
@@ -2909,15 +3276,21 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil): Node =
       for prm in params:
         p.tyEnv[prm] = jtUnknown
       let b = p.parseBlock()
+      let leftovers = p.flushHoists()
+      for i in countdown(leftovers.len - 1, 0):
+        b.children.insert(leftovers[i], 0)
+      p.hoists = savedHoists
       p.loopDepth = saved
       p.labels = savedLabels
       p.tryDefer = savedDefer
+      p.asyncDepth = savedAsync
       p.tyEnv = savedEnv
       b
-  # nkProc(name, genericParams=empty, formal, body)
-  ast.newTree(nkProc, name, ast.newEmpty(), formal, body)
+  # nkProc/nkCoroutine(name, genericParams=empty, formal, body)
+  ast.newTree(if isAsync: nkCoroutine else: nkProc, name,
+    ast.newEmpty(), formal, body)
 
-proc parseFunctionExpr(p: var Parser): Node =
+proc parseFunctionExpr(p: var Parser, isAsync: bool = false): Node =
   ## `function [name](params) body` in expression position: hoist a
   ## named proc and yield its name as the value (the same shape
   ## method shorthand uses, so the value round-trips through object
@@ -2938,7 +3311,7 @@ proc parseFunctionExpr(p: var Parser): Node =
     nameNode = p.freshTmp("func")
     nameNode.ln = t.ln
     nameNode.col = t.col
-  let procNode = p.parseFunctionDecl(nameNode)
+  let procNode = p.parseFunctionDecl(nameNode, isAsync = isAsync)
   p.hoists.add(procNode)
   result = ast.newIdent(nameNode.ident, nameNode.ln, nameNode.col)
 
@@ -3236,8 +3609,8 @@ proc wrapExits(p: var Parser, n: Node, regions: seq[TryRegion],
     return n
 
 proc unsupportedMsg(what: string): string =
-  what & " is not yet supported in the native engine " &
-    "(run without --native to use JavaScriptCore)"
+  what & " is not yet supported in the vanjit engine " &
+    "(run without --vanjit to use JavaScriptCore)"
 
 proc parseBlock(p: var Parser): Node =
   p.expectPunct("{")
@@ -3305,7 +3678,7 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
         p.expectPunct("]")
       if p.peek().kind != tkOp or p.peek().s != "=":
         raise err(p.peek(), "expected '=' after destructuring pattern " &
-          "(patterns need an initializer in the native engine)")
+          "(patterns need an initializer in the vanjit engine)")
       discard p.next()
       let init = p.parseExpr()
       let check = if isObj: "patRoot" else: "patRootArr"
@@ -3323,12 +3696,20 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
       let nameNode = ast.newIdent(t.s, t.ln, t.col)
       if p.peek().kind == tkOp and p.peek().s == "=":
         discard p.next()
-        if p.peek().kind == tkFunction:
-          # `let f = function...` names the proc directly (same shape as
-          # the arrow path; the name cannot be reassigned afterwards)
-          discard p.next()
+        if p.peek().kind == tkFunction or
+            (p.peek().kind == tkIdent and p.peek().s == "async" and
+             p.peekAt(1).kind == tkFunction):
+          # `let f = [async] function...` names the proc directly
+          # (same shape as the arrow path; the name cannot be
+          # reassigned afterwards)
+          var isAsyncDecl = false
+          if p.peek().kind == tkIdent:
+            discard p.next() # async marker
+            isAsyncDecl = true
+          discard p.next() # function keyword
           flushLet()
-          outStmts.add(p.parseFunctionDecl(nameNode))
+          outStmts.add(p.parseFunctionDecl(nameNode,
+            isAsync = isAsyncDecl))
         elif p.isArrowAhead():
           flushLet()
           outStmts.add(p.parseArrow(nameNode))
@@ -3343,8 +3724,7 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
       else:
         # bare `let x;` is `any` (JS undefined) in gradual mode.
         p.recordTy(t.s, jtUnknown)
-        letBlk.add(ast.newTree(nkIdentDefs, nameNode, ast.newEmpty(),
-          ast.newEmpty()))
+        letBlk.add(ast.newTree(nkIdentDefs, nameNode, ast.newEmpty()))
         hasLet = true
     if p.peek().kind == tkPunct and p.peek().s == ",":
       discard p.next()
@@ -3449,6 +3829,8 @@ proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
     elif kt.kind == tkPunct and kt.s == "[":
       keyNode = p.parseExpr()
       p.expectPunct("]")
+    elif isWordTok(kt):
+      keyNode = ast.newStringLit(kt.s)
     else:
       raise err(kt, "expected property name in pattern")
     keys.add(keyNode)
@@ -3579,7 +3961,6 @@ proc tryParsePatAssign(p: var Parser): Node =
   let saveTy = p.tyEnv
   let saveTmp = p.tmpSeq
   let saveHoists = p.hoists
-  let saveArrows = p.bareArrows
   template fail(): Node =
     p.pos = savePos
     p.ln = saveLn
@@ -3588,7 +3969,6 @@ proc tryParsePatAssign(p: var Parser): Node =
     p.tyEnv = saveTy
     p.tmpSeq = saveTmp
     p.hoists = saveHoists
-    p.bareArrows = saveArrows
     nil
   try:
     var paren = false
@@ -3682,14 +4062,14 @@ proc parseClassMember(p: var Parser): Node =
       isStatic = true
     elif nx.kind == tkPunct and nx.s == "{":
       raise err(nx, "static initialization blocks are not yet supported " &
-        "in the native engine (run without --native to use JavaScriptCore)")
+        "in the vanjit engine (run without --vanjit to use JavaScriptCore)")
   let nt = p.next()
   if nt.kind == tkPunct and nt.s == "[":
     raise err(nt, "computed class member names are not yet supported in " &
-      "the native engine (run without --native to use JavaScriptCore)")
+      "the vanjit engine (run without --vanjit to use JavaScriptCore)")
   if nt.kind == tkOp and nt.s == "*":
     raise err(nt, "generator methods are not yet supported in the native " &
-      "engine (run without --native to use JavaScriptCore)")
+      "engine (run without --vanjit to use JavaScriptCore)")
   var isPriv = false
   var nameTok: Tok
   if nt.kind == tkOp and nt.s == "#":
@@ -3706,11 +4086,11 @@ proc parseClassMember(p: var Parser): Node =
       p.peek().kind == tkIdent and p.peekAt(1).kind == tkPunct and
       p.peekAt(1).s == "(":
     raise err(nameTok, "getters/setters are not yet supported in the " &
-      "native engine (run without --native to use JavaScriptCore)")
+      "vanjit engine (run without --vanjit to use JavaScriptCore)")
   if p.peek().kind == tkPunct and p.peek().s == "(":
     if isPriv:
       raise err(nameTok, "private methods are not yet supported in the " &
-        "native engine (private fields only; run without --native to " &
+        "vanjit engine (private fields only; run without --vanjit to " &
         "use JavaScriptCore)")
     discard p.next()
     let (formal, names) = p.parseClassMethodParams()
@@ -3768,12 +4148,12 @@ proc parseClassDecl(p: var Parser): Node =
   p.optSemi()
 
 proc parseStmt(p: var Parser): Node =
-  # `async function` desugars to sync (no suspension yet)
+  # `async function` declarations compile as coroutine procs.
   if p.peek().kind == tkIdent and p.peek().s == "async" and
       p.peekAt(1).kind == tkFunction:
     discard p.next() # async marker
     discard p.next() # function keyword
-    return p.parseFunctionDecl()
+    return p.parseFunctionDecl(isAsync = true)
   # Labels (`name: stmt`): only loop labels are supported as jump
   # targets. Anything else parses plainly and is rejected at the
   # `break`/`continue <label>` site if referenced.
@@ -3978,7 +4358,7 @@ proc parseStmt(p: var Parser): Node =
         if intok.kind != tkIn:
           raise err(intok, "expected 'in' in for-in loop")
         if isAwait:
-          raise err(t, "'for await' is only valid with 'of' in the native engine")
+          raise err(t, "'for await' is only valid with 'of' in the vanjit engine")
         let recv = p.parseExpr()
         let iterHoists = p.flushHoists()
         p.expectPunct(")")
@@ -3997,7 +4377,7 @@ proc parseStmt(p: var Parser): Node =
       if intok.kind != tkIn:
         raise err(intok, "expected 'in' in for-in loop")
       if isAwait:
-        raise err(t, "'for await' is only valid with 'of' in the native engine")
+        raise err(t, "'for await' is only valid with 'of' in the vanjit engine")
       let recv = p.parseExpr()
       let iterHoists = p.flushHoists()
       p.expectPunct(")")
@@ -4015,7 +4395,7 @@ proc parseStmt(p: var Parser): Node =
         iterHoists)
     of 'c':
       if isAwait:
-        raise err(t, "'for await' is only valid with 'of' in the native engine")
+        raise err(t, "'for await' is only valid with 'of' in the vanjit engine")
       p.prescanLoopDecay(1)
       var initN = ast.newEmpty()
       if not p.atPunct(";"):
@@ -4171,10 +4551,11 @@ proc parseStmt(p: var Parser): Node =
     # `==`; compare through the core dynamic operator instead.
     let dynDisc = p.inferTy(disc) == jtUnknown
     proc discEq(a, b: Node): Node =
+      # JS `switch` compares with strict equality.
       if dynDisc:
-        dynOpNode("==", a, b)
+        dynOpNode("===", a, b)
       else:
-        ast.newTree(nkInfix, ast.newIdent("=="), a, b)
+        ast.newTree(nkInfix, ast.newIdent("==="), a, b)
     var anyExpr: Node = ast.newBoolLit(false)
     for c in clauses:
       if not c.isDefault:
@@ -4258,11 +4639,6 @@ proc parseStmt(p: var Parser): Node =
           catchBody = p.parseBlock()
           p.hoists = saveHoists
           var newBody = ast.newTree(nkBlock)
-          for name, pos in p.bareArrows.pairs:
-            raise err(Tok(kind: tkIdent, s: name, ln: pos.ln, col: pos.col),
-              "arrow function used as a value is not yet supported " &
-              "(assign it to a name with `let f = ... => ...` or call it immediately)")
-          p.bareArrows.clear()
           for h in p.flushHoists(): newBody.add(h)
           newBody.add(patNilGuard(tmpId, tk))
           if not isObj:
@@ -4287,7 +4663,7 @@ proc parseStmt(p: var Parser): Node =
       finBody = p.parseBlock()
     if catchBody.kind == nkEmpty and finBody.kind == nkEmpty:
       raise err(p.peek(), "'try' without 'catch' or 'finally' is not " &
-        "supported in the native engine (run without --native to use " &
+        "supported in the vanjit engine (run without --vanjit to use " &
         "JavaScriptCore)")
     let node = ast.newTree(nkTry, body, param, catchBody, finBody)
     node.ln = tk.ln
@@ -4302,13 +4678,13 @@ proc parseStmt(p: var Parser): Node =
   of tkCatch, tkFinally:
     let kt = p.next()
     raise err(kt, "'" & kt.s & "' without 'try' is not supported in " &
-      "the native engine (run without --native to use JavaScriptCore)")
+      "the vanjit engine (run without --vanjit to use JavaScriptCore)")
   of tkCase, tkDefault,
       tkExtends, tkImport, tkExport, tkDebugger, tkWith:
     let kt = p.next()
     if t.kind in {tkCase, tkDefault}:
       raise err(kt, "'" & kt.s & "' outside switch " &
-        "(switch statements are not yet supported in the native engine)")
+        "(switch statements are not yet supported in the vanjit engine)")
     raise err(kt, unsupportedMsg("'" & kt.s & "'"))
   else:
     let pa = p.tryParsePatAssign()
@@ -4328,11 +4704,42 @@ proc parseProgram(p: var Parser): seq[Node] =
     p.drainStmt(blk, p.parseStmt())
   blk.children
 
-proc parseJsToVanCode*(code: string, sourcePath = "script.js"): Ast =
+proc wrapTopLevelAsync(p: var Parser, nodes: seq[Node]): seq[Node] =
+  ## Entry-script top-level await: wrap the program in an async
+  ## function and call it (the JSC runtime's async-IIFE wrap,
+  ## modelled here so module globals and CommonJS scoping stay as
+  ## parsed). A trailing expression statement becomes the wrapper's
+  ## return, preserving the completion value.
+  let body = ast.newTree(nkBlock)
+  for n in nodes:
+    body.add(n)
+  if body.len > 0:
+    let last = body[^1]
+    if last.kind in {nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString,
+        nkIdent, nkVarTy, nkPrefix, nkPostfix, nkInfix, nkDot,
+        nkBracket, nkIndex, nkCall, nkIf, nkAssign, nkDynOp, nkPatOp,
+        nkTuple, nkArray, nkObjectStorage, nkAwait, nkJsNew,
+        nkJsCallInd, nkJsCallIndOwn}:
+      body.children[^1] = ast.newTree(nkReturn, last)
+  let gname = p.freshTmp("tla")
+  let formal = ast.newTree(nkFormalParams, ast.newIdent("any"))
+  let coro = ast.newTree(nkCoroutine, gname, ast.newEmpty(), formal,
+    body)
+  let call = ast.newTree(nkCall,
+    ast.newIdent(gname.ident, gname.ln, gname.col))
+  @[coro, ast.newTree(nkReturn, call)]
+
+proc parseJsToVanCode*(code: string, sourcePath = "script.js",
+    allowTLA: bool = false): Ast =
   ## Parse JS subset into a VanCode `Ast`. Raises `JsParseError`.
-  var p = Parser(src: code, pos: 0, ln: 1, col: 1)
+  ## With `allowTLA` (entry scripts only), top-level await parses and
+  ## the program is wrapped in an async function when used.
+  var p = Parser(src: code, pos: 0, ln: 1, col: 1,
+    allowTopAwait: allowTLA)
   try:
-    let nodes = p.parseProgram()
+    var nodes = p.parseProgram()
+    if p.hasTopAwait:
+      nodes = p.wrapTopLevelAsync(nodes)
     result = Ast(sourcePath: sourcePath, nodes: nodes)
   except ref JsParseError as e:
     raise e

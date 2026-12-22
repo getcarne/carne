@@ -91,7 +91,9 @@ function ident(name) {
   if (name.length === 0) {
     throw new Error("db: identifier must not be empty");
   }
-  return "\"" + name.replace(/"/g, "\"\"") + "\"";
+  // (split/join instead of a regex replace: equivalent for a
+  // single-character global replace, and engine-subset friendly.)
+  return "\"" + name.split("\"").join("\"\"") + "\"";
 }
 
 /*
@@ -187,7 +189,7 @@ function compileCond(dialect, col, cond, params, fname) {
     } else if (v === undefined) {
       throw new Error(fname + ": undefined is not a valid value for `" +
         op + "` on `" + col + "` (use null for SQL NULL)");
-    } else if (Object.prototype.hasOwnProperty.call(whereOps, op)) {
+    } else if (Object.hasOwn(whereOps, op)) {
       params.push(toParam(fname, v));
       parts.push(c + " " + whereOps[op] + " " +
         placeholder(dialect, params.length));
@@ -412,8 +414,7 @@ QueryBuilder.prototype.toSQL = function (dialect) {
     for (var r = 0; r < this.values.length; r++) {
       var holders = [];
       for (var h = 0; h < cols.length; h++) {
-        if (!Object.prototype.hasOwnProperty.call(this.values[r],
-            cols[h])) {
+        if (!Object.hasOwn(this.values[r], cols[h])) {
           throw new Error(fname + ".insert: row " + r + " misses `" +
             cols[h] + "`");
         }
@@ -608,7 +609,7 @@ function columnDDL(dialect, name, def) {
         " DEFAULT " + (dv ? "TRUE" : "FALSE") :
         " DEFAULT " + (dv ? "1" : "0");
     } else if (typeof dv === "string") {
-      frag += " DEFAULT '" + dv.replace(/'/g, "''") + "'";
+      frag += " DEFAULT '" + dv.split("'").join("''") + "'";
     } else {
       throw new Error("db.defineModel: bad default for `" + name + "`");
     }

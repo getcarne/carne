@@ -329,7 +329,7 @@ proc splitScriptArgs*(raw: seq[string]): tuple[cli: seq[string],
     return
   (raw, @[])
 
-const runTailFlagKeys* = ["--native", "--compat", "--isatty",
+const runTailFlagKeys* = ["--vanjit", "--compat", "--isatty",
   "--stack-trace"]
   ## Global run-affecting options honored on either side of the script
   ## path. Everything else after the script (script args, `--help`,
@@ -340,7 +340,7 @@ proc splitTailFlags*(tail: seq[string]): tuple[args: seq[string],
     opts: seq[string]] =
   ## Pulls `runTailFlagKeys` (bare or `=`/`:`-valued) out of a verbatim
   ## script-arg tail. A bare `--` stops extraction: everything from it
-  ## on is positional, so `run x.js -- --native` still hands `--native`
+  ## on is positional, so `run x.js -- --vanjit` still hands `--vanjit`
   ## to the script.
   var args: seq[string] = @[]
   var opts: seq[string] = @[]
@@ -376,8 +376,8 @@ proc printHelp*(detailed = false) =
   echo label("Scripting:")
   cmdHelp("run <script.js> [args]", "run a .js file (script args pass through verbatim)")
   if detailed:
-    flagHelp("--native", "pure-Nim VanCode engine with dynasm JIT (experimental, sync subset; before or after the script)")
-    flagHelp("--stack-trace", "native engine: capture VM call stacks (uncaught errors carry JS-style `at` frames; before or after the script)")
+    flagHelp("--vanjit", "pure-Nim vanjit interpreter via the JS adapter (experimental, smaller subset; before or after the script)")
+    flagHelp("--stack-trace", "accepted for compatibility (currently ignored by the vanjit engine; before or after the script)")
   cmdHelp("test [file] [...]", "run tests/**/*.test.js (or the given file)")
   cmdHelp("build [input.nim [output]]", "compile a native addon (.addon)")
   if detailed:

@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.1.11"
+version       = "0.2.0"
 author        = "George Lemon"
 description   = "JavaScript runtime on JavaScriptCore"
 license       = "MIT"
@@ -11,9 +11,10 @@ binDir        = "bin"
 
 # Dependencies
 
-requires "nim >= 2.2.10"
+requires "nim >= 2.2.12"
 requires "datpkgr >= 0.1.13"
 requires "javascriptcore >= 0.1.0"
+requires "vanjit >= 0.1.0"
 
 requires "nimcypher >= 0.2.5"
 requires "openparser >= 0.4.1"
@@ -26,5 +27,5 @@ requires "db_connector >= 0.1.0"
 requires "sweetsyntax >= 0.2.5"
 requires "pluginkit >= 0.2.0"
 requires "squeezy >= 0.1.1"
-requires "vancode [registerVm]"
 requires "voodoo >= 0.2.2"
+requires "thetos >= 0.11.0"

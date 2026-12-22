@@ -1,11 +1,13 @@
-// Differential fuzzer: register interpreter vs register JIT (--native).
+// Differential fuzzer: JavaScriptCore (default engine) vs the pure-Nim
+// vanjit interpreter (`--vanjit`).
 //
 // Generates small deterministic JS programs across opcode families, runs
-// each under `carne run` (interpreter) and `carne run --native` (JIT),
-// and compares stdout + exit status. Programs stay inside the supported
-// subset and the safe-integer range so any interpreter/JIT divergence is
-// a JIT bug, not a known frontend deviation. Optionally also compares
-// against Node (`--node`) as a third oracle.
+// each under `carne run` (JSC) and `carne run --vanjit`, and compares
+// stdout + exit status. Programs stay inside the supported subset and
+// the safe-integer range so any divergence is a vanjit bug, not a known
+// frontend deviation. Optionally also compares against Node (`--node`)
+// as a third oracle. `--vanjit` is accepted for compatibility and is
+// now the only second-engine mode.
 //
 // Usage (from the carne repo root, after `clue build -d:release`):
 //   node tests/fuzz_native.js [count] [seed] [--node]
@@ -18,6 +20,7 @@ const path = require('path');
 
 const args = process.argv.slice(2);
 const useNode = args.includes('--node');
+const useVanjit = args.includes('--vanjit');
 const nums = args.filter(a => /^\d+$/.test(a)).map(Number);
 const COUNT = nums[0] || 90;
 const SEED = nums[1] || 1;
@@ -367,6 +370,11 @@ const TEMPLATES = [arithLoop, typeFlip, arrayIndex, objectFields, stringLoop,
   stencilWalk, resizeRisk, nestedPhase, linkedList, charBranch, charCodeAtOob,
   fromCharCode];
 
+// Templates stay inside the vanjit adapter subset; the second engine
+// run always uses --vanjit (the old --native engine was removed).
+const ACTIVE_TEMPLATES = TEMPLATES;
+const SECOND_FLAG = '--vanjit';
+
 // ---- runner ---------------------------------------------------------------
 
 function run(cmd, file) {
@@ -384,11 +392,11 @@ const failures = [];
 for (let i = 0; i < COUNT; i++) {
   const seed = SEED * 100000 + i;
   const rng = mulberry32(seed);
-  const src = TEMPLATES[i % TEMPLATES.length](rng);
+  const src = ACTIVE_TEMPLATES[i % ACTIVE_TEMPLATES.length](rng);
   const file = path.join(TMP, `case_${i}.js`);
   fs.writeFileSync(file, src);
   const interp = run([BIN, 'run'], file);
-  const native = run([BIN, 'run', '--native'], file);
+  const native = run([BIN, 'run', SECOND_FLAG], file);
   const nodeRes = useNode ? run(['node'], file) : null;
   if (interp.status !== 0 && native.status !== 0) { skip++; continue; }
   const bad = interp.out !== native.out || interp.status !== native.status ||
@@ -397,7 +405,7 @@ for (let i = 0; i < COUNT; i++) {
   const keep = path.join(TMP, `FAIL_seed${seed}_case${i}.js`);
   fs.copyFileSync(file, keep);
   failures.push({ seed, file: keep, interp, native, nodeRes, src });
-  console.log(`FAIL seed=${seed} case=${i} tpl=${TEMPLATES[i % TEMPLATES.length].name} file=${keep}`);
+  console.log(`FAIL seed=${seed} case=${i} tpl=${ACTIVE_TEMPLATES[i % ACTIVE_TEMPLATES.length].name} file=${keep}`);
   console.log(` interpreter(status=${interp.status}): ${JSON.stringify(interp.out.slice(0, 200))}`);
   console.log(` native      (status=${native.status}): ${JSON.stringify(native.out.slice(0, 200))}`);
   if (nodeRes) console.log(` node          (status=${nodeRes.status}): ${JSON.stringify(nodeRes.out.slice(0, 200))}`);

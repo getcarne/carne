@@ -22,14 +22,20 @@
 # identity shape as user-class metadata; `libsystem.loadLibrary`
 # validates it on every native run.
 
-# NOTE: `wires` stays the first import (extension-before-import, like
-# every module that pulls VanCode): `extendEnum NodeKind` has to run
-# before `vancode/interpreter/ast` is analyzed.
-import ./wires
+# NOTE: `vanjit_wires` stays the first import (extension-before-import,
+# like every module that pulls the vanjit AST): `extendEnum NodeKind`
+# has to run before `vanjit/ast` is analyzed.
+import ./vanjit_wires
 import std/strutils
-import pkg/vancode/interpreter/sym
 
 type
+  JsHostTy* = enum
+    ## Declared host return type recorded in the builtin tables. This
+    ## replaces the old VanCode `TypeKind` dependency: the vanjit
+    ## backend is dynamically typed, so the table carries the fact
+    ## without an old-VM symbol system.
+    ttyAny, ttyInt, ttyFloat, ttyBool, ttyString, ttyArray, ttyJson
+
   JsRetTy* = enum
     retUnknown, retFloat, retBool, retString, retInt
     ## Static result type for the int-fast-path lattice (drives the
@@ -54,8 +60,8 @@ type
     jsName: string   ## JS-visible method name
     impl: string     ## host proc name (internal, never JS-visible)
     params: seq[string] ## host param names in order (all `ttyAny`)
-    retTy: TypeKind  ## exact declared host return type (drives `addProc`;
-                     ## `ret` below is the coarser static-analysis lattice)
+    retTy: JsHostTy  ## exact declared host return type (`ret` below is
+                     ## the coarser static-analysis lattice)
     arity: int       ## exact host arity INCLUDING receiver (-1 = variadic fold)
     kind: JsDesugarKind
     ret: JsRetTy
@@ -73,7 +79,7 @@ type
   JsStatic* = tuple
     jsName, impl: string
     params: seq[string] ## host param names in order (all `ttyAny`)
-    retTy: TypeKind  ## exact declared host return type (skConst: float
+    retTy: JsHostTy  ## exact declared host return type (skConst: float
                      ## literal type, kept for uniformity)
     arity: int       ## exact host arity (-1 = variadic fold)
     kind: JsStaticKind
@@ -225,6 +231,8 @@ const
     (jsName: "min", impl: "Math_min", params: @["a", "b"], retTy: ttyFloat, arity: -1, kind: skFold,
       constVal: 0.0, ret: retFloat),
     (jsName: "pow", impl: "Math_pow", params: @["a", "b"], retTy: ttyFloat, arity: 2, kind: skCall,
+      constVal: 0.0, ret: retFloat),
+    (jsName: "atan2", impl: "Math_atan2", params: @["y", "x"], retTy: ttyFloat, arity: 2, kind: skCall,
       constVal: 0.0, ret: retFloat),
     (jsName: "random", impl: "Math_random", params: @[], retTy: ttyFloat, arity: 0, kind: skCall,
       constVal: 0.0, ret: retFloat),

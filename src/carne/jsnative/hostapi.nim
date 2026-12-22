@@ -1,0 +1,1092 @@
+# Native std-module binding helpers for the vanjit JS engine.
+#
+# This layer is deliberately free of JavaScriptCore types. Native std
+# providers register host procs on a vanjit module and return a small JS
+# wrapper that exposes them as CommonJS exports. Values are vanjit ABI
+# values; helpers below cover the sync object/array/string surface needed
+# by the first migrated modules.
+
+import std/[math, monotimes, strutils, tables, times, unicode]
+
+import powpow/loop
+
+import vanjit/abi/value
+import vanjit/abi/types
+import vanjit/abi/instr
+import vanjit/frontend/symbols
+import vanjit/ffi/client
+import pkg/openparser/json as ojson
+
+type
+  JsTimer* = object
+    ## One pending timer (see `scheduleTimer`). `fn`/`args` values are
+    ## additionally held by the rooted `ProcessState.timerRoot` array
+    ## so the backend GC cannot collect/move them while pending.
+    id*: int
+    dueMonoMs*: int64
+    intervalMs*: int64
+      ## 0 = one-shot; >0 = repeating interval in ms.
+    fn*: Value
+    args*: seq[Value]
+    cancelled*: bool
+    loopId*: int64
+      ## Powpow timer id (0 = not registered with the loop yet).
+    counted*: bool
+      ## This entry currently holds one pending-work count.
+
+  PromiseStateKind* = enum
+    psPending, psFulfilled, psRejected
+
+  ReactionKind* = enum
+    prThen, prResume, prAdopt, prAll, prRace, prAllSettled, prAny
+
+  PromiseReaction* = object
+    kind*: ReactionKind
+    onFulfilled*: Value
+      ## `prThen` handler (any value; non-functions pass through).
+    onRejected*: Value
+    derivedId*: int
+      ## Promise the reaction settles (`prThen`/`prAdopt`) or the
+      ## combinator output (`prAll`/`prRace`/`prAllSettled`/`prAny`).
+    taskHandle*: uint64
+      ## `prResume`: parked exec-context handle to resume.
+    asyncPromiseId*: int
+      ## `prResume`: promise minted for the suspended async call.
+    index*: int
+      ## Combinator element index (prAll/prAllSettled/prAny).
+    allState*: PromiseAllState
+      ## Shared combinator bookkeeping (never pooled/freed early).
+
+  PromiseAllState* = ref object
+    ## Bookkeeping for Promise.all/race/allSettled/any. One heap
+    ## record per combinator call; stale reactions after the output
+    ## settles observe `done` and no-op.
+    remaining*: int
+    results*: seq[Value]
+    rejectedFlags*: seq[bool]
+    errors*: seq[Value]
+    anyRemaining*: int
+    done*: bool
+
+  PromiseEntry* = object
+    id*: int
+    state*: PromiseStateKind
+    value*: Value
+      ## Fulfillment value or rejection reason once settled.
+    promiseValue*: Value
+      ## The JS promise object for this entry (rooted for the run).
+    reactions*: seq[PromiseReaction]
+    hadReaction*: bool
+      ## Any reaction ever attached (incl. internal adoption);
+      ## rejected entries with none are unhandled at drain end.
+
+  SuspendedTask* = object
+    promiseId*: int
+      ## Async-call promise this parked root settles (0 = safeguard
+      ## for a suspend without a minted promise).
+    promise*: Value
+
+  ProcessState* = ref object
+    ## Per-run process state shared by the JS adapter (`process.*`) and
+    ## native std providers (`std/env`, `std/os`).
+    argv*: seq[string]
+    exitCode*: int
+    exitRequested*: bool
+    timers*: seq[JsTimer]
+    nextTimerId*: int
+    timerRoot*: Value
+      ## Rooted vanjit array holding [fn, args] entry arrays (one per
+      ## scheduled timer, kept for the run's lifetime).
+    loop*: Loop
+      ## Powpow event loop, created lazily on first timer schedule.
+    pendingTimers*: int
+      ## Live timer count (one-shots until fired/cleared, intervals
+      ## until cleared); the drain stops the loop when it hits 0.
+    firstTimerThrown*: Value
+    hasTimerThrown*: bool
+    timerRunError*: int32
+      ## First infrastructure run status from a timer callback
+      ## (0 = none); aborts the drain when set.
+    pendingWork*: int
+      ## Live async handles (sockets, watchers) holding the loop
+      ## alive, counted alongside `pendingTimers`.
+    firstAsyncThrown*: Value
+    hasAsyncThrown*: bool
+      ## First uncaught throw from a non-timer async callback
+      ## (sockets, watchers), recorded without stopping other work.
+    executor*: JsExecutor
+      ## Out-of-VM JS caller installed by the loader
+      ## (`session.executeFunction`); nil outside a run.
+    rt*: Runtime
+      ## Session runtime (set by the loader) for materializing
+      ## callback arguments from async providers.
+    pendingMicrotasks*: int
+      ## Promise reactions / VM resumes queued on the loop's
+      ## microtask queue. Keeps the drain alive until they run
+      ## (powpow batches microtask drains per turn, so queued work
+      ## must not be stranded by a stop).
+    promises*: Table[int, PromiseEntry]
+    promiseByBits*: Table[uint64, int]
+    nextPromiseId*: int
+    suspendedTasks*: Table[uint64, SuspendedTask]
+      ## Parked async roots keyed by exec-context pointer bits,
+      ## registered by the backend `onSuspended` hook.
+    promiseCtorObj*: Value
+      ## The run's `Promise` constructor object (factory-built,
+      ## rooted); empty until first use.
+    promiseFactoryExports*: Value
+      ## Exports object of the internal promise factory module.
+    makePromiseObject*: proc (rt: Runtime, id: int): Value {.closure.}
+      ## Builds the JS promise object for `id` via the factory
+      ## module (installed by the loader, lazy compile).
+    makePromiseResolvers*: proc (rt: Runtime, id: int):
+      tuple[resolve: Value, reject: Value] {.closure.}
+    makePromiseCtor*: proc (rt: Runtime): Value {.closure.}
+    resumer*: JsResumer
+      ## Resume driver for parked roots (installed by the loader).
+    destroyer*: proc (handle: uint64) {.closure.}
+      ## Parked-root teardown (installed by the loader).
+    topPromiseId*: int
+      ## Entry-script top-level-await promise id (0 = none). Marked
+      ## handled for unhandled-rejection accounting.
+    sysExports*: Value
+      ## Exports object of the internal libsystem module (Math/JSON/
+      ## Object/... singletons), rooted; empty until first use.
+    sysObject*: proc (rt: Runtime, name: string): Value {.closure.}
+      ## Returns the libsystem singleton `name` for this run
+      ## (installed by the loader, lazy compile).
+    sysLoading*: bool
+      ## Re-entrancy guard while the system module compiles/executes
+      ## (its own source must never resolve singletons mid-load).
+    fnProps*: Table[string, Value]
+      ## Function-cell property side table (key: fn bits + name):
+      ## function cells have no own-property storage in the heap
+      ## layout, so `F.prototype` and expando props live here.
+    fnPropsReady*: bool
+
+  NativeStdContext* = object
+    script*: Script
+    module*: Module
+    rt*: Runtime
+    process*: ProcessState
+
+  NativeStdFactory* = proc (ctx: NativeStdContext): string {.closure.}
+
+  JsExecutor* = proc (fn: Value, args: seq[Value],
+    thisValue: Value): tuple[result: Value, status: int32] {.closure.}
+    ## Out-of-VM JS invocation used by async providers (sockets,
+    ## watchers) from powpow callbacks. Installed per run by the
+    ## loader; nil when no session is live.
+
+  JsResumer* = proc (handle: uint64, mode: int32, v: Value):
+    tuple[result: Value, status: int32, handle: uint64] {.closure.}
+    ## Resume driver for parked async roots: `mode` 0 delivers the
+    ## awaited value, 1 unwinds it as the rejection. Installed per
+    ## run by the loader (`session.resumeSuspended`).
+
+  HostThrow* = ref object of CatchableError
+    ## Raised to throw a JS value from a native body/helper; the
+    ## generated adapter (or `callJsFunctionOrThrow` callers)
+    ## converts it to a JS throw with the carried value.
+    value*: Value
+
+proc isStringValue*(v: Value): bool {.inline.} =
+  isCell(v) and kindOfCell(v) == cellString
+
+proc isArrayValue*(v: Value): bool {.inline.} =
+  isCell(v) and kindOfCell(v) == cellArray
+
+proc isObjectValue*(v: Value): bool {.inline.} =
+  isCell(v) and kindOfCell(v) == cellObject
+
+proc decodeStringBytes(v: Value): string =
+  result = ""
+  if isStringValue(v):
+    var i = 0
+    let len = stringLength(v)
+    while i < len:
+      let u = stringUnitAt(v, i)
+      if u >= 0xD800 and u <= 0xDBFF and i + 1 < len:
+        let lo = stringUnitAt(v, i + 1)
+        if lo >= 0xDC00 and lo <= 0xDFFF:
+          result &= toUTF8(Rune(0x10000 + ((u - 0xD800) shl 10) +
+            (lo - 0xDC00)))
+          i += 2
+          continue
+      if u >= 0xD800 and u <= 0xDFFF:
+        result &= toUTF8(Rune(0xFFFD))
+      else:
+        result &= toUTF8(Rune(u))
+      inc i
+
+proc asString*(rt: Runtime, v: Value): string =
+  if isStringValue(v):
+    decodeStringBytes(flattenString(rt, v))
+  else:
+    ""
+
+type
+  HostValueKind* = enum
+    hvUndefined
+    hvNull
+    hvBool
+    hvInt
+    hvFloat
+    hvString
+    hvArray
+    hvObject
+    hvOther
+
+  HostValue* = object
+    ## JSC-free snapshot of a vanjit value, used by native std providers.
+    case kind*: HostValueKind
+    of hvBool:
+      boolVal*: bool
+    of hvInt:
+      intVal*: int64
+    of hvFloat:
+      floatVal*: float64
+    of hvString:
+      strVal*: string
+    of hvArray:
+      arrVal*: seq[HostValue]
+    of hvObject:
+      objVal*: OrderedTable[string, HostValue]
+    else:
+      discard
+
+const maxHostValueDepth* = 64
+const maxHostValueArrayLen* = 100_000
+
+proc hvUndefined*(): HostValue = HostValue(kind: hvUndefined)
+proc hvNull*(): HostValue = HostValue(kind: hvNull)
+proc hvBool*(b: bool): HostValue = HostValue(kind: hvBool, boolVal: b)
+proc hvInt*(i: int64): HostValue = HostValue(kind: hvInt, intVal: i)
+proc hvFloat*(f: float64): HostValue = HostValue(kind: hvFloat, floatVal: f)
+proc hvString*(s: string): HostValue = HostValue(kind: hvString, strVal: s)
+proc hvArray*(xs: seq[HostValue]): HostValue =
+  HostValue(kind: hvArray, arrVal: xs)
+proc hvObject*(xs: OrderedTable[string, HostValue]): HostValue =
+  HostValue(kind: hvObject, objVal: xs)
+
+proc hostTypeName*(v: HostValue): string =
+  case v.kind
+  of hvUndefined: "undefined"
+  of hvNull: "null"
+  of hvBool: "boolean"
+  of hvInt, hvFloat: "number"
+  of hvString: "string"
+  of hvArray: "array"
+  of hvObject: "object"
+  of hvOther: "value"
+
+proc toHostValue*(rt: Runtime, v: Value,
+    depth = 0): HostValue =
+  ## Snapshot a vanjit value into plain Nim data. Raises CatchableError on
+  ## excessive depth/size. Functions and other exotic cells become hvOther.
+  if depth > maxHostValueDepth:
+    raise newException(CatchableError,
+      "value is too deeply nested or circular")
+  if isEmpty(v) or isUndefined(v):
+    return hvUndefined()
+  if isNull(v):
+    return hvNull()
+  if isBool(v):
+    return hvBool(asBool(v))
+  if isInt32(v):
+    return hvInt(int64(asInt32(v)))
+  if isDouble(v):
+    let d = asDouble(v)
+    if d == d and d == trunc(d) and abs(d) <= 9007199254740991.0:
+      return hvInt(int64(d))
+    return hvFloat(d)
+  if isStringValue(v):
+    return hvString(asString(rt, v))
+  if isArrayValue(v):
+    let n = arrayLength(v)
+    if n > maxHostValueArrayLen:
+      raise newException(CatchableError, "array is too large")
+    var xs = newSeq[HostValue](n)
+    for i in 0 ..< n:
+      xs[i] = toHostValue(rt, arrayGet(v, i), depth + 1)
+    return hvArray(xs)
+  if isObjectValue(v):
+    var obj = initOrderedTable[string, HostValue]()
+    let shapeId = objectShapeId(v)
+    let n = shapeKeyCount(rt, shapeId)
+    for i in 0 ..< n:
+      let key = shapeKeyAt(rt, shapeId, i)
+      var name = newString(keyLength(rt, key))
+      for j in 0 ..< name.len:
+        name[j] = keyByteAt(rt, key, j)
+      obj[name] = toHostValue(rt, objectGet(v, i), depth + 1)
+    return hvObject(obj)
+  HostValue(kind: hvOther)
+
+proc fromHostValue*(rt: Runtime, hv: HostValue): Value =
+  ## Materialize plain Nim data as vanjit values. Intermediate containers
+  ## are rooted while children allocate.
+  case hv.kind
+  of hvUndefined:
+    undefinedValue()
+  of hvNull:
+    nullValue()
+  of hvBool:
+    boolValue(hv.boolVal)
+  of hvInt:
+    if hv.intVal >= int64(low(int32)) and hv.intVal <= int64(high(int32)):
+      int32Value(int32(hv.intVal))
+    else:
+      doubleValue(float64(hv.intVal))
+  of hvFloat:
+    doubleValue(hv.floatVal)
+  of hvString:
+    hostStringValue(rt, hv.strVal)
+  of hvArray:
+    let arr = newArrayValue(rt, hv.arrVal.len)
+    discard pushRoot(rt, arr)
+    for item in hv.arrVal:
+      let iv = fromHostValue(rt, item)
+      discard pushRoot(rt, iv)
+      arrayPush(arr, iv)
+      discard popRoot(rt)
+    discard popRoot(rt)
+    arr
+  of hvObject:
+    let obj = newObjectValue(rt)
+    discard pushRoot(rt, obj)
+    for k, item in hv.objVal.pairs:
+      let key = internKeyZ(rt, k.cstring)
+      let iv = fromHostValue(rt, item)
+      discard pushRoot(rt, iv)
+      discard objectAddProperty(rt, obj, key, iv)
+      discard popRoot(rt)
+    discard popRoot(rt)
+    obj
+  of hvOther:
+    undefinedValue()
+
+proc argHostValue*(rt: Runtime, args: ptr UncheckedArray[Value],
+    argc: int32, idx: int): HostValue =
+  if idx >= int(argc) or args == nil:
+    return hvUndefined()
+  toHostValue(rt, args[idx])
+
+var nativeFactories = initTable[string, NativeStdFactory]()
+
+proc registerNativeStd*(spec: string, factory: NativeStdFactory) =
+  ## Register a native std module provider. Called from the native std
+  ## registry at startup.
+  nativeFactories[spec] = factory
+
+proc findNativeStd*(spec: string): NativeStdFactory =
+  if spec in nativeFactories:
+    nativeFactories[spec]
+  else:
+    nil
+
+proc jsString*(rt: Runtime, s: string): Value =
+  hostStringValue(rt, s)
+
+proc jsInt*(v: int32): Value =
+  int32Value(v)
+
+proc jsNumber*(v: float64): Value =
+  doubleValue(v)
+
+proc jsBool*(v: bool): Value =
+  boolValue(v)
+
+proc jsUndefined*(): Value =
+  undefinedValue()
+
+proc jsNull*(): Value =
+  nullValue()
+
+proc toNumberValue*(v: Value): float64 =
+  if isInt32(v) or isDouble(v):
+    asNumber(v)
+  elif isBool(v):
+    if asBool(v): 1.0 else: 0.0
+  else:
+    0.0
+
+proc toIntValue*(v: Value): int =
+  if isInt32(v):
+    int(asInt32(v))
+  elif isDouble(v):
+    let d = asDouble(v)
+    if d == d and d == trunc(d): int(d) else: 0
+  else:
+    0
+
+proc toBoolValue*(v: Value): bool =
+  if isBool(v): asBool(v)
+  elif isNullOrUndefined(v): false
+  elif isNumber(v): toNumberValue(v) != 0.0 and toNumberValue(v) == toNumberValue(v)
+  else: true
+
+proc getProp*(rt: Runtime, obj: Value, name: string): Value =
+  if not isObjectValue(obj):
+    return undefinedValue()
+  let key = internKeyZ(rt, name.cstring)
+  let found = objectLookup(rt, obj, key)
+  if found.found: found.value else: undefinedValue()
+
+proc hasProp*(rt: Runtime, obj: Value, name: string): bool =
+  if not isObjectValue(obj):
+    return false
+  let key = internKeyZ(rt, name.cstring)
+  objectLookup(rt, obj, key).found
+
+proc setProp*(rt: Runtime, obj: Value, name: string, value: Value) =
+  if isObjectValue(obj):
+    let key = internKeyZ(rt, name.cstring)
+    discard objectAddProperty(rt, obj, key, value)
+
+proc setStringProp*(rt: Runtime, obj: Value, name, s: string) =
+  ## `obj` must already be rooted by the caller. The string value is rooted
+  ## while the property transition/intern allocates.
+  let v = hostStringValue(rt, s)
+  discard pushRoot(rt, v)
+  let key = internKeyZ(rt, name.cstring)
+  discard objectAddProperty(rt, obj, key, v)
+  discard popRoot(rt)
+
+proc setIntProp*(rt: Runtime, obj: Value, name: string, v: int32) =
+  setProp(rt, obj, name, int32Value(v))
+
+proc setBoolProp*(rt: Runtime, obj: Value, name: string, v: bool) =
+  setProp(rt, obj, name, boolValue(v))
+
+proc setNumberProp*(rt: Runtime, obj: Value, name: string, v: float64) =
+  setProp(rt, obj, name, doubleValue(v))
+
+proc jsArray*(rt: Runtime, values: openArray[Value]): Value =
+  ## Create an array from values that are already rooted by the caller.
+  result = newArrayValue(rt, values.len)
+  for v in values:
+    arrayPush(result, v)
+
+proc formatJsNumber*(d: float64): string =
+  if d != d:
+    return "NaN"
+  if d == Inf:
+    return "Infinity"
+  if d == -Inf:
+    return "-Infinity"
+  if d == 0.0:
+    return "0"
+  if d == trunc(d) and abs(d) <= 9007199254740991.0:
+    return $int64(d)
+  result = $d
+
+proc jsTypeofValue*(rt: Runtime, v: Value): Value =
+  let name =
+    if v == emptyValue() or isUndefined(v):
+      "undefined"
+    elif isNull(v):
+      "object"
+    elif isBool(v):
+      "boolean"
+    elif isNumber(v):
+      "number"
+    elif isCell(v) and kindOfCell(v) == cellString:
+      "string"
+    elif isCell(v) and kindOfCell(v) == cellFunction:
+      "function"
+    else:
+      "object"
+  newStringValueZ(rt, name.cstring)
+
+proc jsToNumberValue*(v: Value): float64 =
+  if isInt32(v) or isDouble(v):
+    return asNumber(v)
+  if isBool(v):
+    return if asBool(v): 1.0 else: 0.0
+  if isNull(v):
+    return 0.0
+  if isUndefined(v) or isEmpty(v):
+    return 0.0 / 0.0
+  if isCell(v) and kindOfCell(v) == cellString:
+    let s = decodeStringBytes(v).strip()
+    if s.len == 0:
+      return 0.0
+    if s == "Infinity" or s == "+Infinity":
+      return Inf
+    if s == "-Infinity":
+      return -Inf
+    if s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X'):
+      var n = 0.0
+      for i in 2 ..< s.len:
+        let c = s[i]
+        var digit = 0.0
+        if c >= '0' and c <= '9':
+          digit = float64(ord(c) - ord('0'))
+        elif c >= 'a' and c <= 'f':
+          digit = float64(ord(c) - ord('a') + 10)
+        elif c >= 'A' and c <= 'F':
+          digit = float64(ord(c) - ord('A') + 10)
+        else:
+          return 0.0 / 0.0
+        n = n * 16.0 + digit
+      return n
+    try:
+      return parseFloat(s)
+    except CatchableError:
+      return 0.0 / 0.0
+  0.0 / 0.0
+
+proc jsToStringValue*(rt: Runtime, v: Value): Value =
+  if isCell(v) and kindOfCell(v) == cellString:
+    return v
+  if isUndefined(v) or isEmpty(v):
+    return newStringValueZ(rt, "undefined")
+  if isNull(v):
+    return newStringValueZ(rt, "null")
+  if isBool(v):
+    return hostStringValue(rt, if asBool(v): "true" else: "false")
+  if isInt32(v):
+    return hostStringValue(rt, $asInt32(v))
+  if isDouble(v):
+    return newStringValueZ(rt, formatJsNumber(asDouble(v)).cstring)
+  if isCell(v) and kindOfCell(v) == cellArray:
+    var parts: seq[string] = @[]
+    for i in 0 ..< arrayLength(v):
+      let elem = arrayGet(v, i)
+      if isEmpty(elem) or isUndefined(elem) or isNull(elem):
+        parts.add("")
+      else:
+        parts.add(asString(rt, jsToStringValue(rt, elem)))
+    return hostStringValue(rt, parts.join(","))
+  newStringValueZ(rt, "[object Object]")
+
+proc jsDisplayString*(rt: Runtime, v: Value): string =
+  asString(rt, jsToStringValue(rt, v))
+
+proc isStringCellValue*(v: Value): bool {.inline.} =
+  isCell(v) and kindOfCell(v) == cellString
+
+proc jsStrictEqValue*(a, b: Value): bool =
+  # Nil-family conflation (documented subset deviation, like the
+  # parser emitting one nil for both `null` and `undefined`
+  # literals): empty/null/undefined all compare equal here, so
+  # `missingProp !== undefined` behaves as in JS.
+  let aNil = isEmpty(a) or isNull(a) or isUndefined(a)
+  let bNil = isEmpty(b) or isNull(b) or isUndefined(b)
+  if aNil or bNil:
+    return aNil and bNil
+  if isNumber(a) and isNumber(b):
+    return asNumber(a) == asNumber(b)
+  if isCell(a) and isCell(b) and kindOfCell(a) == cellString and
+      kindOfCell(b) == cellString:
+    return stringEquals(a, b)
+  if isCell(a) != isCell(b):
+    return false
+  uint64(a) == uint64(b)
+
+proc jsLooseEqValue*(a, b: Value): bool =
+  if jsStrictEqValue(a, b):
+    return true
+  let aNullish = isNull(a) or isUndefined(a)
+  let bNullish = isNull(b) or isUndefined(b)
+  if aNullish or bNullish:
+    return aNullish and bNullish
+  if isNumber(a) and (isStringCellValue(b) or isBool(b)):
+    return asNumber(a) == jsToNumberValue(b)
+  if isNumber(b) and (isStringCellValue(a) or isBool(a)):
+    return jsToNumberValue(a) == asNumber(b)
+  if isBool(a) and isBool(b):
+    return asBool(a) == asBool(b)
+  false
+
+proc jsAddValues*(rt: Runtime, a, b: Value): Value =
+  let aIsObj = isCell(a) and kindOfCell(a) in {cellArray, cellObject}
+  let bIsObj = isCell(b) and kindOfCell(b) in {cellArray, cellObject}
+  if isStringCellValue(a) and isStringCellValue(b):
+    return stringConcat(rt, a, b)
+  if isStringCellValue(a) or isStringCellValue(b) or aIsObj or bIsObj:
+    let left = jsToStringValue(rt, a)
+    let leftRoot = pushRoot(rt, left)
+    let right = jsToStringValue(rt, b)
+    let rightRoot = pushRoot(rt, right)
+    result = stringConcat(rt, left, right)
+    discard popRoot(rt)
+    discard popRoot(rt)
+    return result
+  doubleValue(jsToNumberValue(a) + jsToNumberValue(b))
+
+proc jsToInt32Value*(v: Value): int32 =
+  let d = jsToNumberValue(v)
+  if d != d or d == 0.0 or d == Inf or d == -Inf:
+    return 0
+  let t = d - trunc(d / 4294967296.0) * 4294967296.0
+  let r = int64(t) and 0xffffffff'i64
+  cast[int32](uint32(r))
+
+proc jsArithValues*(op: OpcodeId, a, b: Value): Value =
+  let fa = jsToNumberValue(a)
+  let fb = jsToNumberValue(b)
+  result = doubleValue(case op
+    of opSubNumber: fa - fb
+    of opMulNumber: fa * fb
+    of opDivNumber: fa / fb
+    of opModNumber:
+      if fb == 0.0: 0.0 / 0.0 else: fa - trunc(fa / fb) * fb
+    else: fa)
+
+proc cmpNimStr*(a, b: string): int =
+  let n = min(a.len, b.len)
+  for i in 0 ..< n:
+    if a[i] < b[i]:
+      return -1
+    if a[i] > b[i]:
+      return 1
+  if a.len < b.len: -1 elif a.len > b.len: 1 else: 0
+
+proc toIntIndex*(v: Value): int =
+  let d = jsToNumberValue(v)
+  if d != d:
+    return 0
+  int(d)
+
+proc makeJsErrorValue*(rt: Runtime, name, msg: string): Value =
+  let nameVal = hostStringValue(rt, name)
+  discard pushRoot(rt, nameVal)
+  let msgVal = hostStringValue(rt, msg)
+  discard pushRoot(rt, msgVal)
+  let obj = newObjectValue(rt)
+  discard pushRoot(rt, obj)
+  let nameKey = internKeyZ(rt, "name".cstring)
+  let msgKey = internKeyZ(rt, "message".cstring)
+  discard objectAddProperty(rt, obj, nameKey, nameVal)
+  discard objectAddProperty(rt, obj, msgKey, msgVal)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  obj
+
+proc throwJsError*(rt: Runtime, outValue: ptr Value, name, msg: string): cint =
+  outValue[] = makeJsErrorValue(rt, name, msg)
+  hostCallThrow
+
+proc keyString*(rt: Runtime, key: KeyId): string =
+  let n = keyLength(rt, key)
+  result = newString(n)
+  for i in 0 ..< n:
+    result[i] = keyByteAt(rt, key, i)
+
+proc ownObjectEntries*(rt: Runtime, obj: Value): seq[(string, Value)] =
+  result = @[]
+  if not (isCell(obj) and kindOfCell(obj) == cellObject):
+    return
+  let shapeId = objectShapeId(obj)
+  let n = min(shapeKeyCount(rt, shapeId), objectSlotCount(obj))
+  for i in 0 ..< n:
+    let v = objectGet(obj, i)
+    if isEmpty(v) or isDeleted(v) or isUndefined(v):
+      continue
+    result.add((keyString(rt, shapeKeyAt(rt, shapeId, i)), v))
+
+proc propertyEntries*(rt: Runtime, src: Value): seq[(string, Value)] =
+  result = @[]
+  if not isCell(src):
+    return
+  case kindOfCell(src)
+  of cellObject:
+    result = ownObjectEntries(rt, src)
+  of cellArray:
+    for i in 0 ..< arrayLength(src):
+      let v = arrayGet(src, i)
+      if not isEmpty(v) and not isDeleted(v):
+        result.add(($i, v))
+  of cellString:
+    let flat = flattenString(rt, src)
+    let n = stringLength(flat)
+    for i in 0 ..< n:
+      result.add(($i, stringChar(rt, stringUnitAt(flat, i))))
+  else:
+    discard
+
+proc stringUnitsOf*(rt: Runtime, v: Value): seq[int32] =
+  let flat = flattenString(rt, v)
+  let n = stringLength(flat)
+  result = newSeq[int32](n)
+  for i in 0 ..< n:
+    result[i] = stringUnitAt(flat, i)
+
+proc stringFromUnits*(rt: Runtime, units: openArray[int32]): Value =
+  if units.len == 0:
+    return hostStringValue(rt, "")
+  var u16 = newSeq[uint16](units.len)
+  for i, u in units:
+    u16[i] = uint16(uint32(u) and 0xFFFF'u32)
+  newStringUtf16(rt, cast[ptr UncheckedArray[uint16]](addr u16[0]), u16.len)
+
+proc resolveSliceIndex*(i, n: int): int =
+  if i < 0:
+    max(0, n + i)
+  else:
+    min(i, n)
+
+proc parseIndexKey*(key: string): int =
+  if key.len == 0:
+    return -1
+  if key.len > 1 and key[0] == '0':
+    return -1
+  var n: int64 = 0
+  for c in key:
+    if c < '0' or c > '9':
+      return -1
+    n = n * 10 + int64(ord(c) - ord('0'))
+    if n > int64(high(int32)):
+      return -1
+  int(n)
+
+proc setPropValue*(rt: Runtime, obj: Value, key: string, val: Value) =
+  let k = internKeyZ(rt, key.cstring)
+  discard objectAddProperty(rt, obj, k, val)
+
+proc valueToJsonNode*(rt: Runtime, v: Value, stack: var seq[uint64],
+    depth: int): JsonNode =
+  if depth > 512:
+    raise newException(CatchableError, "maximum nesting depth exceeded")
+  if isEmpty(v) or isUndefined(v):
+    return nil
+  if isNull(v):
+    return newJNull()
+  if isBool(v):
+    return newJBool(asBool(v))
+  if isInt32(v):
+    return newJInt(int64(asInt32(v)))
+  if isDouble(v):
+    let d = asDouble(v)
+    if d != d or d == Inf or d == -Inf:
+      return newJNull()
+    if d == trunc(d) and abs(d) <= 9007199254740991.0:
+      return newJInt(int64(d))
+    return newJFloat(d)
+  if isCell(v) and kindOfCell(v) == cellString:
+    return newJString(asString(rt, v))
+  if isCell(v) and kindOfCell(v) == cellArray:
+    let id = uint64(v)
+    if id in stack:
+      raise newException(CatchableError, "Converting circular structure to JSON")
+    stack.add(id)
+    result = newJArray()
+    for i in 0 ..< arrayLength(v):
+      let node = valueToJsonNode(rt, arrayGet(v, i), stack, depth + 1)
+      if node == nil:
+        result.add(newJNull())
+      else:
+        result.add(node)
+    discard stack.pop()
+    return
+  if isCell(v) and kindOfCell(v) == cellObject:
+    let id = uint64(v)
+    if id in stack:
+      raise newException(CatchableError, "Converting circular structure to JSON")
+    stack.add(id)
+    result = newJObject()
+    for entry in ownObjectEntries(rt, v):
+      let node = valueToJsonNode(rt, entry[1], stack, depth + 1)
+      if node != nil:
+        result[entry[0]] = node
+    discard stack.pop()
+    return
+  nil
+
+proc jsonNodeToValue*(rt: Runtime, n: JsonNode): Value =
+  if n == nil or n.kind == JNull:
+    return nullValue()
+  case n.kind
+  of JNull:
+    nullValue()
+  of JBool:
+    boolValue(n.bval)
+  of JInt:
+    if n.num >= int64(low(int32)) and n.num <= int64(high(int32)):
+      int32Value(int32(n.num))
+    else:
+      doubleValue(float64(n.num))
+  of JFloat:
+    doubleValue(n.fnum)
+  of JString:
+    hostStringValue(rt, n.str)
+  of JArray:
+    let arr = newArrayValue(rt, n.elems.len)
+    discard pushRoot(rt, arr)
+    for item in n.elems:
+      let iv = jsonNodeToValue(rt, item)
+      discard pushRoot(rt, iv)
+      arrayPush(arr, iv)
+      discard popRoot(rt)
+    discard popRoot(rt)
+    arr
+  of JObject:
+    let obj = newObjectValue(rt)
+    discard pushRoot(rt, obj)
+    for k, item in n.pairs:
+      let iv = jsonNodeToValue(rt, item)
+      discard pushRoot(rt, iv)
+      let key = internKeyZ(rt, k.cstring)
+      discard objectAddProperty(rt, obj, key, iv)
+      discard popRoot(rt)
+    discard popRoot(rt)
+    obj
+
+proc valueStringArg*(rt: Runtime, v: Value): string =
+  if isStringCellValue(v):
+    asString(rt, v)
+  else:
+    jsDisplayString(rt, v)
+
+proc indexInArray*(rt: Runtime, arr, needle: Value, startIdx: int,
+    backwards: bool): int =
+  discard rt
+  let n = arrayLength(arr)
+  if backwards:
+    var i = if startIdx < 0: n - 1 else: min(startIdx, n - 1)
+    while i >= 0:
+      if jsStrictEqValue(arrayGet(arr, i), needle):
+        return i
+      dec i
+  else:
+    var i = max(0, startIdx)
+    while i < n:
+      if jsStrictEqValue(arrayGet(arr, i), needle):
+        return i
+      inc i
+  -1
+
+proc findInString*(hay, needle: string, start: int, backwards: bool): int =
+  if needle.len == 0:
+    if backwards:
+      return clamp(start, 0, hay.len)
+    return clamp(start, 0, hay.len)
+  if backwards:
+    var i = min(start, hay.len - needle.len)
+    while i >= 0:
+      if hay[i ..< i + needle.len] == needle:
+        return i
+      dec i
+  else:
+    var i = max(0, start)
+    while i + needle.len <= hay.len:
+      if hay[i ..< i + needle.len] == needle:
+        return i
+      inc i
+  -1
+
+proc makeError*(rt: Runtime, name, msg: string): Value =
+  let nameKey = internKeyZ(rt, "name".cstring)
+  let msgKey = internKeyZ(rt, "message".cstring)
+  let nameVal = hostStringValue(rt, name)
+  discard pushRoot(rt, nameVal)
+  let msgVal = hostStringValue(rt, msg)
+  discard pushRoot(rt, msgVal)
+  let obj = newObjectValue(rt)
+  discard pushRoot(rt, obj)
+  discard objectAddProperty(rt, obj, nameKey, nameVal)
+  discard objectAddProperty(rt, obj, msgKey, msgVal)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  obj
+
+proc rootAsyncValue*(p: ProcessState, rt: Runtime, v: Value)
+
+proc ensureFnProps(p: ProcessState) =
+  if not p.fnPropsReady:
+    p.fnProps = initTable[string, Value]()
+    p.fnPropsReady = true
+
+proc fnPropKey(fn: Value, key: string): string {.inline.} =
+  $bitsOf(fn) & "\0" & key
+
+proc fnPropGet*(p: ProcessState, fn: Value,
+    key: string): tuple[found: bool, v: Value] =
+  ## Function-cell property read (see `ProcessState.fnProps`).
+  if p == nil or not p.fnPropsReady:
+    return (false, emptyValue())
+  let k = fnPropKey(fn, key)
+  if p.fnProps.hasKey(k):
+    (true, p.fnProps[k])
+  else:
+    (false, emptyValue())
+
+proc fnPropSet*(p: ProcessState, rt: Runtime, fn: Value, key: string,
+    v: Value) =
+  ## Function-cell property write; the value is rooted for the run.
+  if p == nil:
+    return
+  ensureFnProps(p)
+  p.fnProps[fnPropKey(fn, key)] = v
+  if rt != nil and not isEmpty(v):
+    rootAsyncValue(p, rt, v)
+
+proc fnPrototype*(p: ProcessState, rt: Runtime, fn: Value,
+    create: bool): Value =
+  ## The function's `.prototype` object from the side table,
+  ## auto-created on request (JS functions always have one);
+  ## undefined when absent and not created.
+  let (found, v) = fnPropGet(p, fn, "prototype")
+  if found:
+    return v
+  if not create or p == nil or rt == nil:
+    return undefinedValue()
+  let obj = newObjectValue(rt)
+  fnPropSet(p, rt, fn, "prototype", obj)
+  obj
+
+proc throwError*(rt: Runtime, outValue: ptr Value, msg: string,
+    name = "Error"): cint =
+  outValue[] = makeError(rt, name, msg)
+  hostCallThrow
+
+proc throwTypeError*(rt: Runtime, outValue: ptr Value, msg: string): cint =
+  throwError(rt, outValue, msg, "TypeError")
+
+var monoStartThread {.threadvar.}: MonoTime
+var monoStartSet {.threadvar.}: bool
+
+proc monoMsNow*(): int64 =
+  ## Monotonic milliseconds for timer scheduling (epoch = first call
+  ## on this thread; only differences are used).
+  if not monoStartSet:
+    monoStartThread = getMonoTime()
+    monoStartSet = true
+  (getMonoTime() - monoStartThread).inMilliseconds
+
+proc ensureTimerRoot*(p: ProcessState, rt: Runtime) =
+  ## Lazily create + permanently root the timer holder array.
+  if isEmpty(p.timerRoot):
+    p.timerRoot = newArrayValue(rt, 0)
+    discard pushRoot(rt, p.timerRoot)
+
+proc scheduleTimer*(p: ProcessState, rt: Runtime, fn: Value,
+    args: openArray[Value], delayMs: int64, isInterval: bool): int =
+  ## Registers a timer due `delayMs` from now; returns its id.
+  ## `fn`/`args` are kept alive via the rooted holder array.
+  ensureTimerRoot(p, rt)
+  inc p.nextTimerId
+  let id = p.nextTimerId
+  let entryArr = newArrayValue(rt, 2)
+  discard pushRoot(rt, entryArr)
+  let argsArr = newArrayValue(rt, args.len)
+  discard pushRoot(rt, argsArr)
+  arrayPush(entryArr, fn)
+  for a in args:
+    arrayPush(argsArr, a)
+  arrayPush(entryArr, argsArr)
+  arrayPush(p.timerRoot, entryArr)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  let interval = if isInterval: max(delayMs, 1'i64) else: 0'i64
+  p.timers.add(JsTimer(id: id, dueMonoMs: monoMsNow() + delayMs,
+    intervalMs: interval, fn: fn, args: @args, cancelled: false,
+    loopId: 0, counted: true))
+  inc p.pendingTimers
+  id
+
+proc findTimer*(p: ProcessState, id: int): int =
+  ## Index of timer `id` in `p.timers`, or -1.
+  for i, t in p.timers:
+    if t.id == id:
+      return i
+  -1
+
+proc maybeStopLoop*(p: ProcessState)
+
+proc consumeTimerPending*(p: ProcessState, idx: int) =
+  ## Drops one pending count for entry `idx` (idempotent) and stops
+  ## the powpow loop when the last timer goes away.
+  if idx >= 0 and idx < p.timers.len and p.timers[idx].counted:
+    p.timers[idx].counted = false
+    if p.pendingTimers > 0:
+      dec p.pendingTimers
+    maybeStopLoop(p)
+
+proc cancelTimer*(p: ProcessState, id: int) =
+  ## Marks a timer cancelled (unknown ids are no-ops). Powpow
+  ## cancellation + pending bookkeeping live in the loader wrapper.
+  for t in p.timers.mitems:
+    if t.id == id:
+      t.cancelled = true
+
+proc maybeStopLoop*(p: ProcessState) =
+  ## Stops the powpow loop once no timers, async handles, or queued
+  ## microtasks remain.
+  if p.loop != nil and p.pendingTimers <= 0 and p.pendingWork <= 0 and
+      p.pendingMicrotasks <= 0:
+    p.loop.stop()
+
+proc decPendingWork*(p: ProcessState) =
+  ## Drops one async-handle pending count (stops loop at zero).
+  if p.pendingWork > 0:
+    dec p.pendingWork
+  maybeStopLoop(p)
+
+proc rootAsyncValue*(p: ProcessState, rt: Runtime, v: Value) =
+  ## Keeps an async callback/handle value alive for the run via the
+  ## rooted holder array (same root as timer entries).
+  ensureTimerRoot(p, rt)
+  arrayPush(p.timerRoot, v)
+
+proc fireJsCallback*(p: ProcessState, fn: Value, args: seq[Value],
+    thisValue: Value = emptyValue()) =
+  ## Fires one async JS callback out-of-VM (powpow callbacks, watcher
+  ## events). Throws are recorded (first wins) without stopping
+  ## other work; infrastructure failures abort the drain via
+  ## `timerRunError`. No-op when no executor is installed.
+  if p.executor == nil or isEmpty(fn):
+    return
+  let (res, status) = p.executor(fn, args, thisValue)
+  if p.exitRequested:
+    if p.loop != nil:
+      p.loop.stop()
+    return
+  if status == runUncaughtThrow:
+    if not p.hasAsyncThrown and not p.hasTimerThrown:
+      p.hasAsyncThrown = true
+      p.firstAsyncThrown = res
+  elif status notin {runDone, runReturn, runSuspended}:
+    if p.timerRunError == 0:
+      p.timerRunError = status
+    if p.loop != nil:
+      p.loop.stop()
+
+proc callJsFunction*(rt: Runtime, fn: Value,
+    args: openArray[Value], thisValue: Value = emptyValue(),
+    maxSteps: int64 = 0): tuple[result: Value, status: int32] =
+  ## Invoke a JS function value reentrantly from a host proc running
+  ## on `rt` (backend `callFunctionValue` via the current-context
+  ## threadvar). `args` beyond the callee's parameter count are
+  ## dropped (JS semantics). On `runUncaughtThrow` the result holds
+  ## the thrown value.
+  callFunction(rt, fn, args, thisValue, maxSteps)
+
+proc callJsFunctionOrThrow*(rt: Runtime, fn: Value,
+    args: openArray[Value], thisValue: Value = emptyValue()): Value =
+  ## `callJsFunction` that raises `HostThrow` on an uncaught JS
+  ## throw (adapter converts to a JS throw) and CatchableError on
+  ## other run failures (adapter converts to Error).
+  let (result, status) = callJsFunction(rt, fn, args, thisValue)
+  if status == runUncaughtThrow:
+    let e = new(HostThrow)
+    e.value = result
+    raise e
+  if status == runSuspended:
+    # Async JS callback: result is its (pending) promise; the parked
+    # root was registered with the run's suspended-task table.
+    return result
+  if status notin {runDone, runReturn}:
+    raise newException(CatchableError,
+      "callJsFunction: run status " & $status)
+  result
+
+proc addNativeProc*(ctx: NativeStdContext, name: string,
+    params: seq[TempParamDef], impl: HostProcImpl): Sym {.discardable.} =
+  ## Register a host proc on the native std module. The wrapper JS source
+  ## calls it by `name`; codegen emits a direct host call.
+  ctx.script.addProc(ctx.module, name, params, ttyAny, impl)

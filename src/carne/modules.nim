@@ -17,6 +17,7 @@ import std/algorithm
 import javascriptcore
 
 import ./bridge
+import ./pkg/paths
 
 type
   Installer* = proc(ctx: JSContextRef; rt: Runtime): JSObjectRef
@@ -62,16 +63,6 @@ proc registeredStdNames*(): seq[string] =
   for k in installers.keys:
     result.add(k)
   result.sort()
-
-proc isCompatBare(spec: string): bool =
-  ## Bare package shape for --compat: not a path, URL, or builtin
-  ## scheme. Everything else (scoped names, subpaths, `@ver` pins)
-  ## passes through to the pkg loader, which validates.
-  if spec.len == 0 or spec[0] in {'/', '.', '\\'}:
-    return false
-  if "://" in spec or spec.startsWith("node:"):
-    return false
-  true
 
 proc requireImpl(ctx: JSContextRef; function, thisObject: JSObjectRef;
     argumentCount: csize_t; arguments: ptr JSValueRef;
