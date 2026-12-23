@@ -2,15 +2,14 @@ import std/os
 import unittest
 
 import carne
-import carne/modules
-import carne/pkg/stdsync
+import carne/pkg/stdstore
 
 let stdHome = getTempDir() / "carne_std_colors"
 removeDir(stdHome)
 createDir(stdJsStore(stdHome))
 copyFile(currentSourcePath.parentDir() / ".." / "src" / "carne" /
   "std" / "js" / "colors.js", stdJsStore(stdHome) / "colors.js")
-initStdDispatcher(stdHome)
+setStdHome(stdHome)
 
 test "colors parse named and hex":
   check runCode(

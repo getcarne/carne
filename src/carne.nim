@@ -1,4 +1,4 @@
-# Carne - a JavaScript runtime on JavaScriptCore (macOS + Linux).
+# Carne - a JavaScript runtime in Nim (pure-Nim vancode engine).
 #
 # Library API: runCode / runFile from ./carne/runtime.
 # CLI: `carne run <script.js> [args]`, --help, --version.
@@ -10,62 +10,28 @@ when isMainModule:
   import std/[algorithm, options, os, parseopt, strutils]
 
   import ./carne/cli
-  import ./carne/modules
-  import ./carne/std/all
+  import ./carne/std/catalog
   import ./carne/pkg/pkgman
   import ./carne/pkg/init
   import ./carne/pkg/publish
   import ./carne/pkg/bump
   import ./carne/pkg/dump
   import ./carne/pkg/upgrade
-  import ./carne/pkg/loader
-  import ./carne/pkg/stdsync
+  import ./carne/pkg/stdstore
   import ./carne/pkg/build
   import ./carne/gen/docs as gendocs
   import ./carne/gen/ast as genast
   import ./carne/gen/addon as genaddon
   import ./carne/gen/bundle as genbundle
 
-  # Kept for the future vanjit `require("pkg/...")` wiring, mirroring
-  # the old native engine's pkg hook over the shared pkg store.
-  #[
-  proc initNativePkgHook() =
-    ## Wires native `require("pkg/...")` resolution over the shared
-    ## pkg store (same resolveInstalledPath + resolvePkgImport pair
-    ## pkg/loader uses on the JSC side). Once-only, like the JSC hook.
-    if nativePkgHook != nil:
-      return
-    var cfg: DatpkgrConfig = nil
-    nativePkgHook = proc(name, ver, rest: string): string {.closure.} =
-      if cfg == nil:
-        cfg = newCarnePkgConfig(ensureSource = false)
-      let root = cfg.resolveInstalledPath(name, ver)
-      if root.len == 0 or not dirExists(root):
-        return ""
-      let sub = if rest.len > 0: "/" & rest else: ""
-      result = cfg.resolvePkgImport("pkg/" & name & sub, ver).get("")
-  ]#
-
   proc runScriptFile(filePath: string; extraArgs: seq[string];
-      engine: EngineKind = ekJsc; jit = false; stackTrace = false): int =
+      jit = false; stackTrace = false): int =
     ## Execute JS from a file
-    if engine == ekVanjit:
-      try:
-        let res = runFileEx(filePath, extraArgs, engine, jit = jit,
-          stackTrace = stackTrace, compat = compatNpm)
-        if res.output.len > 0:
-          echo res.output
-        return res.code
-      except CarneError as e:
-        displayError(e.msg)
-        return 1
-      except IOError as e:
-        displayError(e.msg)
-        return 1
-    initPkgLoaderLazy()
-    initStdDispatcher()
     try:
-      let res = runFileEx(filePath, extraArgs)
+      let res = runFileEx(filePath, extraArgs, jit = jit,
+        stackTrace = stackTrace, compat = compatNpm)
+      if res.output.len > 0:
+        echo res.output
       return res.code
     except CarneError as e:
       displayError(e.msg)
@@ -232,14 +198,14 @@ when isMainModule:
       printPkgHelp()
       return 1
 
-  proc runTestFiles(files: seq[string]; engine: EngineKind = ekJsc;
+  proc runTestFiles(files: seq[string];
       jit = false; stackTrace = false): int =
     ## Runs each test file in a fresh runtime (std/test owns
     ## semantics; the driver only isolates and summarizes).
     var failedFiles: seq[string] = @[]
     for f in files:
       display(span(grey("# " & f)))
-      if runScriptFile(f, @[], engine, jit = jit,
+      if runScriptFile(f, @[], jit = jit,
           stackTrace = stackTrace) == 0:
         discard
       else:
@@ -253,7 +219,7 @@ when isMainModule:
           " files: " & failedFiles.join(", "))
     if failedFiles.len == 0: 0 else: 1
 
-  proc runTestCommand(args: seq[string]; engine: EngineKind = ekJsc;
+  proc runTestCommand(args: seq[string];
       jit = false; stackTrace = false): int =
     ## `carne test` runs tests/**/*.test.js; `carne test <file>`
     ## runs the given test module (file-only).
@@ -265,7 +231,7 @@ when isMainModule:
         else:
           displayError("no test files found (tests/**/*.test.js)")
         return 1
-      return runTestFiles(files, engine, jit = jit, stackTrace = stackTrace)
+      return runTestFiles(files, jit = jit, stackTrace = stackTrace)
     var files: seq[string] = @[]
     for a in args:
       let f = resolveTestArg(a)
@@ -273,7 +239,7 @@ when isMainModule:
         displayError("test file not found: `" & a & "`")
         return 1
       files.add(f)
-    return runTestFiles(files, engine, jit = jit, stackTrace = stackTrace)
+    return runTestFiles(files, jit = jit, stackTrace = stackTrace)
 
   proc runBump(args: seq[string]; level, dep, missing: string): int =
     ## `carne bump [semver] [--level=..] [--dep=..]`: semver bumps for
@@ -349,7 +315,11 @@ when isMainModule:
         displayInfo("std " & s.version & at & ":")
       else:
         displayInfo("std (no JS stdlib installed, run `carne std init`):")
-      for name in registeredStdNames():
+      var builtinNames: seq[string] = @[]
+      for name in nativeStdNames:
+        builtinNames.add(name)
+      builtinNames.sort()
+      for name in builtinNames:
         display(span("  " & name & "  " & grey("(built-in)")))
       if s.found:
         var names: seq[string] = @[]
@@ -380,6 +350,7 @@ when isMainModule:
     if detailed:
       flagHelp("--format:<json|bin>", "ast output selection (default: json)")
       flagHelp("--out:<dir>", "ast output directory (default: alongside the input)")
+    echo ""
     cmdHelp("addon <dir>", "scaffold a native addon project in <dir>")
     echo ""
     cmdHelp("bundle <entry>", "bundle JS/CSS (resolve imports, minify by default)")
@@ -481,7 +452,6 @@ when isMainModule:
     var buildRelease = false
     var isattyFlag = ""
     var hasIsatty = false
-    var useVanjit = false
     var useStackTrace = false
     # Verbatim script tail: for `run <script> ...` (and a bare
     # `<script> ...`) everything after the script path bypasses
@@ -570,10 +540,9 @@ when isMainModule:
           # --compat (bare flag): bare require("name") resolves from
           # installed packages, like pkg/name (npm/Node compat).
           compatNpm = true
-        of "vanjit":
-          # --vanjit (bare flag, or =false/=0 to force off): pure-Nim
-          # vanjit interpreter via the JS adapter (experimental).
-          useVanjit = val notin ["false", "0"]
+        of "vancode":
+          # --vancode is the only engine; accepted for compatibility.
+          discard val
         of "stack-trace":
           # --stack-trace (bare flag, or =false/=0 to force off):
           # native engine captures VM call stacks (uncaught errors
@@ -600,8 +569,6 @@ when isMainModule:
           key = tok[0 ..< eq]
           val = tok[eq + 1 .. ^1]
       case key
-      of "--vanjit":
-        useVanjit = val notin ["false", "0"]
       of "--stack-trace":
         useStackTrace = val notin ["false", "0"]
       of "--compat":
@@ -656,8 +623,7 @@ when isMainModule:
         displayError("script is required")
         printHelp()
         return 1
-      let eng = if useVanjit: ekVanjit else: ekJsc
-      return runScriptFile(positionals[0], tailArgs, eng, jit = true,
+      return runScriptFile(positionals[0], tailArgs, jit = true,
         stackTrace = useStackTrace)
     of "pkg":
       # package management on the ~/.carne home
@@ -674,8 +640,7 @@ when isMainModule:
       return runUpgrade(positionals, pkgDryRun)
     of "test":
       # test runner over tests/**/*.test.js
-      let eng = if useVanjit: ekVanjit else: ekJsc
-      return runTestCommand(positionals, eng, jit = true,
+      return runTestCommand(positionals, jit = true,
         stackTrace = useStackTrace)
     of "build":
       # compile a native addon: project (no args), file (one arg),
@@ -711,8 +676,7 @@ when isMainModule:
     else:
       # default command: a bare script path runs like `run <script>`
       if positionals.len >= 0 and fileExists(command):
-        let eng = if useVanjit: ekVanjit else: ekJsc
-        return runScriptFile(command, tailArgs, eng, jit = true,
+        return runScriptFile(command, tailArgs, jit = true,
           stackTrace = useStackTrace)
       displayError("unknown command `" & command & "`")
       printHelp()

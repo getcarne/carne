@@ -1,66 +1,57 @@
-# Carne std/db driver: async + sync database executor (sqlite, postgres).
+# Native std/db/driver provider for the vancode JS engine.
 #
-#   const driver = require("std/db/driver");
-#   const sqlite = await driver.connect("sqlite::memory:");
-#   const pg = await driver.connect({dialect: "postgres", host: "127.0.0.1",
-#     user: "app", password: "secret", database: "app"});
-#   const s = driver.connectSync("sqlite:/tmp/app.db");  // blocks the loop
-#   await sqlite.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)");
-#   await sqlite.query("SELECT * FROM users WHERE age > ?", [18]);
-#     -> {rows: [{...}], rowCount: n, changes: m, lastInsertRowId?}
-#   sqlite.querySync("SELECT 1"); pg.execSync("DELETE FROM t"); sqlite.close();
+# Async + sync database executor (sqlite, postgres), mirroring
+# `src/carne/std/db.nim` (the JSC version) through the native
+# bridge: everything runs on the JS thread, async calls execute on
+# the calling tick and settle on the next loop turn (zero-delay
+# timer), sync twins block and return directly. Statements are
+# validated with the std/sql dialect grammars before executing.
 #
-# require("std/db") (the JS ORM: fluent builder, models, migrations) is
-# store-loaded db.js built on this driver; power users can require the
-# driver directly. Every statement is validated with std/sql's dialect
-# grammars before it executes. Placeholders only (? sqlite, $1..$n
-# postgres); values bind separately and are never interpolated.
+# BLOB cells become Uint8Array values, like JSC.
 #
-# Threading: everything runs on the JS thread. Async fns execute on the
-# calling tick and settle on the next loop turn (zero-delay timer), so
-# `await` composes with fetch/ws/timers; the loop is blocked during the
-# call itself (fast local IO for sqlite, network RTTs for postgres).
-# Sync fns block and return directly (ws.connectSync precedent).
-# libpq loads lazily at runtime (./pgdyn): machines without a postgres
-# client run sqlite fine; only postgres connects need it (macOS:
-# brew install libpq, Linux: libpq5). sqlite links the system sqlite3.
+# Handles are JS objects built by the wrapper factory (`__dbHandle`
+# kept exported for the connect path); entries are keyed by a
+# JS-visible id counter.
 
 import std/[math, strutils, tables]
 
-import javascriptcore
-
 import pkg/db_connector/sqlite3
-import ./pgdyn
 import pkg/openparser/sql
+import ./pgdyn
 
 import powpow/loop
 
+import vancode/abi/value
+import vancode/abi/instr
+from vancode/frontend/symbols import paramDef, ttyAny, ttyFloat, ttyString
+import vancode/ffi/client
+
 import ../bridge
-import ../modules
+import ../jsnative/promises as jsPromises
 
 type
   DbDialect = enum
     ddSqlite, ddPostgres
 
   DbEntry = object
-    ctx: JSContextRef
-    rt: Runtime
+    process: ProcessState
+    id: int
     dialect: DbDialect
     dialectName: string
     sqliteDb: PSqlite3
     pgConn: PPGconn
-    handle: JSObjectRef
+    handle: Value
     closed: bool
 
   DbParamKind = enum
-    dpkNull, dpkInt, dpkFloat, dpkText, dpkBool
+    dpkNull, dpkInt, dpkFloat, dpkText, dpkBool, dpkBlob
 
   DbParam = object
     case kind: DbParamKind
     of dpkNull: discard
     of dpkInt: i: int64
     of dpkFloat: f: float
-    of dpkText: s: string
+    of dpkText, dpkBlob: s: string
     of dpkBool: b: bool
 
   DbCellKind = enum
@@ -82,38 +73,18 @@ type
     lastId: int64
     hasLastId: bool
 
-var dbConns {.threadvar.}: Table[pointer, DbEntry]
-  ## Live connections by handle pointer. Handles are JSValueProtect'd
-  ## while open, so keys never dangle.
+var dbConns {.threadvar.}: Table[int, DbEntry]
+var nextDbId {.threadvar.}: int
+var dbFactoryCache {.threadvar.}: tuple[process: ProcessState,
+  factory: Value]
 
-proc decDbPending(rt: Runtime) =
-  dec rt.pending
-  if rt.pending <= 0 and not rt.exitRequested:
-    rt.pending = 0
-    rt.loop.stop()
+proc dbErr(msg: string): ref CatchableError =
+  newException(CatchableError, msg)
 
-proc toParams(v: NimValue; fname: string): seq[DbParam] =
-  ## Snapshot array -> bind params. Raises on non-arrays or exotic
-  ## items (objects, functions, undefined): pass null explicitly.
-  if v.kind != nvkArray:
-    raise newException(CatchableError,
-      fname & ": params must be an array, got " & jsTypeName(v.kind))
-  for item in v.arr:
-    case item.kind
-    of nvkNull:
-      result.add(DbParam(kind: dpkNull))
-    of nvkInt:
-      result.add(DbParam(kind: dpkInt, i: item.i))
-    of nvkFloat:
-      result.add(DbParam(kind: dpkFloat, f: item.f))
-    of nvkString:
-      result.add(DbParam(kind: dpkText, s: item.s))
-    of nvkBool:
-      result.add(DbParam(kind: dpkBool, b: item.b))
-    else:
-      raise newException(CatchableError,
-        fname & ": params must be strings, numbers, booleans or null" &
-        " (got " & jsTypeName(item.kind) & ")")
+proc ensureLoop(p: ProcessState): Loop =
+  if p.loop == nil:
+    p.loop = newLoop()
+  p.loop
 
 proc escConnVal(v: string): string =
   ## libpq keyword/value escaping for built conninfo strings.
@@ -133,74 +104,89 @@ proc escConnVal(v: string): string =
     result.add(c)
   result.add('\'')
 
-proc parseSpec(v: NimValue): tuple[dialect: DbDialect, path,
+proc specOpt(obj: HostValue; key: string; def: HostValue): HostValue =
+  if obj.kind != hvObject or key notin obj.objVal:
+    return def
+  obj.objVal[key]
+
+proc specInt(v: HostValue): int =
+  ## Integer spec field (port/connectTimeout); raises CatchableError
+  ## on anything non-integral (callers rephrase).
+  case v.kind
+  of hvInt: int(v.intVal)
+  of hvFloat:
+    if v.floatVal == trunc(v.floatVal) and
+        v.floatVal >= float64(low(int)) and
+        v.floatVal <= float64(high(int)):
+      int(v.floatVal)
+    else:
+      raise dbErr("not an integer")
+  else:
+    raise dbErr("not an integer")
+
+proc parseSpec(v: HostValue): tuple[dialect: DbDialect, path,
     conninfo: string] =
   ## Connection spec -> dialect + sqlite path or pg conninfo. Raises
-  ## with usage examples on anything else.
-  if v.kind == nvkString:
-    let s = v.s
+  ## with usage examples on anything else (messages mirror JSC).
+  if v.kind == hvString:
+    let s = v.strVal
     if s.startsWith("sqlite:"):
       let p = s["sqlite:".len .. ^1]
       if p.len == 0:
-        raise newException(CatchableError,
+        raise dbErr(
           "connect: sqlite path is empty (try \"sqlite::memory:\")")
       return (ddSqlite, p, "")
     if s.startsWith("postgres://") or s.startsWith("postgresql://"):
       return (ddPostgres, "", s)
-    raise newException(CatchableError,
+    raise dbErr(
       "connect: expected \"sqlite:<path>\" or \"postgres://...\", got \"" &
       s & "\"")
-  if v.kind != nvkObject:
-    raise newException(CatchableError,
+  if v.kind != hvObject:
+    raise dbErr(
       "connect: expected a connection string or object, got " &
-      jsTypeName(v.kind))
-  let d = v.getOpt("dialect", NimValue(kind: nvkUndefined))
-  if d.kind != nvkString or (d.s != "sqlite" and d.s != "postgres"):
-    raise newException(CatchableError,
+      hostTypeName(v))
+  let d = specOpt(v, "dialect", hvUndefined())
+  if d.kind != hvString or (d.strVal != "sqlite" and
+      d.strVal != "postgres"):
+    raise dbErr(
       "connect: object spec needs {dialect: \"sqlite\" | \"postgres\"}")
-  if d.s == "sqlite":
-    let p = v.getOpt("path", NimValue(kind: nvkUndefined))
-    if p.kind != nvkString or p.s.len == 0:
-      raise newException(CatchableError,
+  if d.strVal == "sqlite":
+    let p = specOpt(v, "path", hvUndefined())
+    if p.kind != hvString or p.strVal.len == 0:
+      raise dbErr(
         "connect: sqlite object spec needs {dialect: \"sqlite\", path}")
-    return (ddSqlite, p.s, "")
-  let host = v.getOpt("host", NimValue(kind: nvkString, s: "127.0.0.1"))
-  let user = v.getOpt("user", NimValue(kind: nvkString, s: ""))
-  let password = v.getOpt("password", NimValue(kind: nvkString, s: ""))
-  let database = v.getOpt("database", NimValue(kind: nvkUndefined))
-  if host.kind != nvkString or user.kind != nvkString or
-      password.kind != nvkString:
-    raise newException(CatchableError,
-      "connect: postgres host/user/password must be strings")
-  if database.kind != nvkString or database.s.len == 0:
-    raise newException(CatchableError,
-      "connect: postgres object spec needs {database}")
-  let port = v.getOpt("port", NimValue(kind: nvkInt, i: 5432))
-  let timeout = v.getOpt("connectTimeout",
-    NimValue(kind: nvkInt, i: 10))
+    return (ddSqlite, p.strVal, "")
+  let host = specOpt(v, "host", hvString("127.0.0.1"))
+  let user = specOpt(v, "user", hvString(""))
+  let password = specOpt(v, "password", hvString(""))
+  let database = specOpt(v, "database", hvUndefined())
+  if host.kind != hvString or user.kind != hvString or
+      password.kind != hvString:
+    raise dbErr("connect: postgres host/user/password must be strings")
+  if database.kind != hvString or database.strVal.len == 0:
+    raise dbErr("connect: postgres object spec needs {database}")
+  let port = specOpt(v, "port", hvInt(5432))
+  let timeout = specOpt(v, "connectTimeout", hvInt(10))
   var portNum = 5432
   var timeoutNum = 10
   try:
-    portNum = int(port.asInt("connect"))
-    timeoutNum = int(timeout.asInt("connect"))
+    portNum = specInt(port)
+    timeoutNum = specInt(timeout)
   except CatchableError:
-    raise newException(CatchableError,
-      "connect: postgres port/connectTimeout must be integers")
+    raise dbErr("connect: postgres port/connectTimeout must be integers")
   if portNum < 1 or portNum > 65535:
-    raise newException(CatchableError,
-      "connect: postgres port must be 1..65535")
+    raise dbErr("connect: postgres port must be 1..65535")
   if timeoutNum < 1:
-    raise newException(CatchableError,
-      "connect: postgres connectTimeout must be >= 1 (seconds)")
-  let info = "host=" & escConnVal(host.s) & " port=" & $portNum &
-    " dbname=" & escConnVal(database.s) &
+    raise dbErr("connect: postgres connectTimeout must be >= 1 (seconds)")
+  let info = "host=" & escConnVal(host.strVal) & " port=" & $portNum &
+    " dbname=" & escConnVal(database.strVal) &
     " connect_timeout=" & $timeoutNum &
-    (if user.s.len > 0: " user=" & escConnVal(user.s) else: "") &
-    (if password.s.len > 0:
-      " password=" & escConnVal(password.s) else: "")
+    (if user.strVal.len > 0: " user=" & escConnVal(user.strVal) else: "") &
+    (if password.strVal.len > 0:
+      " password=" & escConnVal(password.strVal) else: "")
   (ddPostgres, "", info)
 
-proc openEntry(spec: NimValue; fname: string): DbEntry =
+proc openEntry(spec: HostValue; fname: string): DbEntry =
   ## Opens the native connection. Raises on bad specs or failures.
   let (dialect, path, conninfo) = parseSpec(spec)
   case dialect
@@ -208,14 +194,13 @@ proc openEntry(spec: NimValue; fname: string): DbEntry =
     var db: PSqlite3 = nil
     let rc = sqlite3.open(path.cstring, db)
     if rc != SQLITE_OK or db == nil:
-      raise newException(CatchableError,
+      raise dbErr(
         fname & ": could not open sqlite database \"" & path & "\"")
     DbEntry(dialect: ddSqlite, dialectName: "sqlite", sqliteDb: db)
   of ddPostgres:
     let conn = pqconnectdb(conninfo.cstring)
     if conn == nil:
-      raise newException(CatchableError,
-        fname & ": postgres connect failed (out of memory?)")
+      raise dbErr(fname & ": postgres connect failed (out of memory?)")
     if pqstatus(conn) != CONNECTION_OK:
       var msg = ""
       try:
@@ -225,15 +210,13 @@ proc openEntry(spec: NimValue; fname: string): DbEntry =
       pqfinish(conn)
       if msg.len == 0:
         msg = "connection refused"
-      raise newException(CatchableError,
-        fname & ": postgres connect failed: " & msg)
+      raise dbErr(fname & ": postgres connect failed: " & msg)
     DbEntry(dialect: ddPostgres, dialectName: "postgres", pgConn: conn)
 
 proc isTxControl(text: string): bool =
   ## Transaction verbs the std/sql grammars don't cover (BEGIN, COMMIT,
   ## ROLLBACK, SAVEPOINT ...): fixed shapes emitted by
-  ## Database.transaction only, with identifier-only names. Anything
-  ## else still goes through the grammar below.
+  ## Database.transaction only, with identifier-only names.
   let u = text.strip().toUpperAscii()
   if u == "BEGIN" or u == "COMMIT" or u == "ROLLBACK":
     return true
@@ -259,7 +242,7 @@ proc validateSql(text: string; dialect: DbDialect; fname: string) =
   try:
     discard parseSql(text, driver)
   except CatchableError as e:
-    raise newException(CatchableError, fname & ": invalid SQL (" &
+    raise dbErr(fname & ": invalid SQL (" &
       (if dialect == ddSqlite: "sqlite" else: "postgres") & "): " & e.msg)
 
 proc sqliteErr(db: PSqlite3): string =
@@ -272,12 +255,10 @@ proc runSqlite(db: PSqlite3; text: string; params: seq[DbParam];
     fname: string): DbResult =
   var stmt: PStmt = nil
   if prepare_v2(db, text.cstring, text.len.cint, stmt, nil) != SQLITE_OK:
-    raise newException(CatchableError,
-      fname & ": " & sqliteErr(db))
+    raise dbErr(fname & ": " & sqliteErr(db))
   try:
     if int(bind_parameter_count(stmt)) != params.len:
-      raise newException(CatchableError,
-        fname & ": expected " & $int(bind_parameter_count(stmt)) &
+      raise dbErr(fname & ": expected " & $int(bind_parameter_count(stmt)) &
         " parameter(s), got " & $params.len)
     for i, p in params:
       let idx = int32(i + 1)
@@ -293,10 +274,13 @@ proc runSqlite(db: PSqlite3; text: string; params: seq[DbParam];
             bind_text(stmt, idx, p.s.cstring, p.s.len.int32,
               SQLITE_TRANSIENT)
         of dpkBool: bind_int(stmt, idx, if p.b: 1 else: 0)
+        of dpkBlob:
+          bind_blob(stmt, idx,
+            if p.s.len == 0: nil else: cast[pointer](addr p.s[0]),
+            int32(p.s.len), SQLITE_TRANSIENT)
       if brc != SQLITE_OK:
-        raise newException(CatchableError,
-          fname & ": could not bind parameter " & $(i + 1) & ": " &
-          sqliteErr(db))
+        raise dbErr(fname & ": could not bind parameter " & $(i + 1) &
+          ": " & sqliteErr(db))
     let ncol = int(column_count(stmt))
     for c in 0 ..< ncol:
       let n = column_name(stmt, int32(c))
@@ -328,7 +312,7 @@ proc runSqlite(db: PSqlite3; text: string; params: seq[DbParam];
       result.rows.add(row)
       rc = step(stmt)
     if rc != SQLITE_DONE:
-      raise newException(CatchableError, fname & ": " & sqliteErr(db))
+      raise dbErr(fname & ": " & sqliteErr(db))
     result.changes = int64(changes(db))
     result.lastId = last_insert_rowid(db)
     result.hasLastId = true
@@ -369,6 +353,12 @@ proc runPg(conn: PPGconn; text: string; params: seq[DbParam];
     of dpkBool:
       held.add(if p.b: "TRUE" else: "FALSE")
       isNull.add(false)
+    of dpkBlob:
+      var hx = "\\x"
+      for ch in p.s:
+        hx.add(toHex(uint8(ch), 2).toLowerAscii())
+      held.add(hx)
+      isNull.add(false)
   var arr: cstringArray = nil
   if params.len > 0:
     arr = cast[cstringArray](alloc(params.len * sizeof(cstring)))
@@ -390,7 +380,7 @@ proc runPg(conn: PPGconn; text: string; params: seq[DbParam];
       discard
     if msg.len == 0:
       msg = "connection lost"
-    raise newException(CatchableError, fname & ": " & msg)
+    raise dbErr(fname & ": " & msg)
   try:
     case pqresultStatus(res)
     of PGRES_TUPLES_OK:
@@ -414,14 +404,13 @@ proc runPg(conn: PPGconn; text: string; params: seq[DbParam];
             try:
               row.add(DbCell(kind: dckInt, i: parseBiggestInt(s)))
             except ValueError:
-              raise newException(CatchableError,
+              raise dbErr(
                 fname & ": unparseable integer \"" & s & "\"")
           of 700, 701:
             try:
               row.add(DbCell(kind: dckFloat, f: parseFloat(s)))
             except ValueError:
-              raise newException(CatchableError,
-                fname & ": unparseable float \"" & s & "\"")
+              raise dbErr(fname & ": unparseable float \"" & s & "\"")
           of 1700:
             try:
               let f = parseFloat(s)
@@ -433,19 +422,16 @@ proc runPg(conn: PPGconn; text: string; params: seq[DbParam];
               row.add(DbCell(kind: dckText, s: s))
           of 17:
             if not s.startsWith("\\x"):
-              raise newException(CatchableError,
-                fname & ": unparseable bytea value")
+              raise dbErr(fname & ": unparseable bytea value")
             let hx = s[2 .. ^1]
             if hx.len mod 2 != 0:
-              raise newException(CatchableError,
-                fname & ": unparseable bytea value")
+              raise dbErr(fname & ": unparseable bytea value")
             var raw = newString(hx.len div 2)
             for i in 0 ..< raw.len:
               let hi = pgHexByte(hx[2 * i])
               let lo = pgHexByte(hx[2 * i + 1])
               if hi < 0 or lo < 0:
-                raise newException(CatchableError,
-                  fname & ": unparseable bytea value")
+                raise dbErr(fname & ": unparseable bytea value")
               raw[i] = char(hi * 16 + lo)
             row.add(DbCell(kind: dckBlob, b: raw))
           else:
@@ -470,7 +456,7 @@ proc runPg(conn: PPGconn; text: string; params: seq[DbParam];
         discard
       if msg.len == 0:
         msg = "query failed"
-      raise newException(CatchableError, fname & ": " & msg)
+      raise dbErr(fname & ": " & msg)
   finally:
     pqclear(res)
 
@@ -483,98 +469,57 @@ proc runDb(e: DbEntry; text: string; params: seq[DbParam];
   of ddPostgres:
     runPg(e.pgConn, text, params, fname)
 
-proc resultToJS(ctx: JSContextRef; r: DbResult; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  ## DbResult -> {rows, rowCount, changes, lastInsertRowId?}. Blobs
-  ## become Uint8Arrays (GC-owned copies). nil + JS throw on failure.
-  let obj = newObject(ctx)
-  if obj == nil:
-    return nil
-  JSValueProtect(ctx, obj)
-  try:
-    var arrEx: JSValueRef = nil
-    let arr = JSObjectMakeArray(ctx, 0, nil, addr arrEx)
-    if arrEx != nil or arr == nil:
-      throwError(ctx, fname & ": could not convert result to JS", exception)
-      return nil
-    JSValueProtect(ctx, arr)
-    try:
-      var rowIdx = 0
-      for row in r.rows:
-        let o = newObject(ctx)
-        if o == nil:
-          throwError(ctx, fname & ": could not convert result to JS",
-            exception)
-          return nil
-        JSValueProtect(ctx, o)
-        try:
-          for i, c in row:
-            let v =
-              case c.kind
-              of dckNull: JSValueMakeNull(ctx)
-              of dckInt: toJS(ctx, c.i)
-              of dckFloat: toJS(ctx, c.f)
-              of dckText: toJS(ctx, c.s)
-              of dckBool: toJS(ctx, c.bl)
-              of dckBlob: toJSUint8Copy(ctx, c.b, fname, exception)
-            if v == nil:
-              return nil
-            if not setPropChecked(ctx, o, r.cols[i], v, fname, exception):
-              return nil
-          JSObjectSetPropertyAtIndex(ctx, arr, cuint(rowIdx), o, addr arrEx)
-          if arrEx != nil:
-            throwError(ctx, fname & ": could not convert result to JS",
-              exception)
-            return nil
-          inc rowIdx
-        finally:
-          JSValueUnprotect(ctx, o)
-      if not setPropChecked(ctx, obj, "rows", arr, fname, exception):
-        return nil
-    finally:
-      JSValueUnprotect(ctx, arr)
-    if not setPropChecked(ctx, obj, "rowCount", toJS(ctx, r.rows.len),
-        fname, exception):
-      return nil
-    if not setPropChecked(ctx, obj, "changes", toJS(ctx, r.changes),
-        fname, exception):
-      return nil
-    if r.hasLastId:
-      if not setPropChecked(ctx, obj, "lastInsertRowId", toJS(ctx,
-          r.lastId), fname, exception):
-        return nil
-    result = obj
-  finally:
-    JSValueUnprotect(ctx, obj)
+proc toParams(v: HostValue; fname: string): seq[DbParam] =
+  ## Snapshot array -> bind params. Raises on non-arrays or exotic
+  ## items (objects, functions, undefined): pass null explicitly.
+  if v.kind != hvArray:
+    raise dbErr(fname & ": params must be an array, got " &
+      hostTypeName(v))
+  result = @[]
+  for item in v.arrVal:
+    case item.kind
+    of hvNull:
+      result.add(DbParam(kind: dpkNull))
+    of hvInt:
+      result.add(DbParam(kind: dpkInt, i: item.intVal))
+    of hvFloat:
+      result.add(DbParam(kind: dpkFloat, f: item.floatVal))
+    of hvString:
+      result.add(DbParam(kind: dpkText, s: item.strVal))
+    of hvBool:
+      result.add(DbParam(kind: dpkBool, b: item.boolVal))
+    of hvBytes:
+      result.add(DbParam(kind: dpkBlob, s: item.strVal))
+    else:
+      raise dbErr(
+        fname & ": params must be strings, numbers, booleans or null" &
+        " (got " & hostTypeName(item) & ")")
 
-proc entryOf(ctx: JSContextRef; h: JSObjectRef; fname: string;
-    exception: ptr JSValueRef): tuple[ok: bool, key: pointer] =
-  let key = cast[pointer](h)
-  if h == nil or not dbConns.hasKey(key) or dbConns[key].closed:
-    throwError(ctx, fname & ": connection is closed", exception)
-    return (false, nil)
-  (true, key)
-
-proc readQueryArgs(ctx: JSContextRef; argc: csize_t;
-    argv: ptr JSValueRef; fname: string; exception: ptr JSValueRef;
-    text: var string; params: var seq[DbParam]): bool =
-  if not checkArity(argc, 1, 2, fname, ctx, exception):
-    return false
-  let args = cast[ptr UncheckedArray[JSValueRef]](argv)
-  if not strArg(ctx, args, 0, fname, exception, text):
-    return false
-  params = @[]
-  if int(argc) >= 2 and args[1] != nil and
-      JSValueGetType(ctx, args[1]) != kJSTypeUndefined:
-    var v: NimValue
-    if not nimArg(ctx, args, 1, fname, exception, v):
-      return false
-    try:
-      params = toParams(v, fname)
-    except CatchableError as e:
-      throwError(ctx, e.msg, exception)
-      return false
-  true
+proc resultToHost(r: DbResult): HostValue =
+  ## DbResult -> {rows, rowCount, changes, lastInsertRowId?} as a
+  ## HostValue snapshot. Blobs become hvBytes (materialized as
+  ## Uint8Array values).
+  var rowVals: seq[HostValue] = @[]
+  for row in r.rows:
+    var o = initOrderedTable[string, HostValue]()
+    for i, c in row:
+      o[r.cols[i]] =
+        case c.kind
+        of dckNull: hvNull()
+        of dckInt: hvInt(c.i)
+        of dckFloat: hvFloat(c.f)
+        of dckText: hvString(c.s)
+        of dckBool: hvBool(c.bl)
+        of dckBlob:
+          hvBytes(c.b)
+    rowVals.add(hvObject(o))
+  var obj = initOrderedTable[string, HostValue]()
+  obj["rows"] = hvArray(rowVals)
+  obj["rowCount"] = hvInt(int64(r.rows.len))
+  obj["changes"] = hvInt(r.changes)
+  if r.hasLastId:
+    obj["lastInsertRowId"] = hvInt(r.lastId)
+  hvObject(obj)
 
 proc closeNative(e: DbEntry) =
   ## Closes the native connection without touching the handle table.
@@ -586,350 +531,232 @@ proc closeNative(e: DbEntry) =
     if e.pgConn != nil:
       pqfinish(e.pgConn)
 
-proc closeEntry(key: pointer) =
+proc closeEntry(id: int) =
   ## Removes the handle and closes the native connection. Safe with
   ## missing keys (idempotent close).
-  if not dbConns.hasKey(key):
+  if not dbConns.hasKey(id):
     return
-  let e = dbConns[key]
-  dbConns.del(key)
-  if e.handle != nil:
-    JSValueUnprotect(e.ctx, e.handle)
+  let e = dbConns[id]
+  dbConns.del(id)
   if e.closed:
     return
   closeNative(e)
 
-proc closeAllDb*() =
-  ## Closes every live connection. Runs at runtime teardown with
-  ## entries removed first, so late timer settles reject instead of
-  ## touching freed handles.
-  var keys: seq[pointer] = @[]
-  for k in dbConns.keys:
-    keys.add(k)
-  for k in keys:
-    if dbConns.hasKey(k):
-      var e = dbConns[k]
-      e.closed = true
-      dbConns[k] = e
-  for k in keys:
-    closeEntry(k)
-
-proc queryImpl(ctx: JSContextRef; function, thisObject: JSObjectRef;
-    argumentCount: csize_t; arguments: ptr JSValueRef;
-    exception: ptr JSValueRef): JSValueRef {.cdecl.} =
-  var text: string
-  var params: seq[DbParam] = @[]
-  if not readQueryArgs(ctx, argumentCount, arguments, "query", exception,
-      text, params):
-    return nil
-  let (ok, key) = entryOf(ctx, thisObject, "query", exception)
-  if not ok:
-    return nil
-  let rt = currentRt()
-  var resolveFn, rejectFn: JSObjectRef
-  var mkEx: JSValueRef = nil
-  let promise = JSObjectMakeDeferredPromise(ctx, addr resolveFn,
-    addr rejectFn, addr mkEx)
-  if promise == nil or mkEx != nil:
-    throwError(ctx, "query: could not create promise", exception)
-    return nil
-  JSValueProtect(ctx, promise)
-  JSValueProtect(ctx, resolveFn)
-  JSValueProtect(ctx, rejectFn)
-  let loop = rt.ensureLoop()
-  inc rt.pending
-  let c = ctx
-  var settledOk = false
-  var resultVal: JSValueRef = nil
-  var errMsg = ""
-  if not dbConns.hasKey(key) or dbConns[key].closed:
-    errMsg = "query: connection is closed"
+proc findEntry(id: int64): tuple[entry: DbEntry, found: bool] =
+  let key = int(id)
+  if dbConns.hasKey(key):
+    (dbConns[key], true)
   else:
-    let e = dbConns[key]
-    try:
-      let r = runDb(e, text, params, "query")
-      resultVal = resultToJS(c, r, "query", nil)
-      if resultVal == nil:
-        errMsg = "query: could not convert result to JS"
-      else:
-        settledOk = true
-    except CatchableError as ex:
-      errMsg = ex.msg
-  if resultVal != nil:
-    JSValueProtect(c, resultVal)
-  proc settle() {.closure.} =
-    var e2: JSValueRef = nil
-    if settledOk:
-      var vv = resultVal
-      discard JSObjectCallAsFunction(c, resolveFn, nil, 1, addr vv,
-        addr e2)
+    (DbEntry(), false)
+
+proc dbFactory(p: ProcessState, moduleId: uint32): Value =
+  ## The wrapper-source `__dbHandle` factory for this run's module,
+  ## cached per process (rooted on first lookup).
+  if dbFactoryCache.process == p and
+      not isEmpty(dbFactoryCache.factory):
+    return dbFactoryCache.factory
+  let rt = p.rt
+  let modObj = moduleNamespace(rt, uint64(moduleId))
+  let exportsObj = getProp(rt, modObj, "exports")
+  let f = getProp(rt, exportsObj, "__dbHandle")
+  dbFactoryCache = (p, f)
+  if not isEmpty(f):
+    rootAsyncValue(p, rt, f)
+  f
+
+proc makeHandle(p: ProcessState, moduleId: uint32, id: int;
+    dialectName: string): Value =
+  ## Builds a JS db handle via the wrapper factory. Empty on failure.
+  let rt = p.rt
+  let factory = dbFactory(p, moduleId)
+  if isEmpty(factory) or p.executor == nil:
+    return emptyValue()
+  var info = initOrderedTable[string, HostValue]()
+  info["id"] = hvInt(int64(id))
+  info["dialect"] = hvString(dialectName)
+  let infoV = fromHostValue(rt, hvObject(info))
+  discard pushRoot(rt, infoV)
+  let (handle, status) = p.executor(factory, @[infoV],
+    undefinedValue())
+  discard popRoot(rt)
+  if not isRunOk(status) or isEmpty(handle):
+    return emptyValue()
+  handle
+
+proc registerEntry(p: ProcessState, opened: var DbEntry,
+    handle: Value): int =
+  inc nextDbId
+  result = nextDbId
+  opened.process = p
+  opened.id = result
+  opened.handle = handle
+  opened.closed = false
+  dbConns[result] = opened
+  rootAsyncValue(p, p.rt, handle)
+
+proc scheduleSettle(p: ProcessState; promise: Value;
+    rejected: bool; v: Value; errMsg: string) =
+  ## Settles `promise` on the next loop turn (JSC parity): the work
+  ## already ran on the calling tick; the zero-delay timer queues
+  ## the settlement. Settle-then-decrement ordering keeps
+  ## `maybeStopLoop` from stranding the queued resume.
+  inc p.pendingWork
+  let rt = p.rt
+  proc fire(id: int) {.closure.} =
+    discard id
+    if rejected:
+      jsPromises.settlePromise(p, rt, promise, true,
+        makeError(rt, "Error", errMsg))
     else:
-      let m = toJS(c, errMsg)
-      let errObj = JSObjectMakeError(c, 1, unsafeAddr m, addr e2)
-      var arg = if errObj != nil: errObj else: m
-      discard JSObjectCallAsFunction(c, rejectFn, nil, 1, addr arg,
-        addr e2)
-    if resultVal != nil:
-      JSValueUnprotect(c, resultVal)
-    JSValueUnprotect(c, promise)
-    JSValueUnprotect(c, resolveFn)
-    JSValueUnprotect(c, rejectFn)
-    decDbPending(rt)
+      jsPromises.settlePromise(p, rt, promise, false, v)
+    decPendingWork(p)
+  let lp = ensureLoop(p)
   try:
-    discard loop.addTimer(0) do (id: int):
-      settle()
+    discard lp.addTimer(0, fire)
   except CatchableError:
-    settle()
-  promise
+    fire(0)
 
-proc querySyncImpl(ctx: JSContextRef; function, thisObject: JSObjectRef;
-    argumentCount: csize_t; arguments: ptr JSValueRef;
-    exception: ptr JSValueRef): JSValueRef {.cdecl.} =
-  var text: string
-  var params: seq[DbParam] = @[]
-  if not readQueryArgs(ctx, argumentCount, arguments, "querySync",
-      exception, text, params):
-    return nil
-  let (ok, key) = entryOf(ctx, thisObject, "querySync", exception)
-  if not ok:
-    return nil
-  try:
-    resultToJS(ctx, runDb(dbConns[key], text, params, "querySync"),
-      "querySync", exception)
-  except CatchableError as e:
-    throwError(ctx, e.msg, exception)
-    nil
-
-proc execImpl(ctx: JSContextRef; function, thisObject: JSObjectRef;
-    argumentCount: csize_t; arguments: ptr JSValueRef;
-    exception: ptr JSValueRef): JSValueRef {.cdecl.} =
-  var text: string
-  var params: seq[DbParam] = @[]
-  if not readQueryArgs(ctx, argumentCount, arguments, "exec", exception,
-      text, params):
-    return nil
-  let (ok, key) = entryOf(ctx, thisObject, "exec", exception)
-  if not ok:
-    return nil
-  let rt = currentRt()
-  var resolveFn, rejectFn: JSObjectRef
-  var mkEx: JSValueRef = nil
-  let promise = JSObjectMakeDeferredPromise(ctx, addr resolveFn,
-    addr rejectFn, addr mkEx)
-  if promise == nil or mkEx != nil:
-    throwError(ctx, "exec: could not create promise", exception)
-    return nil
-  JSValueProtect(ctx, promise)
-  JSValueProtect(ctx, resolveFn)
-  JSValueProtect(ctx, rejectFn)
-  let loop = rt.ensureLoop()
-  inc rt.pending
-  let c = ctx
+proc runAsyncQuery(p: ProcessState; rt: Runtime; id: int64;
+    text: string; params: HostValue; fname: string): Value =
+  ## Shared async query/exec core. Raises CatchableError for the
+  ## synchronous failure classes (closed connection, bad params);
+  ## statement failures reject the returned promise.
+  let (entry, found) = findEntry(id)
+  if not found or entry.closed:
+    raise dbErr(fname & ": connection is closed")
+  var ps: seq[DbParam] = @[]
+  if params.kind != hvUndefined:
+    ps = toParams(params, fname)
   var settledOk = false
-  var resultVal: JSValueRef = nil
-  var errMsg = ""
-  if not dbConns.hasKey(key) or dbConns[key].closed:
-    errMsg = "exec: connection is closed"
-  else:
-    let e = dbConns[key]
-    try:
-      let r = runDb(e, text, params, "exec")
-      resultVal = resultToJS(c, r, "exec", nil)
-      if resultVal == nil:
-        errMsg = "exec: could not convert result to JS"
-      else:
-        settledOk = true
-    except CatchableError as ex:
-      errMsg = ex.msg
-  if resultVal != nil:
-    JSValueProtect(c, resultVal)
-  proc settle() {.closure.} =
-    var e2: JSValueRef = nil
-    if settledOk:
-      var vv = resultVal
-      discard JSObjectCallAsFunction(c, resolveFn, nil, 1, addr vv,
-        addr e2)
-    else:
-      let m = toJS(c, errMsg)
-      let errObj = JSObjectMakeError(c, 1, unsafeAddr m, addr e2)
-      var arg = if errObj != nil: errObj else: m
-      discard JSObjectCallAsFunction(c, rejectFn, nil, 1, addr arg,
-        addr e2)
-    if resultVal != nil:
-      JSValueUnprotect(c, resultVal)
-    JSValueUnprotect(c, promise)
-    JSValueUnprotect(c, resolveFn)
-    JSValueUnprotect(c, rejectFn)
-    decDbPending(rt)
-  try:
-    discard loop.addTimer(0) do (id: int):
-      settle()
-  except CatchableError:
-    settle()
-  promise
-
-proc execSyncImpl(ctx: JSContextRef; function, thisObject: JSObjectRef;
-    argumentCount: csize_t; arguments: ptr JSValueRef;
-    exception: ptr JSValueRef): JSValueRef {.cdecl.} =
-  var text: string
-  var params: seq[DbParam] = @[]
-  if not readQueryArgs(ctx, argumentCount, arguments, "execSync",
-      exception, text, params):
-    return nil
-  let (ok, key) = entryOf(ctx, thisObject, "execSync", exception)
-  if not ok:
-    return nil
-  try:
-    resultToJS(ctx, runDb(dbConns[key], text, params, "execSync"),
-      "execSync", exception)
-  except CatchableError as e:
-    throwError(ctx, e.msg, exception)
-    nil
-
-proc closeImpl(ctx: JSContextRef; function, thisObject: JSObjectRef;
-    argumentCount: csize_t; arguments: ptr JSValueRef;
-    exception: ptr JSValueRef): JSValueRef {.cdecl.} =
-  if not checkArity(argumentCount, 0, 0, "close", ctx, exception):
-    return nil
-  if thisObject != nil:
-    closeEntry(cast[pointer](thisObject))
-  toJS(ctx, true)
-
-proc makeHandle(ctx: JSContextRef; rt: Runtime; e: DbEntry;
-    fname: string; exception: ptr JSValueRef): JSObjectRef =
-  ## Handle object {dialect, query, querySync, exec, execSync, close}.
-  ## Protected while open; methods dispatch via the handle table.
-  let h = newObject(ctx)
-  if h == nil:
-    throwError(ctx, fname & ": could not create connection", exception)
-    return nil
-  var ex: JSValueRef = nil
-  setProp(ctx, h, "query", makeFunction(ctx, "query", queryImpl),
-    addr ex)
-  if ex == nil:
-    setProp(ctx, h, "querySync",
-      makeFunction(ctx, "querySync", querySyncImpl), addr ex)
-  if ex == nil:
-    setProp(ctx, h, "exec", makeFunction(ctx, "exec", execImpl),
-      addr ex)
-  if ex == nil:
-    setProp(ctx, h, "execSync",
-      makeFunction(ctx, "execSync", execSyncImpl), addr ex)
-  if ex == nil:
-    setProp(ctx, h, "close", makeFunction(ctx, "close", closeImpl),
-      addr ex)
-  var e2: JSValueRef = nil
-  let d = toJS(ctx, e.dialectName)
-  if ex == nil:
-    setProp(ctx, h, "dialect", d, addr e2)
-    if e2 != nil:
-      ex = e2
-  if ex != nil:
-    throwError(ctx, fname & ": could not create connection", exception)
-    return nil
-  JSValueProtect(ctx, h)
-  var ne = e
-  ne.ctx = ctx
-  ne.rt = rt
-  ne.handle = h
-  dbConns[cast[pointer](h)] = ne
-  h
-
-proc connectImpl(ctx: JSContextRef; function, thisObject: JSObjectRef;
-    argumentCount: csize_t; arguments: ptr JSValueRef;
-    exception: ptr JSValueRef): JSValueRef {.cdecl.} =
-  if not checkArity(argumentCount, 1, 1, "connect", ctx, exception):
-    return nil
-  let args = cast[ptr UncheckedArray[JSValueRef]](arguments)
-  var spec: NimValue
-  if not nimArg(ctx, args, 0, "connect", exception, spec):
-    return nil
-  var opened: DbEntry
+  var resultVal = emptyValue()
   var errMsg = ""
   try:
-    opened = openEntry(spec, "connect")
-  except CatchableError as e:
-    errMsg = e.msg
-  let rt = currentRt()
-  var resolveFn, rejectFn: JSObjectRef
-  var mkEx: JSValueRef = nil
-  let promise = JSObjectMakeDeferredPromise(ctx, addr resolveFn,
-    addr rejectFn, addr mkEx)
-  if promise == nil or mkEx != nil:
-    if errMsg == "":
-      closeNative(opened)
-    throwError(ctx, "connect: could not create promise", exception)
-    return nil
-  JSValueProtect(ctx, promise)
-  JSValueProtect(ctx, resolveFn)
-  JSValueProtect(ctx, rejectFn)
-  let loop = rt.ensureLoop()
-  inc rt.pending
-  let c = ctx
-  var handle: JSObjectRef = nil
-  if errMsg == "":
-    handle = makeHandle(ctx, rt, opened, "connect", nil)
-    if handle == nil:
-      errMsg = "connect: could not create connection"
-      closeNative(opened)
-  if handle != nil:
-    JSValueProtect(c, handle)
-  proc settle() {.closure.} =
-    var e2: JSValueRef = nil
-    if errMsg == "":
-      var vv: JSValueRef = handle
-      discard JSObjectCallAsFunction(c, resolveFn, nil, 1, addr vv,
-        addr e2)
-    else:
-      let m = toJS(c, errMsg)
-      let errObj = JSObjectMakeError(c, 1, unsafeAddr m, addr e2)
-      var arg = if errObj != nil: errObj else: m
-      discard JSObjectCallAsFunction(c, rejectFn, nil, 1, addr arg,
-        addr e2)
-    if handle != nil:
-      JSValueUnprotect(c, handle)
-    JSValueUnprotect(c, promise)
-    JSValueUnprotect(c, resolveFn)
-    JSValueUnprotect(c, rejectFn)
-    decDbPending(rt)
-  try:
-    discard loop.addTimer(0) do (id: int):
-      settle()
-  except CatchableError:
-    settle()
+    let r = runDb(entry, text, ps, fname)
+    resultVal = fromHostValue(rt, resultToHost(r))
+    settledOk = true
+  except CatchableError as ex:
+    errMsg = ex.msg
+  let promise = jsPromises.newPendingPromise(p, rt)
+  scheduleSettle(p, promise, not settledOk, resultVal, errMsg)
   promise
 
-proc connectSyncImpl(ctx: JSContextRef; function, thisObject: JSObjectRef;
-    argumentCount: csize_t; arguments: ptr JSValueRef;
-    exception: ptr JSValueRef): JSValueRef {.cdecl.} =
-  if not checkArity(argumentCount, 1, 1, "connectSync", ctx, exception):
-    return nil
-  let args = cast[ptr UncheckedArray[JSValueRef]](arguments)
-  var spec: NimValue
-  if not nimArg(ctx, args, 0, "connectSync", exception, spec):
-    return nil
-  var opened: DbEntry
-  try:
-    opened = openEntry(spec, "connectSync")
-  except CatchableError as e:
-    throwError(ctx, e.msg, exception)
-    return nil
-  let h = makeHandle(ctx, currentRt(), opened, "connectSync", exception)
-  if h == nil:
-    closeNative(opened)
-  h
+bridge.init proc(module: bridge.Module) =
+  exportObject:
 
-proc installDriver*(ctx: JSContextRef; rt: Runtime): JSObjectRef =
-  ## Raw executor behind require("std/db/driver"): connect/connectSync.
-  let ns = newObject(ctx)
-  var ex: JSValueRef = nil
-  setProp(ctx, ns, "connect", makeFunction(ctx, "connect", connectImpl),
-    addr ex)
-  if ex == nil:
-    setProp(ctx, ns, "connectSync",
-      makeFunction(ctx, "connectSync", connectSyncImpl), addr ex)
-  if ex != nil:
-    return nil
-  ns
+    module.registerFn dbConnect(spec: HostValue):
+      ## db.connect(spec) -> Promise<conn>
+      let p = module.ctx.process
+      let rt2 = ctx
+      var opened: DbEntry
+      var errMsg = ""
+      try:
+        opened = openEntry(spec, "connect")
+      except CatchableError as e:
+        errMsg = e.msg
+      let promise = jsPromises.newPendingPromise(p, rt2)
+      var handle = emptyValue()
+      if errMsg == "":
+        handle = makeHandle(p, module.ctx.module.id, nextDbId + 1,
+          opened.dialectName)
+        if isEmpty(handle):
+          errMsg = "connect: could not create connection"
+          closeNative(opened)
+        else:
+          discard registerEntry(p, opened, handle)
+      scheduleSettle(p, promise, errMsg.len > 0, handle, errMsg)
+      promise
 
-onTeardown.add(closeAllDb)
+    module.registerFn dbConnectSync(spec: HostValue):
+      ## db.connectSync(spec) -> conn (blocks)
+      let p = module.ctx.process
+      var opened: DbEntry
+      try:
+        opened = openEntry(spec, "connectSync")
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+      let handle = makeHandle(p, module.ctx.module.id, nextDbId + 1,
+        opened.dialectName)
+      if isEmpty(handle):
+        closeNative(opened)
+        return throwError(ctx,
+          "connectSync: could not create connection", exception)
+      let id = registerEntry(p, opened, handle)
+      var info = initOrderedTable[string, HostValue]()
+      info["id"] = hvInt(int64(id))
+      info["dialect"] = hvString(opened.dialectName)
+      toJS(ctx, hvObject(info))
+
+    module.registerFn dbQuery(id: int64, text: string,
+        params ?: HostValue):
+      ## conn.query(text[, params]) -> Promise<result>
+      try:
+        runAsyncQuery(module.ctx.process, ctx, id, text, params,
+          "query")
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+
+    module.registerFn dbQuerySync(id: int64, text: string,
+        params ?: HostValue):
+      ## conn.querySync(text[, params]) -> result (blocks)
+      let (entry, found) = findEntry(id)
+      if not found or entry.closed:
+        return throwError(ctx, "querySync: connection is closed",
+          exception)
+      var ps: seq[DbParam] = @[]
+      try:
+        if params.kind != hvUndefined:
+          ps = toParams(params, "querySync")
+        toJS(ctx, resultToHost(runDb(entry, text, ps, "querySync")))
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+
+    module.registerFn dbExec(id: int64, text: string,
+        params ?: HostValue):
+      ## conn.exec(text[, params]) -> Promise<result>
+      try:
+        runAsyncQuery(module.ctx.process, ctx, id, text, params,
+          "exec")
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+
+    module.registerFn dbExecSync(id: int64, text: string,
+        params ?: HostValue):
+      ## conn.execSync(text[, params]) -> result (blocks)
+      let (entry, found) = findEntry(id)
+      if not found or entry.closed:
+        return throwError(ctx, "execSync: connection is closed",
+          exception)
+      var ps: seq[DbParam] = @[]
+      try:
+        if params.kind != hvUndefined:
+          ps = toParams(params, "execSync")
+        toJS(ctx, resultToHost(runDb(entry, text, ps, "execSync")))
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+
+    module.registerFn dbCloseConn(id: int64):
+      ## conn.close() -> true
+      closeEntry(int(id))
+      toJS(ctx, true)
+
+  # Handles are JS objects (closures over the conn id) built by the
+  # factory below.
+  module.addWrapperLine("""
+function __dbHandle(info) {
+  const id = info.id;
+  return {
+    dialect: info.dialect,
+    query: function(text, params) { return __native_dbQuery(id, text, params); },
+    querySync: function(text, params) { return __native_dbQuerySync(id, text, params); },
+    exec: function(text, params) { return __native_dbExec(id, text, params); },
+    execSync: function(text, params) { return __native_dbExecSync(id, text, params); },
+    close: function() { return __native_dbCloseConn(id); }
+  };
+}
+exports.__dbHandle = __dbHandle;
+exports.connect = function(spec) { return __native_dbConnect(spec); };
+exports.connectSync = function(spec) { return __dbHandle(__native_dbConnectSync(spec)); };
+""")
+  for internal in ["dbConnect", "dbConnectSync", "dbQuery",
+      "dbQuerySync", "dbExec", "dbExecSync", "dbCloseConn"]:
+    module.addWrapperLine("delete exports." & internal & ";\n")

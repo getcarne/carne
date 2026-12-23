@@ -2,11 +2,8 @@ import std/options
 import unittest
 
 import carne
-import carne/modules
 import carne/bridge
-import carne/std/terminal
 
-registerStd("std/terminal", terminal.install)
 
 template withOverride(v: bool; body: untyped) =
   ## Runs body with the CLI --isatty override forced, restoring

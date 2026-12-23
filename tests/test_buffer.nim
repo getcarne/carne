@@ -1,10 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/buffer
 
-registerStd("std/buffer", buffer.install)
 
 test "utf8EncodeInto writes ascii and returns count":
   check runCode(

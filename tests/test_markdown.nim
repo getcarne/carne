@@ -1,10 +1,7 @@
 import unittest, strutils, os
 
 import carne
-import carne/modules
-import carne/std/markdown
 
-registerStd("std/markdown", markdown.install)
 
 proc mdProbe(call: string): string =
   ## "<ctor>|<first message line>" or "none" when nothing threw.

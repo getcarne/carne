@@ -1,28 +1,18 @@
-# Carne std/benchmark: in-process microbenchmarking on Nim clocks.
+# Native std/benchmark provider for the vancode JS engine.
 #
-#   const benchmark = require("std/benchmark");
-#   benchmark.measure(() => JSON.stringify({a: 1}), {iterations: 100})
-#     -> {iterations, totalMs, meanMs, medianMs, minMs, maxMs,
-#         stddevMs, opsPerSec, cpuMs, rssPeak, heapDelta}
-#   benchmark.compare({a: fnA, b: fnB}, {iterations: 100})
-#     -> {results, ranking, fastest, speedup}
-#   benchmark.now()    -> wall ms since the Unix epoch (Date.now parity)
-#   benchmark.cpu()    -> process CPU ms
-#   benchmark.memory() -> {rssPeak, heap} in bytes
-#
-# Sync functions only: the fn runs N times in a tight loop on this
-# thread, so async fns would only measure body time. A throw mid-run
-# propagates the original JS exception. Wall samples use the monotonic
-# clock; `now()` is wall epoch for printable timestamps.
-#
-# Memory semantics: `rssPeak` is the getrusage high-water mark (macOS
-# reports bytes), not live RSS; `heap` covers Nim-side allocations only
-# (JSC's heap is invisible here). `heapDelta` forces a full collection
-# before the baseline so it reads as approximate retained garbage.
+# In-process microbenchmarking on Nim clocks. The measured JS
+# function is invoked reentrantly through the backend
+# `callFunctionValue` facility (`hostapi.callJsFunctionOrThrow`),
+# so the same host-callback path works for any DSL frontend.
+# Member bodies mirror `src/carne/std/benchmark.nim` (the JSC
+# version); a throw mid-run propagates the original JS exception.
 
-import std/[algorithm, json, math, monotimes, posix, times]
+import std/[algorithm, math, monotimes, posix, tables, times]
 
-import javascriptcore
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 
 import ../bridge
 
@@ -33,60 +23,48 @@ const
 
 type BenchOpts = tuple[iterations, warmup: int]
 
-proc numField(ctx: JSContextRef; obj: JSValueRef; key: string;
-    name: string; exception: ptr JSValueRef; value: var int;
-    present: var bool): bool =
+proc benchErr(msg: string): ref CatchableError =
+  newException(CatchableError, msg)
+
+proc numField(opts: HostValue; key, name: string;
+    value: var int): bool =
   ## Reads one optional numeric option. Absent/undefined keeps the
-  ## default; anything non-numeric or non-integral throws.
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    throwError(ctx, name & ": options." & key & " " & err, exception)
-    return false
-  if f.kind == nvkUndefined:
+  ## default; anything non-numeric or non-integral raises.
+  if opts.kind != hvObject or key notin opts.objVal:
+    return true
+  let f = opts.objVal[key]
+  if f.kind == hvUndefined:
     return true
   var n: float
   case f.kind
-  of nvkInt:
-    n = float(f.i)
-  of nvkFloat:
-    n = f.f
+  of hvInt:
+    n = float(f.intVal)
+  of hvFloat:
+    n = f.floatVal
   else:
-    throwError(ctx, name & ": options." & key & " must be a number, got `" &
-      jsTypeName(f.kind) & "`", exception)
-    return false
+    raise benchErr(name & ": options." & key &
+      " must be a number, got `" & hostTypeName(f) & "`")
   if n != n or n != floor(n):
-    throwError(ctx, name & ": options." & key & " must be an integer",
-      exception)
-    return false
+    raise benchErr(name & ": options." & key & " must be an integer")
   value = int(n)
-  present = true
   true
 
-proc benchOpts(ctx: JSContextRef; obj: JSValueRef; name: string;
-    exception: ptr JSValueRef; opts: var BenchOpts): bool =
+proc benchOpts(opts: HostValue; name: string): BenchOpts =
   ## Fills defaults then overlays {iterations?, warmup?}.
-  opts = (iterations: defaultIterations, warmup: defaultWarmup)
-  if obj == nil:
-    return true
-  var seenIt, seenWarm = false
-  if not numField(ctx, obj, "iterations", name, exception,
-      opts.iterations, seenIt):
-    return false
-  if not numField(ctx, obj, "warmup", name, exception,
-      opts.warmup, seenWarm):
-    return false
-  if opts.iterations < 1:
-    throwError(ctx, name & ": options.iterations must be >= 1", exception)
-    return false
-  if opts.iterations > maxIterations:
-    throwError(ctx, name & ": options.iterations capped at " &
-      $maxIterations, exception)
-    return false
-  if opts.warmup < 0:
-    throwError(ctx, name & ": options.warmup must be >= 0", exception)
-    return false
-  true
+  result = (iterations: defaultIterations, warmup: defaultWarmup)
+  if opts.kind in {hvUndefined, hvNull}:
+    return
+  if opts.kind != hvObject:
+    raise benchErr(name & ": options must be an object")
+  discard numField(opts, "iterations", name, result.iterations)
+  discard numField(opts, "warmup", name, result.warmup)
+  if result.iterations < 1:
+    raise benchErr(name & ": options.iterations must be >= 1")
+  if result.iterations > maxIterations:
+    raise benchErr(name & ": options.iterations capped at " &
+      $maxIterations)
+  if result.warmup < 0:
+    raise benchErr(name & ": options.warmup must be >= 0")
 
 proc peakRss(): int64 =
   ## Process high-water RSS in bytes (macOS getrusage unit).
@@ -96,34 +74,22 @@ proc peakRss(): int64 =
   else:
     0
 
-proc callFn(ctx: JSContextRef; fn: JSValueRef;
-    exception: ptr JSValueRef): bool =
-  ## One untimed invocation. False when the fn threw (exception set).
-  var ex: JSValueRef = nil
-  discard JSObjectCallAsFunction(ctx, fn, nil, 0, nil, addr ex)
-  if ex != nil:
-    exception[] = ex
-    return false
-  true
+proc isFunctionValue(v: Value): bool =
+  isCell(v) and kindOfCell(v) == cellFunction
 
-proc measureFn(ctx: JSContextRef; fn: JSValueRef; opts: BenchOpts;
-    name: string; exception: ptr JSValueRef): JsonNode =
-  ## Warmup (discarded), then N monotonic-timed calls. Nil on throw.
+proc measureFn(rt: Runtime, fn: Value; opts: BenchOpts): HostValue =
+  ## Warmup (discarded), then N monotonic-timed calls. JS throws
+  ## propagate as HostThrow; run failures as CatchableError.
   for _ in 0 ..< opts.warmup:
-    if not callFn(ctx, fn, exception):
-      return nil
+    discard callJsFunctionOrThrow(rt, fn, [])
   GC_fullCollect()
   let heapBefore = getOccupiedMem()
   let cpuBefore = cpuTime()
   var samples = newSeq[float](opts.iterations)
   for i in 0 ..< opts.iterations:
     let t0 = getMonoTime()
-    var ex: JSValueRef = nil
-    discard JSObjectCallAsFunction(ctx, fn, nil, 0, nil, addr ex)
+    discard callJsFunctionOrThrow(rt, fn, [])
     samples[i] = float((getMonoTime() - t0).inNanoseconds) / 1e6
-    if ex != nil:
-      exception[] = ex
-      return nil
   let cpuMs = (cpuTime() - cpuBefore) * 1000.0
   let heapDelta = getOccupiedMem() - heapBefore
   var total = 0.0
@@ -147,99 +113,102 @@ proc measureFn(ctx: JSContextRef; fn: JSValueRef; opts: BenchOpts;
       samples[mid]
     else:
       (samples[mid - 1] + samples[mid]) / 2.0
-  result = newJObject()
-  result["iterations"] = %opts.iterations
-  result["totalMs"] = %total
-  result["meanMs"] = %mean
-  result["medianMs"] = %median
-  result["minMs"] = %lo
-  result["maxMs"] = %hi
-  result["stddevMs"] = %sqrt(variance)
-  result["opsPerSec"] =
-    if total > 0.0: %(float(opts.iterations) / (total / 1000.0))
-    else: %0.0
-  result["cpuMs"] = %cpuMs
-  result["rssPeak"] = %peakRss()
-  result["heapDelta"] = %heapDelta
+  var obj = initOrderedTable[string, HostValue]()
+  obj["iterations"] = hvInt(int64(opts.iterations))
+  obj["totalMs"] = hvFloat(total)
+  obj["meanMs"] = hvFloat(mean)
+  obj["medianMs"] = hvFloat(median)
+  obj["minMs"] = hvFloat(lo)
+  obj["maxMs"] = hvFloat(hi)
+  obj["stddevMs"] = hvFloat(sqrt(variance))
+  obj["opsPerSec"] = hvFloat(
+    if total > 0.0: float(opts.iterations) / (total / 1000.0) else: 0.0)
+  obj["cpuMs"] = hvFloat(cpuMs)
+  obj["rssPeak"] = hvInt(peakRss())
+  obj["heapDelta"] = hvInt(int64(heapDelta))
+  hvObject(obj)
 
-## Builds the std/benchmark namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn measure(fn: NimValue, opts ?: JSObjectRef):
+    module.registerFn measure(fn: Value, opts ?: HostValue):
       ## benchmark.measure(fn[, {iterations, warmup}]) -> stats object
-      if fn.kind != nvkFunction:
-        throwTypeMismatch(ctx, "measure", "fn", jsTypeName(fn.kind),
-          "function", docBlock, exception)
-        return nil
+      if not isFunctionValue(fn):
+        return throwError(ctx,
+          "type mismatch parameter: `fn`. Got `" &
+          valueTypeName(ctx, fn) & "`, expected `function`" &
+          (if docBlock.len > 0: "\n" & docBlock else: ""),
+          exception, "TypeError")
       var o: BenchOpts
-      if not benchOpts(ctx, opts, "measure", exception, o):
-        return nil
-      let st = measureFn(ctx, fn.raw, o, "measure", exception)
-      if st == nil:
-        return nil
-      returnJson(ctx, st, "measure", exception)
+      try:
+        o = benchOpts(opts, "measure")
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+      try:
+        toJS(ctx, measureFn(ctx, fn, o))
+      except HostThrow:
+        raise
+      except CatchableError as e:
+        return throwError(ctx, "measure: " & e.msg, exception)
 
-    module.registerFn compare(fns: JSObjectRef, opts ?: JSObjectRef):
+    module.registerFn compare(fns: Value, opts ?: HostValue):
       ## benchmark.compare({name: fn}[, {iterations, warmup}])
       ##   -> {results, ranking, fastest, speedup}
       var o: BenchOpts
-      if not benchOpts(ctx, opts, "compare", exception, o):
-        return nil
-      let names = JSObjectCopyPropertyNames(ctx, fns)
-      if names == nil:
-        throwError(ctx, "compare: cannot read functions object", exception)
-        return nil
-      defer: JSPropertyNameArrayRelease(names)
-      let count = int(JSPropertyNameArrayGetCount(names))
-      if count == 0:
-        throwError(ctx, "compare: needs at least one function", exception)
-        return nil
-      var results = newJObject()
-      var means = newJObject()
-      for idx in 0 ..< count:
-        let jsName =
-          JSPropertyNameArrayGetNameAtIndex(names, csize_t(idx))
-        let key = $jsName
-        var err = ""
-        let fv = getField(ctx, fns, key, err)
-        if err != "":
-          throwError(ctx, "compare: \"" & key & "\" " & err, exception)
-          return nil
-        if fv.kind != nvkFunction:
-          throwError(ctx, "compare: \"" & key & "\" must be a function, " &
-            "got `" & jsTypeName(fv.kind) & "`", exception)
-          return nil
-        let st = measureFn(ctx, fv.raw, o, "compare", exception)
-        if st == nil:
-          return nil
-        results[key] = st
-        means[key] = st["meanMs"]
-      var order: seq[string] = @[]
-      for k in means.keys:
-        order.add(k)
-      sort(order, proc(a, b: string): int =
-        let c = cmp(means[a].getFloat(), means[b].getFloat())
-        # Equal means (coarse timers, trivial bodies) rank by name so
-        # output is deterministic, never table order.
-        if c != 0: c else: cmp(a, b))
-      let slowest = means[order[^1]].getFloat()
-      var rank = newJArray()
-      var speedup = newJObject()
-      for k in order:
-        rank.add(%k)
-        speedup[k] =
+      try:
+        o = benchOpts(opts, "compare")
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+      let snap = try:
+          toHostValue(ctx, fns)
+        except CatchableError as e:
+          return throwError(ctx, "compare: " & e.msg, exception)
+      if snap.kind != hvObject:
+        return throwError(ctx,
+          "type mismatch parameter: `fns`. Got `" &
+          valueTypeName(ctx, fns) & "`, expected `object`" &
+          (if docBlock.len > 0: "\n" & docBlock else: ""),
+          exception, "TypeError")
+      if snap.objVal.len == 0:
+        return throwError(ctx,
+          "compare: needs at least one function", exception)
+      try:
+        var results = initOrderedTable[string, HostValue]()
+        var means: seq[(string, float64)] = @[]
+        for key in snap.objVal.keys:
+          let fv = getProp(ctx, fns, key)
+          if not isFunctionValue(fv):
+            return throwError(ctx, "compare: \"" & key &
+              "\" must be a function, got `" &
+              valueTypeName(ctx, fv) & "`", exception)
+          let st = measureFn(ctx, fv, o)
+          results[key] = st
+          means.add((key, st.objVal["meanMs"].floatVal))
+        sort(means, proc(a, b: tuple[key: string, mean: float64]): int =
+          let c = cmp(a[1], b[1])
+          # Equal means (coarse timers, trivial bodies) rank by name so
+          # output is deterministic, never table order.
+          if c != 0: c else: cmp(a[0], b[0]))
+        let slowest = means[^1][1]
+        var rank: seq[HostValue] = @[]
+        var speedup = initOrderedTable[string, HostValue]()
+        for (k, mean) in means:
+          rank.add(hvString(k))
           # Clamp sub-picosecond means (exact-zero samples on coarse
           # timers): otherwise slowest/0 is +Inf, which JSON drops to
           # null and `> 1` comparisons go false.
-          if slowest > 0.0: %(slowest / max(means[k].getFloat(), 1e-9))
-          else: %1.0
-      var resp = newJObject()
-      resp["results"] = results
-      resp["ranking"] = rank
-      resp["fastest"] = %order[0]
-      resp["speedup"] = speedup
-      returnJson(ctx, resp, "compare", exception)
+          speedup[k] = hvFloat(
+            if slowest > 0.0: slowest / max(mean, 1e-9) else: 1.0)
+        var resp = initOrderedTable[string, HostValue]()
+        resp["results"] = hvObject(results)
+        resp["ranking"] = hvArray(rank)
+        resp["fastest"] = hvString(means[0][0])
+        resp["speedup"] = hvObject(speedup)
+        toJS(ctx, hvObject(resp))
+      except HostThrow:
+        raise
+      except CatchableError as e:
+        return throwError(ctx, "compare: " & e.msg, exception)
 
     module.registerFn now():
       ## benchmark.now() -> wall ms since the Unix epoch
@@ -251,7 +220,7 @@ init proc(module: Module) =
 
     module.registerFn memory():
       ## benchmark.memory() -> {rssPeak, heap} in bytes
-      var mem = newJObject()
-      mem["rssPeak"] = %peakRss()
-      mem["heap"] = %getOccupiedMem()
-      returnJson(ctx, mem, "memory", exception)
+      var mem = initOrderedTable[string, HostValue]()
+      mem["rssPeak"] = hvInt(peakRss())
+      mem["heap"] = hvInt(int64(getOccupiedMem()))
+      toJS(ctx, hvObject(mem))

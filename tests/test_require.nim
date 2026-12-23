@@ -2,22 +2,15 @@ import std/os
 import std/strutils
 import unittest
 
-import javascriptcore
+import std/os
+import std/strutils
+import unittest
+
 import carne
-import carne/modules
 import carne/bridge
-import carne/std/env
+import ./native_point
 
-registerStd("std/env", env.install)
-
-init proc(module: Module) =
-  exportObject:
-    module.exportClass Point(value: int):
-      let point = newObject(ctx)
-      setProp(ctx, point, "value", toJS(ctx, value), exception)
-      point
-
-registerStd("std/point", install)
+registerNativeStd("std/point", install)
 
 test "require unknown module raises":
   expect CarneError:

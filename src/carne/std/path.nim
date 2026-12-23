@@ -1,112 +1,234 @@
-# Carne std/path: file-path and URL parsing via openparser.
+# Native std/path provider for the vancode JS engine.
 #
-#   const path = require("std/path");
-#   path.parse("/a/b/c.txt")
-#     -> {kind: "local", absolute: true, segments: ["a","b","c.txt"], ext: "txt"}
-#   path.parse("https://user@host:8080/p?q=1#frag")
-#     -> {kind: "web", scheme: "https", user: "user", host: "host",
-#         port: 8080, path: "/p", segments: ["p"],
-#         query: [{key: "q", value: "1"}], fragment: "frag"}
-#   path.format(path.parse("/a/b")) -> "/a/b"
-#   path.join(["a", "b", "c.txt"]) -> "a/b/c.txt"
-#   path.normalize("a/./b/../c") -> "a/c"
-#
-# Absent options stay absent; format ignores derived `ext`/`segments`
-# when `path` is present and re-derives them.
+# Pure Nim parsing/formatting over openparser/path plus vancode value
+# bindings. No JavaScriptCore types are used; members are declared
+# through the native bridge macros.
 
 import std/[math, options, strutils, tables]
 
-import javascriptcore
-
 import pkg/openparser/path
+
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 
 import ../bridge
 
+# Memoized normalize/join results (pure functions of their text
+# input; build and server workloads repeat the same paths). Cleared
+# wholesale at the cap.
+var normalizeCache = initTable[string, string]()
+var joinCache = initTable[string, string]()
 
-proc pathToJS(ctx: JSContextRef; p: Path; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "kind",
-      toJS(ctx, ($p.kind)[2 .. ^1].toLowerAscii()), fname, exception):
-    return nil
+proc cachePut(t: var Table[string, string], k: string, v: string) =
+  if t.len >= 8192:
+    t.clear()
+  t[k] = v
+
+proc stringArrayValue(rt: Runtime, xs: seq[string]): Value =
+  result = newArrayValue(rt, xs.len)
+  discard pushRoot(rt, result)
+  for s in xs:
+    let sv = hostStringValue(rt, s)
+    discard pushRoot(rt, sv)
+    arrayPush(result, sv)
+    discard popRoot(rt)
+  discard popRoot(rt)
+
+proc queryArrayValue(rt: Runtime, query: seq[QueryParam]): Value =
+  result = newArrayValue(rt, query.len)
+  discard pushRoot(rt, result)
+  for param in query:
+    let qobj = newObjectValue(rt)
+    discard pushRoot(rt, qobj)
+    setStringProp(rt, qobj, "key", param.key)
+    setStringProp(rt, qobj, "value", param.value)
+    arrayPush(result, qobj)
+    discard popRoot(rt)
+  discard popRoot(rt)
+
+proc pathToValue(rt: Runtime, p: Path): Value =
+  let obj = newObjectValue(rt)
+  discard pushRoot(rt, obj)
+  setStringProp(rt, obj, "kind", ($p.kind)[2 .. ^1].toLowerAscii())
   if p.isLocal:
-    if not optSetStr(ctx, obj, "drive", p.drive, fname, exception):
-      return nil
-    if not setPropChecked(ctx, obj, "absolute", toJS(ctx, p.isAbsolute),
-        fname, exception):
-      return nil
-    var svals: seq[JSValueRef] = @[]
-    for s in p.segments:
-      svals.add(toJS(ctx, s))
-    let segs = makeJSArray(ctx, svals)
-    if segs == nil:
-      throwError(ctx, fname & ": could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "segments", segs, fname, exception):
-      return nil
-    if not optSetStr(ctx, obj, "ext", p.localExt, fname, exception):
-      return nil
+    if p.drive.isSome:
+      setStringProp(rt, obj, "drive", p.drive.get())
+    setBoolProp(rt, obj, "absolute", p.isAbsolute)
+    let segs = stringArrayValue(rt, p.segments)
+    discard pushRoot(rt, segs)
+    setProp(rt, obj, "segments", segs)
+    discard popRoot(rt)
+    if p.localExt.isSome:
+      setStringProp(rt, obj, "ext", p.localExt.get())
   else:
-    if not setPropChecked(ctx, obj, "scheme", toJS(ctx, p.scheme),
-        fname, exception):
-      return nil
+    setStringProp(rt, obj, "scheme", p.scheme)
     if p.auth.isSome:
       let a = p.auth.get()
-      if not setPropChecked(ctx, obj, "user", toJS(ctx, a.user), fname,
-          exception):
-        return nil
-      if not optSetStr(ctx, obj, "password", a.password, fname,
-          exception):
-        return nil
-    if not setPropChecked(ctx, obj, "host", toJS(ctx, p.host), fname,
-        exception):
-      return nil
+      setStringProp(rt, obj, "user", a.user)
+      if a.password.isSome:
+        setStringProp(rt, obj, "password", a.password.get())
+    setStringProp(rt, obj, "host", p.host)
     if p.port.isSome:
-      if not setPropChecked(ctx, obj, "port", toJS(ctx, p.port.get()),
-          fname, exception):
-        return nil
-    if not setPropChecked(ctx, obj, "path", toJS(ctx, p.path), fname,
-        exception):
-      return nil
-    var svals: seq[JSValueRef] = @[]
-    for s in p.pathSegments:
-      svals.add(toJS(ctx, s))
-    let segs = makeJSArray(ctx, svals)
-    if segs == nil:
-      throwError(ctx, fname & ": could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "segments", segs, fname, exception):
-      return nil
-    var qvals: seq[JSValueRef] = @[]
-    for param in p.query:
-      let qobj = newObject(ctx)
-      if not setPropChecked(ctx, qobj, "key", toJS(ctx, param.key),
-          fname, exception):
-        return nil
-      if not setPropChecked(ctx, qobj, "value", toJS(ctx, param.value),
-          fname, exception):
-        return nil
-      qvals.add(qobj)
-    let q = makeJSArray(ctx, qvals)
-    if q == nil:
-      throwError(ctx, fname & ": could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "query", q, fname, exception):
-      return nil
-    if not optSetStr(ctx, obj, "fragment", p.fragment, fname, exception):
-      return nil
-    if not optSetStr(ctx, obj, "ext", p.ext, fname, exception):
-      return nil
+      setIntProp(rt, obj, "port", int32(p.port.get()))
+    setStringProp(rt, obj, "path", p.path)
+    let segs = stringArrayValue(rt, p.pathSegments)
+    discard pushRoot(rt, segs)
+    setProp(rt, obj, "segments", segs)
+    discard popRoot(rt)
+    let q = queryArrayValue(rt, p.query)
+    discard pushRoot(rt, q)
+    setProp(rt, obj, "query", q)
+    discard popRoot(rt)
+    if p.fragment.isSome:
+      setStringProp(rt, obj, "fragment", p.fragment.get())
+    if p.ext.isSome:
+      setStringProp(rt, obj, "ext", p.ext.get())
+  discard popRoot(rt)
   obj
+
+proc typeName(v: Value): string =
+  if isUndefined(v) or isEmpty(v): "undefined"
+  elif isNull(v): "null"
+  elif isBool(v): "boolean"
+  elif isNumber(v): "number"
+  elif isStringValue(v): "string"
+  elif isArrayValue(v): "array"
+  elif isObjectValue(v): "object"
+  else: "unknown"
+
+proc reqStrProp(rt: Runtime, v: Value, key: string): string =
+  let pv = getProp(rt, v, key)
+  if isNullOrUndefined(pv):
+    raise newException(CatchableError, "missing \"" & key & "\"")
+  if not isStringValue(pv):
+    raise newException(CatchableError, "\"" & key & "\" must be a string, got " &
+      typeName(pv))
+  latinStringCopy(rt, pv)
+
+proc optStrProp(rt: Runtime, v: Value, key: string): Option[string] =
+  let pv = getProp(rt, v, key)
+  if isNullOrUndefined(pv):
+    return none(string)
+  if isStringValue(pv):
+    return some(latinStringCopy(rt, pv))
+  raise newException(CatchableError, "\"" & key & "\" must be a string, got " &
+    typeName(pv))
+
+proc optBoolProp(rt: Runtime, v: Value, key: string; dflt = false): bool =
+  let pv = getProp(rt, v, key)
+  if isNullOrUndefined(pv):
+    return dflt
+  if isBool(pv):
+    return toBoolValue(pv)
+  raise newException(CatchableError, "\"" & key & "\" must be a boolean, got " &
+    typeName(pv))
+
+proc optIntProp(rt: Runtime, v: Value, key: string): Option[int] =
+  let pv = getProp(rt, v, key)
+  if isNullOrUndefined(pv):
+    return none(int)
+  if isInt32(pv) or isDouble(pv):
+    let d = toNumberValue(pv)
+    if d == trunc(d) and d >= -9007199254740991.0 and d <= 9007199254740991.0:
+      return some(int(d))
+    raise newException(CatchableError, "\"" & key &
+      "\" must be an integer, got non-integral number")
+  raise newException(CatchableError, "\"" & key &
+    "\" must be a number, got " & typeName(pv))
+
+proc reqStrArrayProp(rt: Runtime, v: Value, key: string): seq[string] =
+  let pv = getProp(rt, v, key)
+  if isNullOrUndefined(pv):
+    raise newException(CatchableError, "missing \"" & key & "\"")
+  if not isArrayValue(pv):
+    raise newException(CatchableError, "\"" & key & "\" must be an array, got " &
+      typeName(pv))
+  for i in 0 ..< arrayLength(pv):
+    let item = arrayGet(pv, i)
+    if not isStringValue(item):
+      raise newException(CatchableError, "\"" & key &
+        "\" entries must be strings, got " & typeName(item))
+    result.add(latinStringCopy(rt, item))
+
+proc readQuery(rt: Runtime, v: Value): seq[QueryParam] =
+  let qv = getProp(rt, v, "query")
+  if isNullOrUndefined(qv):
+    return @[]
+  if not isArrayValue(qv):
+    raise newException(CatchableError, "\"query\" must be an array, got " &
+      typeName(qv))
+  for i in 0 ..< arrayLength(qv):
+    let item = arrayGet(qv, i)
+    if not isObjectValue(item):
+      raise newException(CatchableError,
+        "\"query\" entries must be {key, value} objects")
+    let k = getProp(rt, item, "key")
+    let val = getProp(rt, item, "value")
+    if not isStringValue(k) or not isStringValue(val):
+      raise newException(CatchableError,
+        "\"query\" entries must be {key, value} strings")
+    result.add((key: latinStringCopy(rt, k), value: latinStringCopy(rt, val)))
+
+proc pathKindFromString(s: string): PathKind =
+  case s
+  of "local": pkLocal
+  of "web": pkWeb
+  of "ssh": pkSSH
+  of "git": pkGit
+  of "ftp": pkFTP
+  of "sftp": pkSFTP
+  of "mail": pkMail
+  of "unknown": pkUnknown
+  else:
+    raise newException(CatchableError, "unknown kind \"" & s & "\"")
 
 proc splitLocalSegments(p: string): seq[string] =
   result = @[]
   for seg in p.split('/'):
     if seg.len > 0:
       result.add(seg)
+
+proc jsToPath(rt: Runtime, v: Value): Path =
+  if not isObjectValue(v):
+    raise newException(CatchableError, "expected object, got " & typeName(v))
+  let kind = reqStrProp(rt, v, "kind")
+  let k = pathKindFromString(kind)
+  if k == pkLocal:
+    let absolute = optBoolProp(rt, v, "absolute")
+    let segs = if hasProp(rt, v, "segments"):
+      reqStrArrayProp(rt, v, "segments")
+    else:
+      @[]
+    let drive = optStrProp(rt, v, "drive")
+    result = Path(raw: "", kind: pkLocal, isLocal: true, drive: drive,
+      isAbsolute: absolute, segments: segs, localExt: none(string))
+  else:
+    let scheme = reqStrProp(rt, v, "scheme")
+    let user = optStrProp(rt, v, "user")
+    var auth = none(AuthInfo)
+    if user.isSome:
+      auth = some(AuthInfo(user: user.get(), password: optStrProp(rt, v,
+        "password")))
+    elif hasProp(rt, v, "password"):
+      let pw = getProp(rt, v, "password")
+      if not isNullOrUndefined(pw):
+        raise newException(CatchableError, "\"password\" needs \"user\"")
+    let host = reqStrProp(rt, v, "host")
+    let port = optIntProp(rt, v, "port")
+    var pathStr = ""
+    if hasProp(rt, v, "path"):
+      let pf = getProp(rt, v, "path")
+      if isStringValue(pf):
+        pathStr = latinStringCopy(rt, pf)
+      elif not isNullOrUndefined(pf):
+        raise newException(CatchableError,
+          "\"path\" must be a string, got " & typeName(pf))
+    result = Path(raw: "", kind: k, isLocal: false, scheme: scheme,
+      auth: auth, host: host, port: port, path: pathStr,
+      pathSegments: splitLocalSegments(pathStr), query: readQuery(rt, v),
+      fragment: optStrProp(rt, v, "fragment"), ext: none(string))
 
 proc resolveDotSegments(segs: seq[string]; absolute: bool): seq[string] =
   result = @[]
@@ -140,146 +262,6 @@ proc normalizeLocalText(text: string): string =
   let absolute = p.startsWith('/')
   normalizeLocalParts(drive, absolute, splitLocalSegments(p))
 
-proc pathKindFromString(s: string): PathKind =
-  case s
-  of "local": pkLocal
-  of "web": pkWeb
-  of "ssh": pkSSH
-  of "git": pkGit
-  of "ftp": pkFTP
-  of "sftp": pkSFTP
-  of "mail": pkMail
-  of "unknown": pkUnknown
-  else:
-    raise newException(CatchableError, "unknown kind \"" & s & "\"")
-
-proc reqStr(v: NimValue; key: string): string =
-  if not v.hasKey(key):
-    raise newException(CatchableError, "missing \"" & key & "\"")
-  let f = v.obj[key]
-  if f.kind != nvkString:
-    raise newException(CatchableError, "\"" & key & "\" must be a string, got " &
-      jsTypeName(f.kind))
-  f.s
-
-proc optStr(v: NimValue; key: string): Option[string] =
-  if not v.hasKey(key):
-    return none(string)
-  let f = v.obj[key]
-  case f.kind
-  of nvkString: some(f.s)
-  of nvkUndefined, nvkNull: none(string)
-  else:
-    raise newException(CatchableError, "\"" & key & "\" must be a string, got " &
-      jsTypeName(f.kind))
-
-proc optBool(v: NimValue; key: string; dflt = false): bool =
-  if not v.hasKey(key):
-    return dflt
-  let f = v.obj[key]
-  case f.kind
-  of nvkBool: f.b
-  of nvkUndefined, nvkNull: dflt
-  else:
-    raise newException(CatchableError, "\"" & key & "\" must be a boolean, got " &
-      jsTypeName(f.kind))
-
-proc optInt(v: NimValue; key: string): Option[int] =
-  if not v.hasKey(key):
-    return none(int)
-  let f = v.obj[key]
-  case f.kind
-  of nvkInt: some(int(f.i))
-  of nvkFloat:
-    if f.f == trunc(f.f) and f.f >= -9007199254740991.0 and
-        f.f <= 9007199254740991.0:
-      some(int(f.f))
-    else:
-      raise newException(CatchableError, "\"" & key &
-        "\" must be an integer, got non-integral number")
-  of nvkUndefined, nvkNull: none(int)
-  else:
-    raise newException(CatchableError, "\"" & key &
-      "\" must be a number, got " & jsTypeName(f.kind))
-
-proc reqStrArray(v: NimValue; key: string): seq[string] =
-  if not v.hasKey(key):
-    raise newException(CatchableError, "missing \"" & key & "\"")
-  let f = v.obj[key]
-  if f.kind != nvkArray:
-    raise newException(CatchableError, "\"" & key & "\" must be an array, got " &
-      jsTypeName(f.kind))
-  for item in f.arr:
-    if item.kind != nvkString:
-      raise newException(CatchableError, "\"" & key &
-        "\" entries must be strings, got " & jsTypeName(item.kind))
-    result.add(item.s)
-
-proc readQuery(v: NimValue): seq[QueryParam] =
-  if not v.hasKey("query"):
-    return @[]
-  let f = v.obj["query"]
-  case f.kind
-  of nvkUndefined, nvkNull:
-    return @[]
-  of nvkArray:
-    for item in f.arr:
-      if item.kind != nvkObject:
-        raise newException(CatchableError,
-          "\"query\" entries must be {key, value} objects")
-      if not item.hasKey("key") or not item.hasKey("value"):
-        raise newException(CatchableError,
-          "\"query\" entries must be {key, value} objects")
-      let k = item.obj["key"]
-      let val = item.obj["value"]
-      if k.kind != nvkString or val.kind != nvkString:
-        raise newException(CatchableError,
-          "\"query\" entries must be {key, value} strings")
-      result.add((key: k.s, value: val.s))
-  else:
-    raise newException(CatchableError,
-      "\"query\" must be an array, got " & jsTypeName(f.kind))
-
-proc nimValueToPath(v: NimValue): Path =
-  if v.kind != nvkObject:
-    raise newException(CatchableError,
-      "expected object, got " & jsTypeName(v.kind))
-  let kind = reqStr(v, "kind")
-  let k = pathKindFromString(kind)
-  if k == pkLocal:
-    let absolute = optBool(v, "absolute")
-    let segs = if v.hasKey("segments"): reqStrArray(v, "segments")
-      else: @[]
-    let drive = optStr(v, "drive")
-    result = Path(raw: "", kind: pkLocal, isLocal: true, drive: drive,
-      isAbsolute: absolute, segments: segs, localExt: none(string))
-  else:
-    let scheme = reqStr(v, "scheme")
-    let user = optStr(v, "user")
-    var auth = none(AuthInfo)
-    if user.isSome:
-      auth = some(AuthInfo(user: user.get(), password: optStr(v, "password")))
-    elif v.hasKey("password"):
-      let pw = v.obj["password"]
-      if pw.kind notin {nvkUndefined, nvkNull}:
-        raise newException(CatchableError,
-          "\"password\" needs \"user\"")
-    let host = reqStr(v, "host")
-    let port = optInt(v, "port")
-    var pathStr = ""
-    if v.hasKey("path"):
-      let pf = v.obj["path"]
-      case pf.kind
-      of nvkString: pathStr = pf.s
-      of nvkUndefined, nvkNull: pathStr = ""
-      else:
-        raise newException(CatchableError,
-          "\"path\" must be a string, got " & jsTypeName(pf.kind))
-    result = Path(raw: "", kind: k, isLocal: false, scheme: scheme,
-      auth: auth, host: host, port: port, path: pathStr,
-      pathSegments: splitLocalSegments(pathStr), query: readQuery(v),
-      fragment: optStr(v, "fragment"), ext: none(string))
-
 proc normalizeParsedPath(p: Path): string =
   if p.isLocal:
     normalizeLocalParts(p.drive, p.isAbsolute,
@@ -296,56 +278,52 @@ proc normalizeParsedPath(p: Path): string =
       q.path = q.path[1 .. ^1]
     $q
 
-## Builds the std/path namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
     module.registerFn parse(text: string):
-      ## path.parse(text) -> local or network path object
+      ## path.parse(text) -> object
       try:
-        let j = pathToJS(ctx, parsePath(text), "parse", exception)
-        if j == nil:
-          throwError(ctx, "parse: could not convert result to JS",
-            exception)
-          return nil
-        j
+        pathToValue(ctx, parsePath(text))
       except CatchableError as e:
-        throwError(ctx, "parse: " & e.msg, exception)
-        nil
+        return throwError(ctx, "parse: " & e.msg, exception)
 
-    module.registerFn format(value: NimValue):
-      ## path.format(obj) -> canonical string for a parse-shaped object
+    module.registerFn format(value: Value):
+      ## path.format(value) -> string
+      if not isObjectValue(value):
+        return throwError(ctx, "format: expected object, got " &
+          typeName(value), exception, "TypeError")
       try:
-        toJS(ctx, $nimValueToPath(value))
+        latinStringValue(ctx, $jsToPath(ctx, value))
       except CatchableError as e:
-        throwTypeError(ctx, "format: " & e.msg, exception)
-        nil
+        return throwError(ctx, "format: " & e.msg, exception, "TypeError")
 
-    module.registerFn join(parts: NimValue):
-      ## path.join(["a", "b"]) -> normalized local path string
-      try:
-        if parts.kind != nvkArray:
-          throwTypeError(ctx, "join: expected array, got " &
-            jsTypeName(parts.kind), exception)
-          return nil
-        var raw: seq[string] = @[]
-        for item in parts.arr:
-          if item.kind != nvkString:
-            throwTypeError(ctx, "join: entries must be strings, got " &
-              jsTypeName(item.kind), exception)
-            return nil
-          raw.add(item.s)
-        toJS(ctx, normalizeLocalText(raw.join("/")))
-      except CatchableError as e:
-        throwTypeError(ctx, "join: " & e.msg, exception)
-        nil
+    module.registerFn join(parts: Value):
+      ## path.join(parts) -> string
+      if not isArrayValue(parts):
+        return throwError(ctx, "join: expected array, got " &
+          typeName(parts), exception, "TypeError")
+      var raw: seq[string] = @[]
+      for i in 0 ..< arrayLength(parts):
+        let item = arrayGet(parts, i)
+        if not isStringValue(item):
+          return throwError(ctx, "join: entries must be strings, got " &
+            typeName(item), exception, "TypeError")
+        raw.add(latinStringCopy(ctx, item))
+      let joined = raw.join("/")
+      if joinCache.hasKey(joined):
+        return latinStringValue(ctx, joinCache[joined])
+      let r = normalizeLocalText(joined)
+      cachePut(joinCache, joined, r)
+      latinStringValue(ctx, r)
 
     module.registerFn normalize(text: string):
-      ## path.normalize(text) -> local path with ./.. resolved; URLs keep
-      ## scheme/authority/query/fragment with a resolved path part
+      ## path.normalize(text) -> string
+      if normalizeCache.hasKey(text):
+        return latinStringValue(ctx, normalizeCache[text])
       try:
-        let p = parsePath(text)
-        toJS(ctx, normalizeParsedPath(p))
+        let r = normalizeParsedPath(parsePath(text))
+        cachePut(normalizeCache, text, r)
+        latinStringValue(ctx, r)
       except CatchableError as e:
-        throwError(ctx, "normalize: " & e.msg, exception)
-        nil
+        return throwError(ctx, "normalize: " & e.msg, exception)

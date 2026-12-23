@@ -3,20 +3,17 @@ from std/os import `/`, copyFile, createDir, dirExists, fileExists,
 import unittest
 
 import carne
-import carne/modules
-import carne/pkg/stdsync
-from carne/std/db import installDriver
-## Both std/os (above) and carne/std/db bind short names: never
-## qualify with bare `os`/`db` in this file, use imports unqualified.
+import carne/pkg/stdstore
+## The native std/db/driver provider registers itself through
+## std/all (no manual registration needed).
 
-registerStd("std/db/driver", installDriver)
 
 let stdHome = getTempDir() / "carne_std_db"
 removeDir(stdHome)
 createDir(stdJsStore(stdHome))
 copyFile(currentSourcePath.parentDir() / ".." / "src" / "carne" /
   "std" / "js" / "db.js", stdJsStore(stdHome) / "db.js")
-initStdDispatcher(stdHome)
+setStdHome(stdHome)
 
 proc tmpPath(name: string): string =
   getTempDir() / ("carne_test_db_" & name)

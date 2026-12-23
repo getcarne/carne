@@ -1,32 +1,36 @@
-# Native vanjit CommonJS module loader.
+# Native vancode CommonJS module loader.
 #
 # Resolves `require(...)` specs with the shared engine-neutral resolver,
-# compiles each JS module as its own vanjit module, and evaluates it
+# compiles each JS module as its own vancode module, and evaluates it
 # synchronously in one persistent runtime session. Modules are cached by
 # canonical path, cycles see partial exports, and module init errors are
 # thrown back into the requiring JS frame.
 
-import std/[options, os, strutils, tables, unicode]
+import std/[dynlib, options, os, strutils, tables, unicode]
+
+import pkg/pluginkit
+import pkg/semver
 
 import powpow/loop
 
 import ../pkg/resolve
 import ../pkg/stdstore
+import ../cli
 import ../std/catalog
 
-import vanjit/abi/value
-import vanjit/abi/types
-import vanjit/abi/instr
-import vanjit/frontend/ast
-import vanjit/frontend/symbols
-import vanjit/ffi/client
-import vanjit/ffi/loader
+import vancode/abi/value
+import vancode/abi/types
+import vancode/abi/instr
+import vancode/frontend/ast
+import vancode/frontend/symbols
+import vancode/ffi/client
+import vancode/ffi/loader
 import ./parser
 import ./hostapi
 import ./classlib
 import ./promises as jsPromises
 import ./libsystem
-import ./native_std_registry
+import ../std/all
 
 type
   ValueFormatter* = proc (rt: Runtime, v: Value): string
@@ -35,6 +39,7 @@ type
     status*: int32
     uncaught*: string
     exitCode*: int
+    loopCreated*: bool
 
   NativeLoader = ref object
     script: Script
@@ -43,6 +48,7 @@ type
     stdHome: string
     process: ProcessState
     cache: Table[string, uint32]
+    addonCache: Table[string, Value]
     exportsKey: KeyId
     nameKey: KeyId
     messageKey: KeyId
@@ -78,18 +84,8 @@ proc stringBytes(rt: Runtime, v: Value): string =
 
 proc makeErrorNamed(loader: NativeLoader, rt: Runtime, name,
     msg: string): Value =
-  let nameVal = hostStringValue(rt, name)
-  let msgVal = hostStringValue(rt, msg)
-  discard pushRoot(rt, nameVal)
-  discard pushRoot(rt, msgVal)
-  let obj = newObjectValue(rt)
-  discard pushRoot(rt, obj)
-  discard objectAddProperty(rt, obj, loader.nameKey, nameVal)
-  discard objectAddProperty(rt, obj, loader.messageKey, msgVal)
-  discard popRoot(rt)
-  discard popRoot(rt)
-  discard popRoot(rt)
-  obj
+  discard loader
+  makeJsErrorValue(rt, name, msg)
 
 proc makeError(loader: NativeLoader, msg: string): Value =
   loader.makeErrorNamed(loader.session.rt, "Error", msg)
@@ -175,7 +171,7 @@ proc fireTimer(loader: NativeLoader, jsId: int) =
     if not p.hasTimerThrown:
       p.hasTimerThrown = true
       p.firstTimerThrown = res
-  elif status notin {runDone, runReturn, runSuspended}:
+  elif not isRunOkOrSuspended(status):
     p.timerRunError = status
     if p.loop != nil:
       p.loop.stop()
@@ -277,6 +273,12 @@ proc makeSleepProc(loader: NativeLoader): HostProcImpl =
   result = proc (rt: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint =
     let r = cast[Runtime](rt)
+    if argc < 1 or args == nil or
+        (not isNumber(args[0]) and
+          (isEmpty(args[0]) or isNullOrUndefined(args[0]))):
+      outValue[] = loader.makeErrorNamed(r, "TypeError",
+        "sleep: expected 1 argument(s), got 0")
+      return hostCallThrow
     let (ok, ms) = loader.timerDelayMs(r, args, argc, 0, "sleep",
       outValue)
     if not ok:
@@ -376,7 +378,7 @@ proc ensurePromiseFactory(loader: NativeLoader): bool =
     return false
   loader.setupModuleObjects(module.id, moduleSlot, exportsSlot)
   let res = loader.session.executeModule(loaded)
-  if res.status notin {runDone, runReturn}:
+  if not isRunOk(res.status):
     return false
   p.promiseFactoryExports = loader.moduleExports(module.id)
   if isEmpty(p.promiseFactoryExports):
@@ -397,7 +399,7 @@ proc installPromiseClosures(loader: NativeLoader) =
       return emptyValue()
     let (res, status) = loaderRef.callFactoryFn(rt, fn,
       @[int32Value(int32(id))])
-    if status in {runDone, runReturn}:
+    if isRunOk(status):
       res
     else:
       emptyValue()
@@ -410,7 +412,7 @@ proc installPromiseClosures(loader: NativeLoader) =
       return (emptyValue(), emptyValue())
     let (res, status) = loaderRef.callFactoryFn(rt, fn,
       @[int32Value(int32(id))])
-    if status notin {runDone, runReturn} or not isArrayValue(res) or
+    if not isRunOk(status) or not isArrayValue(res) or
         arrayLength(res) < 2:
       return (emptyValue(), emptyValue())
     (arrayGet(res, 0), arrayGet(res, 1))
@@ -421,7 +423,7 @@ proc installPromiseClosures(loader: NativeLoader) =
     if isEmpty(fn) or not isCell(fn) or kindOfCell(fn) != cellFunction:
       return emptyValue()
     let (res, status) = loaderRef.callFactoryFn(rt, fn, @[])
-    if status in {runDone, runReturn}:
+    if isRunOk(status):
       res
     else:
       emptyValue()
@@ -435,7 +437,7 @@ proc sysParamsFor(name: string): seq[TempParamDef] =
     @[paramDef("pat", ttyAny), paramDef("flags", ttyAny)]
   of "__sysMath", "__sysJson", "__sysObject", "__sysArray",
       "__sysString", "__sysNumber", "__sysBoolean", "__sysConsole",
-      "__sysProcess", "__sysPrint", "__sysUint8Array",
+      "__sysProcess", "__sysGlobalThis", "__sysPrint", "__sysUint8Array",
       "__sysUint8ClampedArray", "__sysArrayBuffer", "__sysRegExp",
       "__sysDataView", "__sysSetTimeout", "__sysSetInterval",
       "__sysClearTimeout", "__sysClearInterval", "__sysUndefined":
@@ -450,6 +452,24 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
   for (name, impl) in libsystem.makeSysGlobalProcs(loader.process):
     discard loader.script.addProc(module, name, sysParamsFor(name),
       ttyAny, impl)
+  if module.name != "carne-system":
+    # Builtin statics as direct host procs (the parser desugars
+    # `Math.floor(x)`, `Object.keys(x)`, etc. to these names; the
+    # system module keeps the bridge-registered originals for its
+    # wrapper JS).
+    proc registerStatics(procs: seq[tuple[name: string, arity: int,
+        impl: HostProcImpl]]) =
+      for (mname, arity, impl) in procs:
+        var params: seq[TempParamDef] = @[]
+        for i in 0 ..< arity:
+          params.add(paramDef("a" & $i, ttyAny))
+        discard loader.script.addProc(module, mname, params, ttyAny, impl)
+    registerStatics(libsystem.makeSysMathProcs(loader.process))
+    registerStatics(libsystem.makeSysJsonProcs(loader.process))
+    registerStatics(libsystem.makeSysObjectProcs(loader.process))
+    registerStatics(libsystem.makeSysArrayProcs(loader.process))
+    registerStatics(libsystem.makeSysStringProcs(loader.process))
+    registerStatics(libsystem.makeSysNumberProcs(loader.process))
 
 proc ensureSystemModule(loader: NativeLoader): bool =
   ## Compiles the internal libsystem module on first use and caches
@@ -518,7 +538,7 @@ proc ensureSystemModule(loader: NativeLoader): bool =
     return false
   loader.setupModuleObjects(module.id, moduleSlot, exportsSlot)
   let res = loader.session.executeModule(loaded)
-  if res.status notin {runDone, runReturn}:
+  if not isRunOk(res.status):
     return false
   p.sysExports = loader.moduleExports(module.id)
   if isEmpty(p.sysExports):
@@ -534,7 +554,17 @@ proc installSystemClosures(loader: NativeLoader) =
   p.sysObject = proc (rt: Runtime, name: string): Value =
     if not loaderRef.ensureSystemModule():
       return emptyValue()
-    getProp(rt, p.sysExports, name)
+    result = getProp(rt, p.sysExports, name)
+    if name in ["Math", "JSON", "Object", "Array", "String", "Number"] and
+        not p.sysPatched:
+      # Replace the JS wrapper functions on the builtin singletons
+      # with direct host cells (one-time; direct calls desugar to
+      # host procs in the parser, value-position uses land here).
+      p.sysPatched = true
+      libsystem.patchMathCells(p, rt, getProp(rt, p.sysExports, "Math"))
+      for other in ["JSON", "Object", "Array", "String", "Number"]:
+        libsystem.patchSysCells(p, rt, getProp(rt, p.sysExports, other),
+          other)
 
 proc requireSpec(loader: NativeLoader, importerDir, spec: string,
     outValue: ptr Value): cint
@@ -606,6 +636,43 @@ proc requireFile(loader: NativeLoader, spec, path, cacheKey: string,
     return hostCallThrow
   loader.throwJs(outValue, "require: failed to execute \"" & spec & "\"")
 
+proc patchProviderCells(loader: NativeLoader, module: Module,
+    exports: Value) =
+  ## Replace bridge wrapper functions on a native std provider's
+  ## exports object with direct host cells: calls skip the wrapper
+  ## JS frame, while `hostCellCall` enforces the wrappers' arity
+  ## errors verbatim. Only exports with recorded bridge arity
+  ## metadata are patched (classes and hand-written JS helpers
+  ## keep their wrapper values).
+  let rt = loader.session.rt
+  let p = loader.process
+  if rt == nil or p == nil or isEmpty(exports) or
+      not isObjectValue(exports):
+    return
+  for (prop, val) in ownObjectEntries(rt, exports):
+    if isEmpty(val) or not isCell(val) or kindOfCell(val) != cellFunction:
+      continue
+    let meta = p.providerArity.getOrDefault($module.id & "/" & prop,
+      (minA: -1, maxA: -1))
+    if meta.minA < 0:
+      continue
+    var impl: HostProcImpl = nil
+    for hp in loader.script.hostProcs:
+      if hp.moduleId == module.id and hp.name == "__native_" & prop:
+        impl = hp.impl
+    if impl == nil:
+      continue
+    let boxed = HostCellBox(impl: impl, fname: prop, minA: meta.minA,
+      maxA: meta.maxA)
+    p.providerCellBoxes.add(boxed)
+    let cell = newHostFunctionValue(rt, cast[pointer](boxed),
+      cast[pointer](hostCellCall))
+    if isEmpty(cell):
+      continue
+    setProp(rt, exports, prop, cell)
+    fnPropSet(p, rt, cell, "name", newStringValueZ(rt, prop.cstring))
+    fnPropSet(p, rt, cell, "length", int32Value(int32(meta.minA)))
+
 proc requireNativeStd(loader: NativeLoader, spec: string,
     factory: NativeStdFactory, outValue: ptr Value): cint =
   let key = "native:" & spec
@@ -646,7 +713,9 @@ proc requireNativeStd(loader: NativeLoader, spec: string,
   loader.cache[key] = module.id
   let res = loader.session.executeModule(loaded)
   if res.status == runReturn or res.status == runDone:
-    outValue[] = loader.moduleExports(module.id)
+    let exportsVal = loader.moduleExports(module.id)
+    loader.patchProviderCells(module, exportsVal)
+    outValue[] = exportsVal
     return hostCallHandled
   loader.cache.del(key)
   if res.status == runUncaughtThrow:
@@ -662,7 +731,7 @@ proc requireStd(loader: NativeLoader, spec: string,
     return loader.requireNativeStd(spec, factory, outValue)
   if isNativeStd(spec):
     return loader.throwJs(outValue, "require: \"" & spec &
-      "\" is a native std module and is not available with --vanjit")
+      "\" is a native std module but is not registered")
   let name = spec["std/".len .. ^1]
   if name.len == 0 or name.find("..") >= 0 or '/' in name or '\\' in name or
       '\0' in name:
@@ -675,6 +744,109 @@ proc requireStd(loader: NativeLoader, spec: string,
     return loader.throwJs(outValue, "require: unknown module \"" & spec & "\"")
   loader.requireFile(spec, path, normalizedPath(path), outValue)
 
+# --- Native addons (pluginkit libraries built against carne/api/addon) --
+
+type
+  AddonInitFn = proc (rt: pointer, exportsBits: uint64): cint {.cdecl.}
+  AddonVersionFn = proc (): cstring {.cdecl.}
+  PluginInitFn = proc (): cint {.cdecl.}
+  PluginManifestFn = proc (outManifest: pointer): cint {.cdecl.}
+
+var addonLibs = initTable[string, LibHandle]()
+var addonInitFns = initTable[string, AddonInitFn]()
+  ## Process-wide library cache: dlopen + plugin_init run once per
+  ## library (its Nim runtime starts once); every session gets a
+  ## fresh exports object from `carne_addon_init`. Never unloaded.
+
+proc hostCarneMajor(): int =
+  ## Major of the running binary's version (carne.nimble, via cli).
+  try:
+    parseVersion(versionStr).major
+  except CatchableError:
+    -1
+
+proc requireAddon(loader: NativeLoader, spec, path, cacheKey: string,
+    outValue: ptr Value): cint =
+  ## Loads (once per process) and initializes a native addon,
+  ## returning its per-session exports object.
+  let rt = loader.session.rt
+  let key = if cacheKey.len > 0: cacheKey else: normalizedPath(path)
+  if key in loader.addonCache:
+    outValue[] = loader.addonCache[key]
+    return hostCallHandled
+  var real = ""
+  try:
+    real = expandFilename(path)
+  except OSError as e:
+    return loader.throwJs(outValue,
+      "require: cannot read \"" & spec & "\": " & e.msg)
+  if not fileExists(real):
+    return loader.throwJs(outValue,
+      "require: cannot read \"" & spec & "\"")
+  if real notin addonLibs:
+    let lib = loadLib(real)
+    if lib == nil:
+      return loader.throwJs(outValue,
+        "require: could not load addon \"" & spec & "\"")
+    let getManifest = cast[PluginManifestFn](
+      lib.symAddr("plugin_get_manifest"))
+    let pluginInit = cast[PluginInitFn](lib.symAddr("plugin_init"))
+    let addonInit = cast[AddonInitFn](
+      lib.symAddr("carne_addon_init"))
+    let addonVersion = cast[AddonVersionFn](
+      lib.symAddr("carne_addon_carne_version"))
+    if getManifest == nil or pluginInit == nil or addonInit == nil or
+        addonVersion == nil:
+      unloadLib(lib)
+      return loader.throwJs(outValue, "require: addon \"" & spec &
+        "\" is not a carne addon (built with carne/api/addon?)")
+    var mf: PluginManifest
+    if getManifest(addr mf) != 0:
+      unloadLib(lib)
+      return loader.throwJs(outValue, "require: addon \"" & spec &
+        "\" manifest read failed")
+    if mf.abiVersion != PluginAbiVersion:
+      unloadLib(lib)
+      return loader.throwJs(outValue, "require: addon \"" & spec &
+        "\" ABI mismatch (expected " & $PluginAbiVersion & ", got " &
+        $mf.abiVersion & ")")
+    let built = $addonVersion()
+    var builtMajor = -1
+    var builtMinor = -1
+    try:
+      let v = parseVersion(built)
+      builtMajor = v.major
+      builtMinor = v.minor
+    except CatchableError:
+      discard
+    let running = hostCarneMajor()
+    if builtMajor < 0 or builtMajor != running:
+      unloadLib(lib)
+      return loader.throwJs(outValue, "require: addon \"" & spec &
+        "\" built for carne " & built & ", running " & versionStr &
+        " (major mismatch)")
+    try:
+      if parseVersion(versionStr).minor != builtMinor:
+        stderr.writeLine("Warning: addon \"" & spec &
+          "\" built for carne " & built & ", running " & versionStr &
+          " (minor drift)")
+    except CatchableError:
+      discard
+    if pluginInit() != 0:
+      unloadLib(lib)
+      return loader.throwJs(outValue,
+        "require: failed to initialize \"" & spec & "\"")
+    addonLibs[real] = lib
+    addonInitFns[real] = addonInit
+  let exportsObj = newObjectValue(rt)
+  discard pushRoot(rt, exportsObj)
+  if addonInitFns[real](cast[pointer](rt), bitsOf(exportsObj)) != 0:
+    return loader.throwJs(outValue,
+      "require: failed to initialize \"" & spec & "\"")
+  loader.addonCache[key] = exportsObj
+  outValue[] = exportsObj
+  hostCallHandled
+
 proc requireSpec(loader: NativeLoader, importerDir, spec: string,
     outValue: ptr Value): cint =
   if spec.startsWith("std/"):
@@ -684,8 +856,7 @@ proc requireSpec(loader: NativeLoader, importerDir, spec: string,
   of rkMissing:
     loader.throwJs(outValue, res.error)
   of rkAddon:
-    loader.throwJs(outValue, "require: native addons are not supported with " &
-      "--vanjit (\"" & spec & "\")")
+    loader.requireAddon(spec, res.path, res.cacheKey, outValue)
   of rkJsFile:
     loader.requireFile(spec, res.path, res.cacheKey, outValue)
 
@@ -694,16 +865,19 @@ proc newNativeLoader(script: Script, ext: ExtensionProc, host: HostCallProc,
     stdHome: string, process: ProcessState,
     asyncMint: AsyncMintProc = nil,
     asyncSettle: AsyncSettleProc = nil,
-    asyncSuspended: SuspendedProc = nil): NativeLoader =
+    asyncSuspended: SuspendedProc = nil,
+    resolve2: HostResolveProc2 = nil): NativeLoader =
   let home = if stdHome.len > 0: stdHome else: defaultStdHome()
   result = NativeLoader(
     script: script,
     compat: compat,
     stdHome: home,
     process: process,
-    cache: initTable[string, uint32]())
+    cache: initTable[string, uint32](),
+    addonCache: initTable[string, Value]())
   result.session = newRuntimeSession(script, ext, host, resolve, intrinsic,
-    stringAddConcat = true, externalHookCtx = cast[pointer](process),
+    stringAddConcat = true, resolve2 = resolve2,
+    externalHookCtx = cast[pointer](process),
     asyncMint = asyncMint, asyncSettle = asyncSettle,
     asyncSuspended = asyncSuspended)
   if result.session == nil:
@@ -753,17 +927,19 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
     argv: seq[string] = @[],
     asyncMint: AsyncMintProc = nil,
     asyncSettle: AsyncSettleProc = nil,
-    asyncSuspended: SuspendedProc = nil): NativeRunResult =
+    asyncSuspended: SuspendedProc = nil,
+    resolve2: HostResolveProc2 = nil): NativeRunResult =
   ## Parse, compile, load, and execute a JS program with native CommonJS
   ## `require` support. Parse/compile errors raise; uncaught JS throws are
   ## reported in `uncaught` (formatted before the runtime is torn down).
   result.status = runError
   let script = newScript()
-  let process = ProcessState(argv: argv)
+  let process = ProcessState(argv: argv, script: script)
   let loader = newNativeLoader(script, ext, host, resolve, intrinsic,
-    compat, stdHome, process, asyncMint, asyncSettle, asyncSuspended)
+    compat, stdHome, process, asyncMint, asyncSettle, asyncSuspended,
+    resolve2 = resolve2)
   if loader == nil or loader.session == nil:
-    raise newException(ValueError, "vanjit: failed to create runtime session")
+    raise newException(ValueError, "vancode: failed to create runtime session")
   let session = loader.session
   try:
     let program = parseJsToVanCode(code, sourceURL, allowTLA = true)
@@ -804,7 +980,7 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
       elif tStatus == runUncaughtThrow:
         result.status = runUncaughtThrow
         result.uncaught = formatThrown(rt, tThrown)
-      elif tStatus notin {runDone, runReturn}:
+      elif not isRunOk(tStatus):
         result.status = tStatus
       else:
         let (tracked, settled, rejected, topValue) =
@@ -817,10 +993,16 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
           if allowExprResult:
             if tracked and settled:
               result.output = formatValue(rt, topValue)
+            elif isEmpty(res.result) or isUndefined(res.result):
+              # JSC eval completion: a bare undefined completion reads
+              # as "" (a settled promise's undefined reads "undefined"
+              # via the tracked branch above).
+              result.output = ""
             else:
               result.output = formatValue(rt, res.result)
     elif res.status == runUncaughtThrow:
       result.uncaught = formatThrown(rt, res.result)
   finally:
+    result.loopCreated = process.loop != nil
     jsPromises.destroySuspendedTasks(process)
     closeRuntimeSession(session)

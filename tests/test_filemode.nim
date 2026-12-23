@@ -10,7 +10,7 @@ import carne/runtime
 # surfaces as program output. (Typed bare calls stay a strict-mode
 # compile error; only `any` — the JS-dynamic case — discards.)
 
-suite "vanjit file mode discards bare statements":
+suite "vancode file mode discards bare statements":
 
   test "bare subscripts print nothing extra":
     let dir = getTempDir() / "carne_test_filemode"
@@ -18,7 +18,7 @@ suite "vanjit file mode discards bare statements":
     createDir(dir)
     let path = dir / "leak.js"
     writeFile(path, "const a = [7, 8];\na[0];\na[1];\n")
-    let res = runFileEx(path, engine = ekVanjit)
+    let res = runFileEx(path)
     check res.code == 0
     check res.output == ""
     removeDir(dir)

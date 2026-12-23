@@ -1,4 +1,5 @@
 switch("path", "$projectDir/../src")
 --define:features.vancode.dynamic
+--define:features.vancode.caseSensitive
 # pkgman links datpkgr/operations (install thread pool)
 switch("threads", "on")

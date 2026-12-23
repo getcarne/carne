@@ -1,10 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/benchmark
 
-registerStd("std/benchmark", benchmark.install)
 
 test "measure returns stats with requested iteration count":
   check runCode(

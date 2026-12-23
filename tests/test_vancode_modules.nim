@@ -6,15 +6,46 @@ import carne/pkg/pkgman
 import carne/pkg/resolve
 
 proc freshDir(name: string): string =
-  result = getTempDir() / ("carne_vanjit_mod_" & name)
+  result = getTempDir() / ("carne_vancode_mod_" & name)
   if dirExists(result):
     removeDir(result)
   createDir(result)
 
 proc runWithBase(code, baseDir: string): tuple[output: string, code: int] =
-  runCodeEx(code, baseDir = baseDir, engine = ekVanjit)
+  runCodeEx(code, baseDir = baseDir)
 
-test "vanjit modules: relative require, exports, cache, cycles":
+test "vancode modules: direct require calls, globalThis, and lazy loop flag":
+  let res = runWithBase("""
+require('std/path').join(['a', 'b']) + ':' + (typeof globalThis) + ':' +
+  (() => { globalThis.__m = 42; return globalThis.__m; })();
+""", "")
+  check res.code == 0
+  check res.output == "a/b:object:42"
+  check loopCreatedLastRun == false
+  discard runCodeEx("setTimeout(() => {}, 1)")
+  check loopCreatedLastRun == true
+  discard runCodeEx("1 + 1")
+  check loopCreatedLastRun == false
+  check runCodeEx("typeof globalThis.__m").output ==
+    "undefined"
+  var uuidRejected = false
+  try:
+    discard runCodeEx("require('std/uuid').uuid4(42)")
+  except CatchableError as e:
+    uuidRejected = e.msg.contains("expected 0 argument(s)")
+  check uuidRejected
+  let sqlRes = runWithBase("""
+try { require('std/sql').sqlite.format('select 1', {upperCase: 'x'}); 'none'; }
+catch (e) { e.constructor.name + '|' + e.message; }
+""", "")
+  check sqlRes.output.startsWith(
+    "TypeError|sqlite.format: options.upperCase must be a boolean")
+  check runCodeEx("const value = await Promise.resolve(7); " &
+    "if (value !== 7) throw new Error('bad value')").output == "undefined"
+  check runCodeEx("const value = `value:${await Promise.resolve(7)}`; " &
+    "if (value !== 'value:7') throw new Error('bad template')").output == "undefined"
+
+test "vancode modules: relative require, exports, cache, cycles":
   let dir = freshDir("rel")
   defer: removeDir(dir)
   writeFile(dir / "util.js", "module.exports = { msg: \"hi\", n: 3 };\n")
@@ -49,7 +80,7 @@ msg;
   check miss.code == 0
   check miss.output.contains("cannot find")
 
-test "vanjit modules: js std store fixture and native std module":
+test "vancode modules: js std store fixture and native std module":
   let home = freshDir("home")
   defer: removeDir(home)
   let jsDir = home / "std" / "js"
@@ -64,7 +95,7 @@ const a = require("std/archive");
   check res.code == 0
   check res.output == "42:function"
 
-test "vanjit modules: exports replacement, dynamic require, and require in functions":
+test "vancode modules: exports replacement, dynamic require, and require in functions":
   let dir = freshDir("exports")
   defer: removeDir(dir)
   writeFile(dir / "fn.js", "module.exports = function (x) { return x + 1; };\n")
@@ -107,7 +138,7 @@ msg;
   check broken.code == 0
   check broken.output.contains("failed to load")
 
-test "vanjit modules: hot module functions use JIT and require calls work in loops":
+test "vancode modules: hot module functions use JIT and require calls work in loops":
   let dir = freshDir("jit")
   defer: removeDir(dir)
   writeFile(dir / "util.js",
@@ -124,7 +155,7 @@ s;
   check res.code == 0
   check res.output == "4507500"
 
-test "vanjit modules: package require, relative chain, subpath, compat":
+test "vancode modules: package require, relative chain, subpath, compat":
   let home = freshDir("pkghome")
   defer: removeDir(home)
   let repo = home / "repo-greet"
@@ -148,10 +179,10 @@ const a = require("pkg/greet");
 const b = require("pkg/greet");
 const e = require("pkg/greet/extra");
 a.who + ":" + (a === b) + ":" + e.extra;
-""", engine = ekVanjit)
+""")
   check res.code == 0
   check res.output == "greet+u1:true:9"
-  let compat = runCodeEx("require(\"greet\").who;", engine = ekVanjit,
+  let compat = runCodeEx("require(\"greet\").who;",
     compat = true)
   check compat.code == 0
   check compat.output == "greet+u1"
@@ -159,11 +190,11 @@ a.who + ":" + (a === b) + ":" + e.extra;
 let msg = "";
 try { require("greet"); } catch (e) { msg = e.message; }
 msg;
-""", engine = ekVanjit)
+""")
   check noCompat.code == 0
   check noCompat.output.contains("unknown module")
 
-test "vanjit modules: native std/path loads without JSC":
+test "vancode modules: native std/path loads without JSC":
   let res = runWithBase("""
 const path = require("std/path");
 const p = path.parse("/a/b/c.txt");
@@ -178,9 +209,11 @@ out + ":" + msg;
 """, "")
   check res.code == 0
   check res.output.contains("local:true:a/b/c.txt:txt:")
-  check res.output.contains(":a/c:a/c:host:8080:q=1:parse: expected string")
+  check res.output.contains(
+    ":a/c:a/c:host:8080:q=1:type mismatch parameter: `text`. Got `number`, " &
+    "expected `string`")
 
-test "vanjit modules: native std/mimetype loads without JSC":
+test "vancode modules: native std/mimetype loads without JSC":
   let res = runWithBase("""
 const m = require("std/mimetype");
 const info = m.info("text/html");
@@ -194,9 +227,10 @@ out + ":" + msg;
 """, "")
   check res.code == 0
   check res.output.contains("text/html:image/png:iana:true:html:true:true:UTF-8:true")
-  check res.output.contains("lookup: expected string")
+  check res.output.contains(
+    "type mismatch parameter: `ext`. Got `number`, expected `string`")
 
-test "vanjit modules: native std/uuid and std/nanoid load without JSC":
+test "vancode modules: native std/uuid and std/nanoid load without JSC":
   let res = runWithBase("""
 const u = require("std/uuid");
 const v = u.v4();
@@ -219,7 +253,7 @@ u.parse("F47AC10B58CC4372A5670E02B2C3D479") + ":" +
     "f47ac10b-58cc-4372-a567-0e02b2c3d479:cfbff0d1-9375-5685-968c-48ce8b15ae17:4:rfc4122:true:false:36:64:21:21:10:8:12:true")
   check res.output.contains("parse: Invalid UUID string: bad")
 
-test "vanjit modules: native std/toml loads without JSC":
+test "vancode modules: native std/toml loads without JSC":
   let res = runWithBase("""
 const t = require("std/toml");
 const doc = t.parse('title = "hi"\n[owner]\nname = "ada"\nlist = [1, 2, 3]\n');
@@ -232,7 +266,7 @@ doc.title + ":" + doc.owner.name + ":" + doc.owner.list[2] + ":" +
   check res.output.contains("hi:ada:3:title = \"hi\"\n[owner]\nname = \"ada\"\nn = 2\n:")
   check res.output.contains("null has no TOML representation")
 
-test "vanjit modules: native std/yaml loads without JSC":
+test "vancode modules: native std/yaml loads without JSC":
   let res = runWithBase("""
 const y = require("std/yaml");
 const doc = y.parse("a: 1\nb:\n  - x\n  - y\n");
@@ -243,7 +277,7 @@ doc.a + ":" + doc.b[1] + ":" + (out.charAt(0) === "a") + ":" +
   check res.code == 0
   check res.output.contains("1:y:true:")
 
-test "vanjit modules: native std/csv loads without JSC":
+test "vancode modules: native std/csv loads without JSC":
   let res = runWithBase("""
 const csv = require("std/csv");
 const rows = csv.parse("a,b\n1,2\n");
@@ -256,7 +290,7 @@ out;
   check res.code == 0
   check res.output == "a,b\n1,2|name,age\nada,36|ada:36:2"
 
-test "vanjit modules: native std/plist loads without JSC":
+test "vancode modules: native std/plist loads without JSC":
   let res = runWithBase("""
 const p = require("std/plist");
 const v = p.parse('<plist version="1.0"><dict><key>a</key><integer>1</integer><key>b</key><string>x</string></dict></plist>');
@@ -266,7 +300,7 @@ v.a + ":" + v.b + ":" + (out.charAt(0) === "<") + ":" + (out.length > 10);
   check res.code == 0
   check res.output == "1:x:true:true"
 
-test "vanjit modules: native std/xml and std/svg load without JSC":
+test "vancode modules: native std/xml and std/svg load without JSC":
   let res = runWithBase("""
 const x = require("std/xml");
 const n = x.parse('<p a="1">hi <b>x</b></p>');
@@ -281,7 +315,7 @@ n.tag + ":" + n.attrs.a + ":" + n.children[0] + ":" + n.children[1].tag +
   check res.code == 0
   check res.output == "p:1:hi :b:true|element:svg:0 0 10 10:circle:true"
 
-test "vanjit modules: native std/html loads without JSC":
+test "vancode modules: native std/html loads without JSC":
   let res = runWithBase("""
 const h = require("std/html");
 const doc = h.parse("<p>hi <b>ada</b></p>");
@@ -291,7 +325,7 @@ doc[0].tag + ":" + h.innerText(doc) + ":" + h.isInline("b") + ":" +
   check res.code == 0
   check res.output == "p:hi ada:true:true:<p>hi <b>ada</b></p>"
 
-test "vanjit modules: native std/sql loads without JSC":
+test "vancode modules: native std/sql loads without JSC":
   let res = runWithBase("""
 const sql = require("std/sql");
 const ast = sql.sqlite.parse("SELECT a FROM t");
@@ -304,7 +338,7 @@ ast.kind + ":" + fmt + ":" + v.valid + ":" + bad.valid + ":" +
   check res.code == 0
   check res.output == "StmtList:select a from t;:true:false:select a from t;"
 
-test "vanjit modules: native std/env loads without JSC":
+test "vancode modules: native std/env loads without JSC":
   let res = runCodeEx("""
 const env = require("std/env");
 const parsed = env.parse('A=1\nB="x $A"\n# c\nexport C=plain');
@@ -314,37 +348,37 @@ const strOk = strOut.startsWith("A=1\n") &&
   strOut.indexOf('B="x y"') >= 0;
 const out = env.args().join(",") + "|" + parsed.A + ":" + parsed.B + ":" +
   parsed.C + "|" + raw.A + "|" + strOk + "|" +
-  env.getEnv("CARNE_VANJIT_MISSING") + "|" + (env.cwd().length > 0);
-env.putEnv("CARNE_VANJIT_ENV", "v42");
-const put = env.getEnv("CARNE_VANJIT_ENV") + ":" +
-  env.hasEnv("CARNE_VANJIT_ENV");
-env.delEnv("CARNE_VANJIT_ENV");
-const gone = env.hasEnv("CARNE_VANJIT_ENV");
+  env.getEnv("CARNE_VANCODE_MISSING") + "|" + (env.cwd().length > 0);
+env.putEnv("CARNE_VANCODE_ENV", "v42");
+const put = env.getEnv("CARNE_VANCODE_ENV") + ":" +
+  env.hasEnv("CARNE_VANCODE_ENV");
+env.delEnv("CARNE_VANCODE_ENV");
+const gone = env.hasEnv("CARNE_VANCODE_ENV");
 out + "|" + put + "|" + gone;
-""", argv = @["carne", "a.js", "x"], engine = ekVanjit)
+""", argv = @["carne", "a.js", "x"])
   check res.code == 0
   check res.output.contains(
     "carne,a.js,x|1:x 1:plain|no $expand|true|undefined|true|v42:true|false")
 
-  let p = getTempDir() / "carne_vanjit_dotenv_test"
+  let p = getTempDir() / "carne_vancode_dotenv_test"
   defer: removeFile(p)
-  writeFile(p, "CARNE_VANJIT_DOTENV=ok123\n")
+  writeFile(p, "CARNE_VANCODE_DOTENV=ok123\n")
   let loaded = runCodeEx("""
 const env = require("std/env");
 env.load('""" & p & """');
-env.getEnv("CARNE_VANJIT_DOTENV");
-""", engine = ekVanjit)
+env.getEnv("CARNE_VANCODE_DOTENV");
+""")
   check loaded.code == 0
   check loaded.output == "ok123"
-  delEnv("CARNE_VANJIT_DOTENV")
+  delEnv("CARNE_VANCODE_DOTENV")
 
-  let exit3 = runCodeEx("require('std/env').exit(3)", engine = ekVanjit)
+  let exit3 = runCodeEx("require('std/env').exit(3)")
   check exit3.code == 3
   check exit3.output == ""
-  let exit0 = runCodeEx("require('std/env').exit()", engine = ekVanjit)
+  let exit0 = runCodeEx("require('std/env').exit()")
   check exit0.code == 0
 
-test "vanjit modules: native std/os loads without JSC":
+test "vancode modules: native std/os loads without JSC":
   let d = freshDir("os")
   defer:
     if dirExists(d):
@@ -394,7 +428,7 @@ const out = os.readFile('""" & p & """') + "|" + os.exists('""" & p & """') +
 os.remove('""" & p & """');
 os.removeDir('""" & d / "deep" & """', true);
 out + "|" + os.exists('""" & p & """') + ":" + os.isDir('""" & d / "deep" & """');
-""", engine = ekVanjit)
+""")
   check res.code == 0
   check res.output.contains("abc123|true:true:true|4:true:true|payload|true:")
   check res.output.contains(src)
@@ -404,22 +438,22 @@ out + "|" + os.exists('""" & p & """') + ":" + os.isDir('""" & d / "deep" & """'
   let errs = runCodeEx("""
 const os = require("std/os");
 let msg = "";
-try { os.readFile("/no/such/carne_vanjit_file"); } catch (e) { msg = e.message; }
+try { os.readFile("/no/such/carne_vancode_file"); } catch (e) { msg = e.message; }
 let msg2 = "";
-try { os.chmod('/no/such/carne_vanjit_file', 420); } catch (e) { msg2 = e.message; }
+try { os.chmod('/no/such/carne_vancode_file', 420); } catch (e) { msg2 = e.message; }
 let msg3 = "";
 try { os.chmod('""" & p & """', 512); } catch (e) { msg3 = e.message; }
 msg + "|" + msg2 + "|" + msg3;
-""", engine = ekVanjit)
+""")
   check errs.code == 0
   check errs.output.contains("readFile:")
   check errs.output.contains("chmod:")
 
-test "vanjit modules: process globals and exit":
-  delEnv("CARNE_VANJIT_PROC")
+test "vancode modules: process globals and exit":
+  delEnv("CARNE_VANCODE_PROC")
   let res = runCodeEx("""
-process.argv.join(",") + "|" + process.env.CARNE_VANJIT_PROC;
-""", argv = @["carne", "x.js", "a"], engine = ekVanjit)
+process.argv.join(",") + "|" + process.env.CARNE_VANCODE_PROC;
+""", argv = @["carne", "x.js", "a"])
   check res.code == 0
   check res.output.contains("carne,x.js,a|undefined")
 
@@ -427,11 +461,11 @@ process.argv.join(",") + "|" + process.env.CARNE_VANJIT_PROC;
 console.log("before");
 process.exit(4);
 console.log("after");
-""", engine = ekVanjit)
+""")
   check exitRes.code == 4
   check exitRes.output == ""
 
-test "vanjit modules: native std/crypto loads without JSC":
+test "vancode modules: native std/crypto loads without JSC":
   let res = runWithBase("""
 const c = require("std/crypto");
 const k = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -480,7 +514,7 @@ c.hash.sha256hex("abc") + "|" +
     "true,hello|" &
     "aead,aes,ecdsa,hash,password,rsa,sign,x25519"
 
-test "vanjit modules: native std/terminal loads without JSC":
+test "vancode modules: native std/terminal loads without JSC":
   const esc = "\u001b"
   let oldOverride = colorTtyOverride
   defer: colorTtyOverride = oldOverride
@@ -504,7 +538,7 @@ t.green("ok") + "|" + t.colorEnabled() + "|" +
   colorTtyOverride = oldOverride
   let argvRes = runCodeEx(
     "JSON.stringify(require('std/terminal').parseArgs())",
-    argv = @["carne", "s.js", "--port", "3000", "pos"], engine = ekVanjit)
+    argv = @["carne", "s.js", "--port", "3000", "pos"])
   check argvRes.output == "{\"port\":\"3000\",\"_\":[\"pos\"]}"
   let parsed = runWithBase("""
 const t = require("std/terminal");
@@ -538,7 +572,7 @@ msgs;
     "threw:TypeError;threw:TypeError;threw:Error;threw:TypeError;" &
     "threw:Error;"
 
-test "vanjit modules: native bridge registerFn surface":
+test "vancode modules: native bridge registerFn surface":
   # Destructured native calls take plain JS arguments (no receiver
   # shift), arity is checked, and type errors carry the JSDoc block.
   let res = runWithBase("""
@@ -549,14 +583,14 @@ try { env.parse(42); } catch (e) { msg = e.message; }
 let msg2 = "";
 try { env.getEnv(42); } catch (e) { msg2 = e.message; }
 customAlphabet("abc123", 8).length + ":" +
-  (msg.indexOf("expected string") >= 0 ? "typed" : "untyped") + ":" +
+  (msg.indexOf("expected `string`") >= 0 ? "typed" : "untyped") + ":" +
   (msg.indexOf("@param {string} text") >= 0 ? "jsdoc" : "nodoc") + ":" +
-  (msg2.indexOf("expected string") >= 0 ? "typed2" : "untyped2");
+  (msg2.indexOf("expected `string`") >= 0 ? "typed2" : "untyped2");
 """, "")
   check res.code == 0
   check res.output.contains("8:typed:jsdoc:typed2")
 
-test "vanjit modules: native std data modules load without JSC":
+test "vancode modules: native std data modules load without JSC":
   let res = runWithBase("""
 const diff = require("std/diff");
 const md = require("std/markdown");
@@ -601,7 +635,7 @@ const cal = ical.parse("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" +
     "bogus|a {\n  color: red;\n}\n|WIFI:T:WPA;S:cafe;P:secret;;|hello|Ada|" &
     "true|Meet|true"
 
-test "vanjit modules: native std/benchmark calls JS callbacks":
+test "vancode modules: native std/benchmark calls JS callbacks":
   let res = runWithBase("""
 const b = require("std/benchmark");
 const r = b.measure(() => JSON.stringify({a: 1}), {iterations: 100});
@@ -625,7 +659,7 @@ r.iterations + "|" + (r.opsPerSec > 0) + "|" +
   check res.output ==
     "100|true|true|manual,stringify|true|true|true|true|boom|TypeError"
 
-test "vanjit modules: timers drain through powpow":
+test "vancode modules: timers drain through powpow":
   let dir = freshDir("timers")
   defer: removeDir(dir)
   let marker = dir / "order.txt"
@@ -666,7 +700,7 @@ setTimeout(() => { throw new Error("second"); }, 20);
   check threw.contains("boom")
   check readFile(marker2) == "after\n"
 
-test "vanjit modules: native std/udp sockets roundtrip":
+test "vancode modules: native std/udp sockets roundtrip":
   let dir = freshDir("udp")
   defer: removeDir(dir)
   let marker = dir / "udp.txt"
@@ -689,7 +723,7 @@ c.send("ping");
   check res.code == 0
   check readFile(marker) == "server:ping@127.0.0.1\nclient:pong:ping\n"
 
-test "vanjit modules: native std/tcp echo roundtrip (async connect)":
+test "vancode modules: native std/tcp echo roundtrip (async connect)":
   let dir = freshDir("tcp")
   defer: removeDir(dir)
   let marker = dir / "tcp.txt"
@@ -725,7 +759,7 @@ await require("std/tcp").connect("127.0.0.1", 59997);
     refused = e.msg
   check refused.contains("connect:")
 
-test "vanjit modules: native std/http serve and async client":
+test "vancode modules: native std/http serve and async client":
   let res = runWithBase("""
 const http = require("std/http");
 const srv = http.serve(18451, req => {
@@ -759,7 +793,7 @@ http.close(18452);
     threw = e.msg
   check threw.contains("kaboom")
 
-test "vanjit modules: native std/watcher events and watchOnce":
+test "vancode modules: native std/watcher events and watchOnce":
   let dir = freshDir("watcher")
   defer: removeDir(dir)
   let watched = dir / "watched.txt"
@@ -798,7 +832,7 @@ require("std/watcher").watchOnce("$WATCHED", 30);
     timedOut = e.msg
   check timedOut.contains("timed out after 30ms")
 
-test "vanjit modules: native std/ws echo roundtrip (async connect)":
+test "vancode modules: native std/ws echo roundtrip (async connect)":
   let dir = freshDir("ws")
   defer: removeDir(dir)
   let marker = dir / "ws.txt"
@@ -831,7 +865,7 @@ srv.host + ":" + srv.port;
   check readFile(marker) ==
     "open\nsrv:hello:false\nsrv:bye:false\ngot:echo:hello\ngot:echo:bye\n"
 
-test "vanjit modules: libsystem statics as objects":
+test "vancode modules: libsystem statics as objects":
   let res = runWithBase("""
 const r = Math.round;
 const parts = [
@@ -848,7 +882,7 @@ parts.join("|");
   check res.output ==
     "3|9|Infinity|object|{\"a\":[1]}|42|b,a|true|Hi|42|false|31|12|true|true|false"
 
-test "vanjit modules: promise, await, sleep, and top-level await":
+test "vancode modules: promise, await, sleep, and top-level await":
   let dir = freshDir("promise")
   defer: removeDir(dir)
   let marker = dir / "promise.txt"
@@ -930,7 +964,7 @@ msg;
   check bad.code == 0
   check bad.output.contains("await")
 
-test "vanjit modules: constructors, prototypes, and this":
+test "vancode modules: constructors, prototypes, and this":
   let res = runWithBase("""
 function Box(v) { this.v = v; }
 Box.prototype.get = function() { return this.v; };
@@ -945,7 +979,7 @@ parts.join("|");
   check res.code == 0
   check res.output == "41|42|42|true|object|true|7"
 
-test "vanjit modules: native std/db driver and ORM over sqlite":
+test "vancode modules: native std/db driver and ORM over sqlite":
   let home = freshDir("dbhome")
   defer: removeDir(home)
   createDir(home / "std" / "js")
@@ -980,7 +1014,7 @@ r.rows[0].n + "|" + r.rowCount + "|" + s.dialect;
   check syncRes.code == 0
   check syncRes.output == "7|1|sqlite"
 
-test "vanjit modules: typed arrays and ArrayBuffer":
+test "vancode modules: typed arrays and ArrayBuffer":
   let res = runWithBase("""
 const u = new Uint8Array([300, -1, 1.7, "5", null, true]);
 const c = new Uint8ClampedArray([300, -1, 1.5, 2.5]);
@@ -1021,7 +1055,7 @@ parts.join("|");
     "false|true|{\"0\":1,\"1\":2}|1,2|5,6|44,4|44,4|function|false|6|" &
     "5,0,9,8|3|true|1,3,20|60"
 
-test "vanjit modules: native std/buffer utf8 strict":
+test "vancode modules: native std/buffer utf8 strict":
   let res = runWithBase("""
 const b = require("std/buffer");
 const u = new Uint8Array(16);
@@ -1038,7 +1072,7 @@ try { b.utf8EncodeInto(new Uint8Array(2), 0, "abc"); } catch (e) { oob = "caught
   check res.code == 0
   check res.output == "3|104,195,169|hé|hé|caught|caught"
 
-test "vanjit modules: native std/archive roundtrips":
+test "vancode modules: native std/archive roundtrips":
   let dir = freshDir("archive")
   defer: removeDir(dir)
   writeFile(dir / "data.txt", "file payload")
@@ -1078,7 +1112,7 @@ const ident = a.identify("$GZ");
     "true|31,139|104,111|true|true|a.txt,bin.dat,sub,sub/b.txt|" &
     "97,108,112,104,97|0,1,255,128||gz"
 
-test "vanjit modules: db blob cells are Uint8Array":
+test "vancode modules: db blob cells are Uint8Array":
   let res = runWithBase("""
 const driver = require("std/db/driver");
 const s = driver.connectSync("sqlite::memory:");
@@ -1092,7 +1126,7 @@ const cell = r.rows[0].b;
   check res.code == 0
   check res.output == "true|0,1,255"
 
-test "vanjit modules: regex literals, RegExp, and division":
+test "vancode modules: regex literals, RegExp, and division":
   let res = runWithBase("""
 const m = /^(https?):\/\/([^\s/?#]+)([\s\S]*)$/.exec("https://x.dev/a?b=1");
 const g = /a/g;
@@ -1132,7 +1166,7 @@ parts.join("|");
     "/x/gi|x||object|a#b#c|1a0b2|Smith John $ John Smith|a|1|b|22|c|" &
     "a,b,c|1,22|2026/12/22@0|2|true|b|true|false|5|5|4|SyntaxError|true|true|true"
 
-test "vanjit modules: DataView over ArrayBuffer and typed arrays":
+test "vancode modules: DataView over ArrayBuffer and typed arrays":
   let res = runWithBase("""
 const buf = new ArrayBuffer(16);
 const dv = new DataView(buf);
@@ -1158,7 +1192,7 @@ parts.join("|");
   check res.output ==
     "-33619926|1.5|255|-3|42|255|253|0|16|true|8|8|8|1.5|true|false|RangeError"
 
-test "vanjit modules: postfix and prefix updates evaluate target once":
+test "vancode modules: postfix and prefix updates evaluate target once":
   let res = runWithBase("""
 var calls = 0;
 const arr = [10, 9, 30];
@@ -1176,7 +1210,7 @@ parts.join("|");
   check res.code == 0
   check res.output == "9|2|10|5|6|7|7|10,1|2|2"
 
-test "vanjit modules: Object.is, prototype hasOwnProperty, call/apply, timer values":
+test "vancode modules: Object.is, prototype hasOwnProperty, call/apply, timer values":
   let res = runWithBase("""
 function addTo(a) { return this.x + a; }
 const parts = [
@@ -1191,7 +1225,7 @@ parts.join("|");
   check res.code == 0
   check res.output == "true|false|true|true|false|3|3|function|function|function"
 
-test "vanjit modules: js std store modules load and run":
+test "vancode modules: js std store modules load and run":
   let home = freshDir("store")
   defer: removeDir(home)
   createDir(home / "std" / "js")
@@ -1219,7 +1253,7 @@ parts.join("|");
   check res.output ==
     "&lt;a&gt;&amp;|a,b|true|42|x|function|object|function|SyntaxError"
 
-test "vanjit modules: Array constructor and null/undefined distinction":
+test "vancode modules: Array constructor and null/undefined distinction":
   let res = runWithBase("""
 const a = new Array(3);
 const b = Array(1, 2);
@@ -1238,7 +1272,7 @@ parts.join("|");
   check res.output ==
     "3|true|1,2|0|true|function|9|true|false|true|false|true|true|true|undefined|object"
 
-test "vanjit modules: native addons are rejected clearly":
+test "vancode modules: invalid native addons are rejected clearly":
   let dir = freshDir("addon")
   defer: removeDir(dir)
   writeFile(dir / "x.addon", "not-a-real-addon")
@@ -1248,4 +1282,4 @@ try { require("./x.addon"); } catch (e) { msg = e.message; }
 msg;
 """, dir)
   check res.code == 0
-  check res.output.contains("native addons are not supported")
+  check res.output.contains("could not load addon")

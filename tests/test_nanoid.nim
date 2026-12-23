@@ -2,10 +2,7 @@ import std/sets
 import unittest
 
 import carne
-import carne/modules
-import carne/std/nanoid
 
-registerStd("std/nanoid", nanoid.install)
 
 test "nanoid defaults to 21 url chars":
   let id = runCode("require('std/nanoid').nanoid()")

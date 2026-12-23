@@ -1,17 +1,17 @@
-# Carne JS: Voodoo extension for the vanjit backend.
+# Carne JS: Voodoo extension for the vancode backend.
 #
 # Import order is load-bearing: `extendEnum NodeKind` must run before
-# `vanjit/ast` is analyzed, and the `extendModule`/`extendCaseStmt`
-# registrations must run before `vanjit/codegen` is analyzed. Every
-# module that pulls the vanjit backend must import this module FIRST
+# `vancode/ast` is analyzed, and the `extendModule`/`extendCaseStmt`
+# registrations must run before `vancode/codegen` is analyzed. Every
+# module that pulls the vancode backend must import this module FIRST
 # (the same discipline the old VanCode wires used). This module itself
-# imports no vanjit modules for exactly that reason.
+# imports no vancode modules for exactly that reason.
 #
 # What is registered here:
 # - JS AST node kinds (`nkJsCallInd`, class shapes) on the extensible
-#   vanjit `NodeKind`.
+#   vancode `NodeKind`.
 # - JS extension opcodes and lowering helpers injected into
-#   `vanjit/codegen.nim` through `extendModule`. The opcode constants
+#   `vancode/codegen.nim` through `extendModule`. The opcode constants
 #   become part of that module and are re-exported to Carne's JS
 #   runtime hook module through it.
 # - Guard branches for the generic backend anchors: binary/unary
@@ -21,9 +21,9 @@
 import pkg/voodoo/extensibles
 
 const
-  VanjitCodegenModule* = "vanjit/frontend/codegen.nim"
+  VanCodeCodegenModule* = "vancode/frontend/codegen.nim"
 
-block extendVanjitForJs:
+block extendVanCodeForJs:
   extendEnum NodeKind:
     nkJsCallInd
     nkJsCallIndOwn
@@ -44,7 +44,7 @@ block extendVanjitForJs:
     nkJsSuperMethod
       # [baseIdent|empty, nameIdent, args...]
 
-  extendModule VanjitCodegenModule:
+  extendModule VanCodeCodegenModule:
     const
       jsOpTypeof* = OpcodeId(2002)
       jsOpStrictEq* = OpcodeId(2003)
@@ -101,9 +101,10 @@ block extendVanjitForJs:
       of "replace": result = "strReplace"
       of "match": result = "strMatch"
       of "search": result = "strSearch"
+      of "toFixed": result = "numToFixed"
       else: result = ""
 
-    proc jsEmitBinary(gen: VanjitCodeGen, ext: OpcodeId,
+    proc jsEmitBinary(gen: VanCodeCodeGen, ext: OpcodeId,
         left, right: Node): tuple[handled: bool, slot: int] =
       let a = gen.compileExpr(left)
       let b = gen.compileExpr(right)
@@ -113,7 +114,7 @@ block extendVanjitForJs:
       gen.freeSlot(a)
       (true, dst)
 
-    proc jsBinaryGuard*(gen: VanjitCodeGen, op: string,
+    proc jsBinaryGuard*(gen: VanCodeCodeGen, op: string,
         left, right: Node): tuple[handled: bool, slot: int] =
       case op
       of "**": result = gen.jsEmitBinary(jsOpPow, left, right)
@@ -123,7 +124,7 @@ block extendVanjitForJs:
       of "!=": result = gen.jsEmitBinary(jsOpLooseNe, left, right)
       else: result = (false, -1)
 
-    proc jsUpdateOp(gen: VanjitCodeGen, op: string, target: Node,
+    proc jsUpdateOp(gen: VanCodeCodeGen, op: string, target: Node,
         postfix: bool): tuple[handled: bool, slot: int] =
       ## `++`/`--` update through a once-compiled target address:
       ## ident (local/captured/global slot), bracket base+index, or
@@ -172,34 +173,53 @@ block extendVanjitForJs:
       else:
         gen.emit(opGetProperty, int32(oldSlot), int32(baseSlot), -1, 0,
           propKey)
-      # JS update converts the old value with ToNumber first (a
-      # string target increments numerically, it does not concat).
+      # Fast path: numeric old values increment in core ops (the
+      # common case in loops, and the only way the optimizing tier
+      # accepts the function: an unconditional jsOpToNumber extension
+      # op would decline it). Non-numbers take the JS ToNumber
+      # conversion in the cold fallback block (a string target
+      # increments numerically, it does not concat).
       let numSlot = gen.allocSlot()
-      gen.emit(jsOpToNumber, int32(numSlot), int32(oldSlot), -1)
-      gen.freeSlot(oldSlot)
       let oneSlot = gen.allocSlot()
       gen.emit(opLoadInt32, int32(oneSlot), -1, -1, 1)
       let newSlot = gen.allocSlot()
-      gen.emit(arithOp, int32(newSlot), int32(numSlot), int32(oneSlot))
-      gen.freeSlot(oneSlot)
-      if isIdent:
-        if identName in gen.capturedNames:
-          gen.emit(opStoreCapture, int32(newSlot), int32(gen.envSlot), -1, 0,
-            gen.internName(identName))
-        elif identName in gen.env:
-          gen.emit(opMove, int32(gen.env[identName]), int32(newSlot), -1)
+      template storeNew() =
+        if isIdent:
+          if identName in gen.capturedNames:
+            gen.emit(opStoreCapture, int32(newSlot), int32(gen.envSlot),
+              -1, 0, gen.internName(identName))
+          elif identName in gen.env:
+            gen.emit(opMove, int32(gen.env[identName]), int32(newSlot), -1)
+          else:
+            let gslot = gen.globalSlotFor(identName)
+            gen.emit(opStoreGlobal, int32(newSlot), int32(gslot), -1, 0,
+              gen.internName(identName))
+        elif isBracket:
+          gen.emit(opSetIndex, int32(newSlot), int32(baseSlot),
+            int32(indexSlot))
         else:
-          let gslot = gen.globalSlotFor(identName)
-          gen.emit(opStoreGlobal, int32(newSlot), int32(gslot), -1, 0,
-            gen.internName(identName))
-      elif isBracket:
-        gen.emit(opSetIndex, int32(newSlot), int32(baseSlot),
-          int32(indexSlot))
+          gen.emit(opSetProperty, int32(newSlot), int32(baseSlot), -1, 0,
+            propKey)
+      let isNumSlot = gen.allocSlot()
+      gen.emit(opIsNumber, int32(isNumSlot), int32(oldSlot), -1)
+      let fallbackPatch = gen.emit(opJumpIfFalse, -1, int32(isNumSlot),
+        -1, -1)
+      gen.freeSlot(isNumSlot)
+      gen.emit(opMove, int32(numSlot), int32(oldSlot), -1)
+      gen.emit(arithOp, int32(newSlot), int32(numSlot), int32(oneSlot))
+      storeNew()
+      let endPatch = gen.emit(opJump, -1, -1, -1, -1)
+      gen.patchJump(fallbackPatch, gen.instrs.len)
+      gen.emit(jsOpToNumber, int32(numSlot), int32(oldSlot), -1)
+      gen.emit(arithOp, int32(newSlot), int32(numSlot), int32(oneSlot))
+      storeNew()
+      gen.patchJump(endPatch, gen.instrs.len)
+      gen.freeSlot(oldSlot)
+      gen.freeSlot(oneSlot)
+      if isBracket:
         gen.freeSlot(indexSlot)
         gen.freeSlot(baseSlot)
-      else:
-        gen.emit(opSetProperty, int32(newSlot), int32(baseSlot), -1, 0,
-          propKey)
+      elif not isIdent:
         gen.freeSlot(baseSlot)
       if postfix:
         (true, numSlot)
@@ -207,11 +227,11 @@ block extendVanjitForJs:
         gen.freeSlot(numSlot)
         (true, newSlot)
 
-    proc jsPostfixGuard*(gen: VanjitCodeGen, op: string,
+    proc jsPostfixGuard*(gen: VanCodeCodeGen, op: string,
         target: Node): tuple[handled: bool, slot: int] =
       gen.jsUpdateOp(op, target, true)
 
-    proc jsUnaryGuard*(gen: VanjitCodeGen, op: string,
+    proc jsUnaryGuard*(gen: VanCodeCodeGen, op: string,
         operand: Node): tuple[handled: bool, slot: int] =
       if op in ["++", "--"]:
         return gen.jsUpdateOp(op, operand, false)
@@ -229,7 +249,7 @@ block extendVanjitForJs:
       gen.freeSlot(operandSlot)
       (true, dst)
 
-    proc jsHostCall(gen: VanjitCodeGen, impl: string,
+    proc jsHostCall(gen: VanCodeCodeGen, impl: string,
         argNodes: seq[Node]): int =
       let argc = argNodes.len
       let argBase = if argc > 0: gen.allocBlock(argc) else: 0
@@ -246,7 +266,25 @@ block extendVanjitForJs:
         gen.freeBlock(argBase, argc)
       gen.freeSlot(calleeSlot)
 
-    proc jsCallGuard*(gen: VanjitCodeGen, node: Node):
+    proc jsMethodCallee(gen: VanCodeCodeGen, node: Node,
+        recvSlot: int): int =
+      ## Callee slot for a jsDispatch-shaped method call (`node[0]` is
+      ## the jsGetMethod call, `node[1]` the receiver temp): static
+      ## method names load the property directly (baked key, shape
+      ## ICs apply); dynamic keys fall back to the runtime lookup.
+      if node[0].len >= 3 and node[0][2].kind == nkString:
+        result = gen.allocSlot()
+        let mname = node[0][2].stringVal
+        if mname == "length":
+          gen.emit(opGetLength, int32(result), int32(recvSlot), -1)
+        else:
+          gen.emit(opGetProperty, int32(result), int32(recvSlot), -1, 0,
+            gen.internName(mname))
+        gen.exprType = nil
+      else:
+        result = gen.compileExpr(node[0])
+
+    proc jsCallGuard*(gen: VanCodeCodeGen, node: Node):
         tuple[handled: bool, slot: int] =
       if node.len < 1:
         return (false, -1)
@@ -268,8 +306,8 @@ block extendVanjitForJs:
           for i in 2 ..< node.len:
             argNodes.add(node[i])
           return (true, gen.jsHostCall(impl, argNodes))
-        let callee = gen.compileExpr(node[0])
         let recvSlot = gen.compileExpr(node[1])
+        let callee = gen.jsMethodCallee(node, recvSlot)
         let argc = max(0, node.len - 2)
         let argBase = gen.allocBlock(argc + 1)
         gen.emit(opMove, int32(argBase), int32(recvSlot), -1)
@@ -290,8 +328,8 @@ block extendVanjitForJs:
         # Builtin method names (`join`, `push`, ...) must not hijack it.
         # Same jsDispatch shape as above: node[1] is the receiver
         # temp, not an argument.
-        let callee = gen.compileExpr(node[0])
         let recvSlot = gen.compileExpr(node[1])
+        let callee = gen.jsMethodCallee(node, recvSlot)
         let argc = max(0, node.len - 2)
         let argBase = gen.allocBlock(argc + 1)
         gen.emit(opMove, int32(argBase), int32(recvSlot), -1)
@@ -340,7 +378,7 @@ block extendVanjitForJs:
           "strSplit", "strUpper", "strLower", "strTrim", "strTrimStart",
           "strTrimLeft", "strTrimEnd", "strTrimRight", "strStartsWith",
           "strEndsWith", "strRepeat", "strPadStart", "strPadEnd", "strReplace",
-          "strMatch", "strSearch",
+          "strMatch", "strSearch", "numToFixed",
           "jsGetMethod", "jsInstanceof", "objKeys", "len",
           "processArgv", "processExit", "processEnv"]:
         var argNodes: seq[Node] = @[]
@@ -349,7 +387,7 @@ block extendVanjitForJs:
         return (true, gen.jsHostCall(node[0].ident, argNodes))
       (false, -1)
 
-    proc jsExprGuard*(gen: VanjitCodeGen, node: Node):
+    proc jsExprGuard*(gen: VanCodeCodeGen, node: Node):
         tuple[handled: bool, slot: int] =
       if node.kind == nkIdent and node.ident == "undefined":
         let dst = gen.allocSlot()
@@ -390,7 +428,7 @@ block extendVanjitForJs:
         return gen.jsCallGuard(node)
       (false, -1)
 
-  extendCaseStmt "vanjitBinaryGuard":
+  extendCaseStmt "vancodeBinaryGuard":
     case true
     of true:
       let g = gen.jsBinaryGuard(op, left, right)
@@ -398,7 +436,7 @@ block extendVanjitForJs:
         handled = true
         result = g.slot
 
-  extendCaseStmt "vanjitUnaryGuard":
+  extendCaseStmt "vancodeUnaryGuard":
     case true
     of true:
       let g = gen.jsUnaryGuard(op, operand)
@@ -406,7 +444,7 @@ block extendVanjitForJs:
         handled = true
         result = g.slot
 
-  extendCaseStmt "vanjitPostfixGuard":
+  extendCaseStmt "vancodePostfixGuard":
     case true
     of true:
       let g = gen.jsPostfixGuard(node[0].ident, node[1])
@@ -414,7 +452,7 @@ block extendVanjitForJs:
         handled = true
         result = g.slot
 
-  extendCaseStmt "vanjitCallGuard":
+  extendCaseStmt "vancodeCallGuard":
     case true
     of true:
       let g = gen.jsCallGuard(node)
@@ -422,7 +460,7 @@ block extendVanjitForJs:
         handled = true
         result = g.slot
 
-  extendCaseStmt "vanjitExprGuard":
+  extendCaseStmt "vancodeExprGuard":
     case true
     of true:
       let g = gen.jsExprGuard(node)
@@ -430,7 +468,7 @@ block extendVanjitForJs:
         handled = true
         result = g.slot
 
-  extendCaseStmt "vanjitStmtGuard":
+  extendCaseStmt "vancodeStmtGuard":
     case true
     of true:
       if node.kind == nkJsNew:

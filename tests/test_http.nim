@@ -1,12 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/http
-import carne/std/os
 
-registerStd("std/http", http.install)
-registerStd("std/os", os.install)
 
 const preamble = "(async () => { const http = require('std/http'); "
 

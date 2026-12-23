@@ -1,193 +1,111 @@
-# Carne std/diff: unified diffs via openparser (Myers/patience/histogram).
+# Native std/diff provider for the vancode JS engine.
 #
-#   const diff = require("std/diff");
-#   diff.diff("a\nb\n", "a\nc\n")
-#     -> {identical: false, stats: {added, removed, ...}, hunks: [...]}
-#   diff.unified("a\nb\n", "a\nc\n")
-#     -> "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
-#
-# Hunk lines are {kind: "equal"|"insert"|"delete", text, spans?};
-# spans are intra-line changed byte ranges for highlighting. Both
-# functions take an optional {context} options object (default 3).
+# Unified diffs via openparser (Myers/patience/histogram). Member
+# bodies mirror `src/carne/std/diff.nim` (the JSC version).
 
-import std/[math, strutils]
-
-import javascriptcore
+import std/[math, strutils, tables]
 
 import pkg/openparser/diff
 
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import ../bridge
 
-proc readOpts(ctx: JSContextRef; obj: JSValueRef;
-    name: string; exception: ptr JSValueRef;
-    opts: var DiffOptions; docBlock = ""): bool =
+proc readOpts(optsObj: HostValue, name, docBlock: string): DiffOptions =
   ## Reads {context?} lazily; absent and undefined both mean default.
-  template oerr(msg: string): untyped =
-    throwError(ctx,
-      (if docBlock.len > 0: docBlock & "\n" else: "") & msg, exception)
-  opts = DiffOptions()
-  if obj == nil:
-    return true
-  var err = ""
-  let f = getField(ctx, obj, "context", err)
-  if err != "":
-    oerr(name & ": options.context " & err)
-    return false
+  ## Raises CatchableError with the full (doc-prefixed) message.
+  proc oerr(msg: string): ref CatchableError =
+    newException(CatchableError,
+      (if docBlock.len > 0: docBlock & "\n" else: "") & msg)
+  result = DiffOptions()
+  if optsObj.kind in {hvUndefined, hvNull}:
+    return
+  if optsObj.kind != hvObject:
+    raise oerr(name & ": options must be an object")
+  if "context" notin optsObj.objVal:
+    return
+  let f = optsObj.objVal["context"]
   var c = DiffContext
   case f.kind
-  of nvkUndefined:
-    return true
-  of nvkInt:
-    c = int(f.i)
-  of nvkFloat:
-    if f.f != trunc(f.f):
-      oerr(name & ": options.context must be an integer")
-      return false
-    c = int(f.f)
+  of hvUndefined, hvNull:
+    return
+  of hvInt:
+    c = int(f.intVal)
+  of hvFloat:
+    if f.floatVal != trunc(f.floatVal):
+      raise oerr(name & ": options.context must be an integer")
+    c = int(f.floatVal)
   else:
-    oerr(name & ": options.context must be an integer")
-    return false
+    raise oerr(name & ": options.context must be an integer")
   if c < -1:
-    oerr(name & ": options.context must be >= -1")
-    return false
-  opts.context = c
-  true
+    raise oerr(name & ": options.context must be >= -1")
+  result.context = c
 
-proc diffToJS(ctx: JSContextRef; d: Diff; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  ## Diff -> live JS value, no JsonNode middle layer.
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "identical", toJS(ctx, isIdentical(d)),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "binary", toJS(ctx, d.binary),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "truncated", toJS(ctx, d.truncated),
-      fname, exception):
-    return nil
-  let stats = newObject(ctx)
-  if not setPropChecked(ctx, stats, "added", toJS(ctx, d.stats.added),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, stats, "removed", toJS(ctx, d.stats.removed),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, stats, "changed", toJS(ctx, d.stats.changed),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, stats, "hunks", toJS(ctx, d.stats.hunkCount),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, stats, "bytesAdded",
-      toJS(ctx, d.stats.bytesAdded), fname, exception):
-    return nil
-  if not setPropChecked(ctx, stats, "bytesRemoved",
-      toJS(ctx, d.stats.bytesRemoved), fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "stats", stats, fname, exception):
-    return nil
-  var hunkVals: seq[JSValueRef] = @[]
+proc diffToHost(d: Diff): HostValue =
+  ## Diff -> HostValue (mirrors the JSC live-object shape).
+  var stats = initOrderedTable[string, HostValue]()
+  stats["added"] = hvInt(int64(d.stats.added))
+  stats["removed"] = hvInt(int64(d.stats.removed))
+  stats["changed"] = hvInt(int64(d.stats.changed))
+  stats["hunks"] = hvInt(int64(d.stats.hunkCount))
+  stats["bytesAdded"] = hvInt(int64(d.stats.bytesAdded))
+  stats["bytesRemoved"] = hvInt(int64(d.stats.bytesRemoved))
+  var hunks: seq[HostValue] = @[]
   for h in d.hunks:
-    let hobj = newObject(ctx)
-    if not setPropChecked(ctx, hobj, "header",
-        toJS(ctx, renderHunkHeader(h).strip()), fname, exception):
-      return nil
-    var lineVals: seq[JSValueRef] = @[]
+    var lines: seq[HostValue] = @[]
     for line in h.lines:
-      let ln = newObject(ctx)
-      if not setPropChecked(ctx, ln, "kind", toJS(ctx, $line.kind),
-          fname, exception):
-        return nil
+      var ln = initOrderedTable[string, HostValue]()
+      ln["kind"] = hvString($line.kind)
       let isA = line.kind == dlDelete
-      if not setPropChecked(ctx, ln, "text",
-          toJS(ctx, contentText(if isA: d.a.view else: d.b.view, line,
-            isA)), fname, exception):
-        return nil
+      ln["text"] = hvString(contentText(
+        if isA: d.a.view else: d.b.view, line, isA))
       if line.spans.len > 0:
-        var spanVals: seq[JSValueRef] = @[]
+        var spanVals: seq[HostValue] = @[]
         for s in line.spans:
-          let sp = newObject(ctx)
-          if not setPropChecked(ctx, sp, "start", toJS(ctx, s.start),
-              fname, exception):
-            return nil
-          if not setPropChecked(ctx, sp, "stop", toJS(ctx, s.stop),
-              fname, exception):
-            return nil
-          spanVals.add(sp)
-        var spEx: JSValueRef = nil
-        let spans = JSObjectMakeArray(ctx, csize_t(spanVals.len),
-          addr spanVals[0], addr spEx)
-        if spEx != nil:
-          throwError(ctx, fname & ": could not convert result to JS",
-            exception)
-          return nil
-        if not setPropChecked(ctx, ln, "spans", spans, fname, exception):
-          return nil
-      lineVals.add(ln)
-    var lnEx: JSValueRef = nil
-    let lines =
-      if lineVals.len > 0:
-        JSObjectMakeArray(ctx, csize_t(lineVals.len), addr lineVals[0],
-          addr lnEx)
-      else:
-        JSObjectMakeArray(ctx, 0, nil, addr lnEx)
-    if lnEx != nil:
-      throwError(ctx, fname & ": could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, hobj, "lines", lines, fname, exception):
-      return nil
-    hunkVals.add(hobj)
-  var hEx: JSValueRef = nil
-  let hunks =
-    if hunkVals.len > 0:
-      JSObjectMakeArray(ctx, csize_t(hunkVals.len), addr hunkVals[0],
-        addr hEx)
-    else:
-      JSObjectMakeArray(ctx, 0, nil, addr hEx)
-  if hEx != nil:
-    throwError(ctx, fname & ": could not convert result to JS", exception)
-    return nil
-  if not setPropChecked(ctx, obj, "hunks", hunks, fname, exception):
-    return nil
-  result = obj
+          var sp = initOrderedTable[string, HostValue]()
+          sp["start"] = hvInt(int64(s.start))
+          sp["stop"] = hvInt(int64(s.stop))
+          spanVals.add(hvObject(sp))
+        ln["spans"] = hvArray(spanVals)
+      lines.add(hvObject(ln))
+    var hobj = initOrderedTable[string, HostValue]()
+    hobj["header"] = hvString(renderHunkHeader(h).strip())
+    hobj["lines"] = hvArray(lines)
+    hunks.add(hvObject(hobj))
+  var obj = initOrderedTable[string, HostValue]()
+  obj["identical"] = hvBool(isIdentical(d))
+  obj["binary"] = hvBool(d.binary)
+  obj["truncated"] = hvBool(d.truncated)
+  obj["stats"] = hvObject(stats)
+  obj["hunks"] = hvArray(hunks)
+  hvObject(obj)
 
-## Builds the std/diff namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn diff(a: string, b: string,
-        optsObj ?: JSObjectRef):
+    module.registerFn diff(a: string, b: string, optsObj ?: HostValue):
       ## diff.diff(a, b[, {context}]) -> {identical, stats, hunks}
       var opts: DiffOptions
-      if optsObj != nil:
-        if not readOpts(ctx, optsObj, "diff", exception, opts, docBlock):
-          return nil
-      else:
-        opts = DiffOptions()
       try:
-        let j = diffToJS(ctx, diff(a, b, opts), "diff", exception)
-        if j == nil:
-          throwError(ctx, "diff: could not convert result to JS",
-            exception)
-          return nil
-        j
+        opts = readOpts(optsObj, "diff", docBlock)
       except CatchableError as e:
-        throwError(ctx, "diff: " & e.msg, exception)
-        nil
+        return throwError(ctx, e.msg, exception)
+      try:
+        toJS(ctx, diffToHost(diff(a, b, opts)))
+      except CatchableError as e:
+        return throwError(ctx, "diff: " & e.msg, exception)
 
-    module.registerFn unified(a: string, b: string,
-        optsObj ?: JSObjectRef):
+    module.registerFn unified(a: string, b: string, optsObj ?: HostValue):
       ## diff.unified(a, b[, {context}]) -> unified diff text
       var opts: DiffOptions
-      if optsObj != nil:
-        if not readOpts(ctx, optsObj, "unified", exception, opts, docBlock):
-          return nil
-      else:
-        opts = DiffOptions()
+      try:
+        opts = readOpts(optsObj, "unified", docBlock)
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
       try:
         toJS(ctx, renderUnified(diff(a, b, opts), opts))
       except CatchableError as e:
-        throwError(ctx, "unified: " & e.msg, exception)
-        nil
+        return throwError(ctx, "unified: " & e.msg, exception)

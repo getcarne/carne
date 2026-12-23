@@ -1,26 +1,25 @@
-# JavaScript dialect for the vanjit runtime.
+# JavaScript dialect for the vancode runtime.
 #
-# This module is Carne's JS layer on top of the generic vanjit backend
-# (`vanjit/codegen`, `vanjit/runtime`):
+# This module is Carne's JS layer on top of the generic vancode backend
+# (`vancode/codegen`, `vancode/runtime`):
 # - JS semantics: coercions, equality, formatting, string conversion
 # - the JS extension hook (`jsExtensionHook`) implementing JS opcodes
 #   and the non-number fallbacks for core arithmetic/comparison ops
 # - the JS host hook (`jsHostCallHook`) implementing Math/String/
 #   Array/Object builtins and console output
-# Compile-time JS lowering lives in `vanjit_wires.nim`, registered
+# Compile-time JS lowering lives in `vancode_wires.nim`, registered
 # with the generic backend through Voodoo anchors before the backend
-# is analyzed. Import order matters: `./vanjit_wires` must come first.
+# is analyzed. Import order matters: `./vancode_wires` must come first.
 
-import std/[random, strutils, math, unicode, tables, os]
+import std/[math, unicode, tables]
 
 import pkg/openparser/json as ojson
 
-import ./vanjit_wires
-import vanjit/abi/value
-import vanjit/abi/types
-import vanjit/abi/instr
-import vanjit/frontend/codegen
-import vanjit/ffi/client
+import ./vancode_wires
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/codegen
+import vancode/ffi/client
 import ./hostapi
 import ./modules as jsModules
 import ./promises as jsPromises
@@ -46,16 +45,12 @@ proc decodeStringBytes(v: Value): string =
       inc i
 
 proc stringBytes(rt: Runtime, v: Value): string =
-  ## Decode a vanjit string cell (Latin-1 bytes or UTF-16 units) to a
+  ## Decode a vancode string cell (Latin-1 bytes or UTF-16 units) to a
   ## host UTF-8 string, flattening ropes first. Lone surrogates decode
   ## to U+FFFD.
   if isCell(v) and kindOfCell(v) == cellString:
     return decodeStringBytes(flattenString(rt, v))
   ""
-
-proc stringBytesRaw(v: Value): string =
-  ## Decode without flattening; used where no runtime handle is available.
-  decodeStringBytes(v)
 
 proc fastStrCharCodeAt(rt: Runtime, args: ptr UncheckedArray[Value],
     argc: int32, outValue: ptr Value): cint {.cdecl.} =
@@ -101,11 +96,94 @@ proc jsResolveHostCall(hookCtx: pointer, rt: Runtime, callee: Value,
   case stringBytes(rt, callee)
   of "strCharCodeAt": result = fastStrCharCodeAt
   of "strCharAt": result = fastStrCharAt
+  of "arrPush":
+    result = cast[HostFastProc](cast[pointer](libsystem.arrPushFast))
+  of "arrPop":
+    result = cast[HostFastProc](cast[pointer](libsystem.arrPopFast))
   else: result = nil
+
+proc fastStrCharCodeAt2(ctx: pointer, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  fastStrCharCodeAt(rt, args, argc, outValue)
+
+proc fastStrCharAt2(ctx: pointer, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  fastStrCharAt(rt, args, argc, outValue)
+
+proc hostFastTrampoline2(ctx: pointer, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Ctx-carrying fast entry for registered host procs: ctx is the
+  ## boxed closure (ProcessState.hostFastBoxes).
+  if ctx == nil:
+    return hostCallUnhandled
+  let boxed = cast[HostFastBox](ctx)
+  if boxed == nil or boxed.impl == nil:
+    return hostCallUnhandled
+  boxed.impl(cast[pointer](rt), args, argc, outValue)
+
+proc jsResolveHostCall2(hookCtx: pointer, rt: Runtime, callee: Value,
+    argc: int32, outCtx: ptr pointer): HostFastProc2 {.cdecl.} =
+  ## Ctx-carrying fast-entry resolver: string-named builtin impls map
+  ## to the existing cdecl fast procs; int32 host-id callees resolve
+  ## to a trampoline over the registered closure (boxed once per id).
+  discard argc
+  if outCtx != nil:
+    outCtx[] = nil
+  if isInt32(callee):
+    let p = processStateOf(hookCtx)
+    if p == nil or p.script == nil:
+      return nil
+    let id = asInt32(callee)
+    if id < 0 or id >= p.script.hostProcs.len:
+      return nil
+    let impl = p.script.hostProcs[int(id)].impl
+    if impl == nil:
+      return nil
+    var boxed = p.hostFastBoxes.getOrDefault(id)
+    if boxed == nil:
+      boxed = HostFastBox(impl: impl)
+      p.hostFastBoxes[id] = boxed
+    if outCtx != nil:
+      outCtx[] = cast[pointer](boxed)
+    return cast[HostFastProc2](cast[pointer](hostFastTrampoline2))
+  if not isStringCellValue(callee):
+    return nil
+  case stringBytes(rt, callee)
+  of "strCharCodeAt":
+    result = cast[HostFastProc2](cast[pointer](fastStrCharCodeAt2))
+  of "strCharAt":
+    result = cast[HostFastProc2](cast[pointer](fastStrCharAt2))
+  of "arrPush":
+    result = cast[HostFastProc2](cast[pointer](libsystem.arrPushFast2))
+  of "arrPop":
+    result = cast[HostFastProc2](cast[pointer](libsystem.arrPopFast2))
+  else:
+    result = nil
 
 proc jsResolveHostIntrinsic(hookCtx: pointer, rt: Runtime, callee: Value,
     argc: int32): HostIntrinsic {.cdecl.} =
-  discard hookCtx
+  if isInt32(callee):
+    # Registered host proc call (callee slot holds the host id):
+    # resolve the registered name through the run's script.
+    if argc != 1:
+      return hiNone
+    let p = processStateOf(hookCtx)
+    if p == nil or p.script == nil:
+      return hiNone
+    let id = asInt32(callee)
+    if id < 0 or id >= p.script.hostProcs.len:
+      return hiNone
+    case p.script.hostProcs[int(id)].name
+    of "__native_sysMathFloor": return hiFloorDouble
+    of "__native_sysMathCeil": return hiCeilDouble
+    of "__native_sysMathAbs": return hiAbsDouble
+    of "__native_sysMathSqrt": return hiSqrtDouble
+    else: return hiNone
   if not isStringCellValue(callee):
     return hiNone
   if argc == 2:
@@ -117,6 +195,10 @@ proc jsResolveHostIntrinsic(hookCtx: pointer, rt: Runtime, callee: Value,
   if argc != 1:
     return hiNone
   case stringBytes(rt, callee)
+  of "sysMathFloor", "__native_sysMathFloor": result = hiFloorDouble
+  of "sysMathCeil", "__native_sysMathCeil": result = hiCeilDouble
+  of "sysMathAbs", "__native_sysMathAbs": result = hiAbsDouble
+  of "sysMathSqrt", "__native_sysMathSqrt": result = hiSqrtDouble
   else: result = hiNone
 
 proc regexpPropValue(rt: Runtime, v: Value,
@@ -194,7 +276,7 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
     if status == runUncaughtThrow:
       outValue[] = res
       return hostCallThrow
-    if status notin {runDone, runReturn, runSuspended}:
+    if not isRunOkOrSuspended(status):
       return throwJsError(rt, outValue, "Error",
         "constructor invocation failed")
     if isCell(res) and kindOfCell(res) in {cellObject, cellArray,
@@ -219,7 +301,7 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
         # Plain constructor: walk the LHS shape-prototype chain for
         # the RHS's `.prototype` object.
         let proto = fnPrototype(p, rt, args[1], false)
-        var result = false
+        var found = false
         if not isEmpty(proto) and not isUndefined(proto):
           var cur = args[0]
           for step in 0 ..< 10000:
@@ -230,10 +312,10 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
             if isEmpty(parent) or isUndefined(parent):
               break
             if bitsOf(parent) == bitsOf(proto):
-              result = true
+              found = true
               break
             cur = parent
-        outValue[] = boolValue(result)
+        outValue[] = boolValue(found)
         return 1
       if isStringCellValue(args[1]):
         let ctorName = jsDisplayString(rt, args[1])
@@ -270,9 +352,26 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
           return 1
     return 0
   of "jsGetMethod":
-    if argc < 2 or args == nil or not isCell(args[0]):
+    if argc < 2 or args == nil:
       return 0
     let keyName = jsDisplayString(rt, args[1])
+    if isNumber(args[0]) or isBool(args[0]):
+      # Primitive prototype fallback (Number/Boolean members):
+      # bound builtin methods, undefined for anything else.
+      let implName = if isNumber(args[0]):
+          libsystem.protoImplFor(args[0], keyName)
+        elif keyName == "toString": "toStr"
+        else: ""
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), rt, args[0], implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
+    if not isCell(args[0]):
+      return 0
     if kindOfCell(args[0]) == cellObject:
       let key = if keyName.len == 0:
         internKeyZ(rt, "".cstring)
@@ -553,6 +652,16 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
   of opEq:
     outValue[] = boolValue(jsStrictEqValue(slot(instr.a), slot(instr.b)))
     return 1
+  of opGetLength:
+    let base = slot(instr.a)
+    if isCell(base) and kindOfCell(base) == cellFunction:
+      let p = processStateOf(hookCtx)
+      if p != nil:
+        let (found, v) = fnPropGet(p, base, "length")
+        if found:
+          outValue[] = v
+          return 1
+    return 0
   of opGetIndex:
     let base = slot(instr.a)
     let index = slot(instr.b)
@@ -821,6 +930,22 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       else:
         outValue[] = undefinedValue()
       return 1
+    if isNumber(base) or isBool(base):
+      # Primitive prototype fallback (mirrors jsGetMethod): bound
+      # builtin methods for number/bool receivers.
+      let keyName = keyString(runtime, instr.key)
+      let implName = if isNumber(base):
+          libsystem.protoImplFor(base, keyName)
+        elif keyName == "toString": "toStr"
+        else: ""
+      if implName.len > 0:
+        let bound = libsystem.makeBoundMethod(
+          processStateOf(hookCtx), runtime, base, implName)
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+      outValue[] = undefinedValue()
+      return 1
     return 0
   of opSetIndex:
     let base = slot(instr.a)
@@ -969,19 +1094,20 @@ proc jsFormatThrown(rt: Runtime, v: Value): string =
       return jsDisplayString(rt, m.value)
   jsDisplayString(rt, v)
 
-proc runJsVanjit*(code: string, allowExprResult: bool = true,
-    sourceURL = "<vanjit>", baseDir = "",
-    compat = false,
+proc runJsVanCode*(code: string, allowExprResult: bool = true,
+    sourceURL = "<vancode>", baseDir = "",
+    compat = false, stdHome = "",
     argv: seq[string] = @[]): tuple[output: string, status: int32,
-      uncaught: string, exitCode: int] =
-  ## Parse, compile, load, and run a JS subset program through the vanjit
+      uncaught: string, exitCode: int, loopCreated: bool] =
+  ## Parse, compile, load, and run a JS subset program through the vancode
   ## native library with native CommonJS module support. Returns the
   ## display string of the completion value on return/done when
   ## `allowExprResult` is true, and the formatted thrown value when the
   ## program ends with an uncaught throw.
   let res = jsModules.runJsModuleProgram(code, sourceURL, baseDir,
-    allowExprResult, compat, "", jsDisplayString, jsFormatThrown,
+    allowExprResult, compat, stdHome, jsDisplayString, jsFormatThrown,
     jsExtensionHook, jsHostCallHook, jsResolveHostCall,
     cast[pointer](jsResolveHostIntrinsic), argv,
-    jsAsyncMint, jsAsyncSettle, jsAsyncSuspended)
-  (res.output, res.status, res.uncaught, res.exitCode)
+    jsAsyncMint, jsAsyncSettle, jsAsyncSuspended,
+    resolve2 = jsResolveHostCall2)
+  (res.output, res.status, res.uncaught, res.exitCode, res.loopCreated)

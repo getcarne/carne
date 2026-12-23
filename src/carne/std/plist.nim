@@ -1,44 +1,87 @@
-# Carne std/plist: Apple property-list parsing via openparser.
-#
-#   const plist = require("std/plist");
-#   plist.parse(data)      -> value (XML plists; binary plists arrive
-#                             through std/os readFile passthrough)
-#   plist.stringify(value) -> string (XML plist)
+# Native std/plist provider for the vancode JS engine.
 
 import std/json
-
-import javascriptcore
+import std/tables
 
 import pkg/openparser/plist
 
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import ../bridge
 
-## Builds the std/plist namespace object.
-init proc(module: Module) =
+proc jsonToHost(n: JsonNode): HostValue =
+  case n.kind
+  of JNull:
+    hvNull()
+  of JBool:
+    hvBool(n.getBool())
+  of JInt:
+    hvInt(int64(n.getInt()))
+  of JFloat:
+    hvFloat(n.getFloat())
+  of JString:
+    hvString(n.getStr())
+  of JArray:
+    var xs: seq[HostValue] = @[]
+    for item in n:
+      xs.add(jsonToHost(item))
+    hvArray(xs)
+  of JObject:
+    var obj = initOrderedTable[string, HostValue]()
+    for k, v in n.pairs:
+      obj[k] = jsonToHost(v)
+    hvObject(obj)
+
+proc skipped(v: HostValue): bool =
+  v.kind in {hvUndefined, hvOther}
+
+proc hostToJson(v: HostValue, depth: int): JsonNode =
+  if depth > maxHostValueDepth:
+    raise newException(CatchableError,
+      "value is too deeply nested or circular")
+  case v.kind
+  of hvUndefined, hvBytes, hvOther:
+    raise newException(CatchableError, "value is not JSON-serializable")
+  of hvNull:
+    result = newJNull()
+  of hvBool:
+    result = %v.boolVal
+  of hvInt:
+    result = %v.intVal
+  of hvFloat:
+    result = %v.floatVal
+  of hvString:
+    result = %v.strVal
+  of hvArray:
+    result = newJArray()
+    for item in v.arrVal:
+      if skipped(item):
+        result.add(newJNull())
+      else:
+        result.add(hostToJson(item, depth + 1))
+  of hvObject:
+    result = newJObject()
+    for k, item in v.objVal.pairs:
+      if skipped(item):
+        continue
+      result[k] = hostToJson(item, depth + 1)
+
+init proc(module: bridge.Module) =
   exportObject:
 
     module.registerFn parse(text: string):
-      ## plist.parse(data) -> value (XML or binary plist)
+      ## plist.parse(text) -> object
       try:
-        let j = jsonNodeToJS(ctx, parsePlist(text))
-        if j == nil:
-          throwError(ctx, "parse: could not convert result to JS",
-            exception)
-          return nil
-        j
+        toJS(ctx, jsonToHost(parsePlist(text)))
       except CatchableError as e:
-        throwError(ctx, "parse: " & e.msg, exception)
-        nil
+        return throwError(ctx, "parse: " & e.msg, exception)
 
-    module.registerFn stringify(value: JSValueRef):
-      ## plist.stringify(value) -> string (XML plist)
-      var err = ""
-      let node = jsToJsonNode(ctx, value, err)
-      if node == nil:
-        throwError(ctx, "stringify: " & err, exception)
-        return nil
+    module.registerFn stringify(value: HostValue):
+      ## plist.stringify(value) -> string
       try:
-        toJS(ctx, toXmlPlist(node))
+        toJS(ctx, toXmlPlist(hostToJson(value, 0)))
       except CatchableError as e:
-        throwError(ctx, "stringify: " & e.msg, exception)
-        nil
+        return throwError(ctx, "stringify: " & e.msg, exception)

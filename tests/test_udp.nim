@@ -1,10 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/udp
 
-registerStd("std/udp", udp.install)
 
 test "udp bind echo roundtrip":
   check runCode(

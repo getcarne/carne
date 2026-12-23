@@ -1,18 +1,7 @@
 import unittest, strutils
 
 import carne
-import carne/modules
-import carne/std/qr
-import carne/std/path
-import carne/std/sql
-import carne/std/uuid
-import carne/std/mimetype
 
-registerStd("std/qr", qr.install)
-registerStd("std/path", path.install)
-registerStd("std/sql", sql.install)
-registerStd("std/uuid", uuid.install)
-registerStd("std/mimetype", mimetype.install)
 
 proc probe(modName, call: string): string =
   ## "<ctor>|<message without JSDoc lines>" or "none" when nothing threw.

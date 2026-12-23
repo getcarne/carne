@@ -1,10 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/mimetype
 
-registerStd("std/mimetype", mimetype.install)
 
 test "lookup resolves with or without dot, any case":
   check runCode("require('std/mimetype').lookup('html')") == "text/html"

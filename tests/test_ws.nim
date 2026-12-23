@@ -1,10 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/ws
 
-registerStd("std/ws", ws.install)
 
 test "await connect echo roundtrip":
   check runCode(

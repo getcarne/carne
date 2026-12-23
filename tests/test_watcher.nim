@@ -3,14 +3,7 @@ import std/strutils
 import unittest
 
 import carne
-import carne/modules
-import carne/std/watcher
-import carne/std/os as carneos
-import carne/std/http as carnehttp
 
-registerStd("std/watcher", watcher.install)
-registerStd("std/os", carneos.install)
-registerStd("std/http", carnehttp.install)
 
 proc tmpPath(name: string): string =
   getTempDir() / ("carne-watcher-" & name & ".txt")

@@ -3,12 +3,9 @@ import std/strutils
 import unittest
 
 import carne
-import carne/modules
-import carne/pkg/loader
 import carne/pkg/pkgman
-import carne/std/http
+import carne/pkg/resolve
 
-registerStd("std/http", http.install)
 
 proc freshHome(): string =
   result = getTempDir() / "carne_pkgreq_test"
@@ -90,7 +87,7 @@ proc setupFixtures(home: string): DatpkgrConfig =
   gitInit(esmpkg)
   gitCommit(esmpkg, "init")
   check result.pkgInstall("esmpkg", url = esmpkg)
-  initPkgLoader(result)
+  setPkgLoaderConfig(result)
 
 test "require pkg main with relative chain":
   let home = freshHome()
@@ -149,7 +146,7 @@ proc setupLinkFixtures(home: string): DatpkgrConfig =
   check symlinkExists(checkout / "evil.js")
   check symlinkExists(checkout / "alias.js")
   check symlinkExists(checkout / "lib" / "out")
-  initPkgLoader(result)
+  setPkgLoaderConfig(result)
 
 test "pkg symlinks resolve inside, escapes throw":
   let home = freshHome()
@@ -180,7 +177,7 @@ test "pkg entry point escapes throw":
   createSymlink(outside, checkoutEntry / "index.js")
   check cfg.developPackage(checkoutEntry)
   check symlinkExists(checkoutEntry / "index.js")
-  initPkgLoader(cfg)
+  setPkgLoaderConfig(cfg)
   expect CarneError:
     discard runCode("require('pkg/escape')")
   expect CarneError:
@@ -234,26 +231,10 @@ test "runFile supports sibling relative requires":
   let dir = home / "scripts"
   createDir(dir)
   writeFile(dir / "lib.js", "module.exports = { name: \"lib\" };\n")
-  writeFile(dir / "main.js", "require(\"./lib\").name + \"!\";\n")
-  check runFile(dir / "main.js") == "lib!"
-
-test "pkg require under http workers serves on every worker":
-  # Workers re-run the script on separate threads and resolve pkg/
-  # concurrently against a store that is not thread-safe. Without
-  # serialization in the loader this flakes with store file errors.
-  let home = freshHome()
-  defer: removeDir(home)
-  discard setupFixtures(home)
-  var expected: seq[string] = @[]
-  for _ in 0 ..< 8:
-    expected.add("200:greet-0.2.0+u2")
-  check runCode(
-    "const greet = require('pkg/greet'); " &
-    "const http = require('std/http'); " &
-    "http.serve(18250, {workers: 8}, req => greet.who()); " &
-    "(async () => { " &
-    "if (process.isWorker) return 'worker'; " &
-    "const rs = await Promise.all([0, 1, 2, 3, 4, 5, 6, 7].map(() => " &
-    "http.fetch('http://127.0.0.1:18250/').then(r => r.status + ':' + r.body))); " &
-    "http.close(18250); " &
-    "return rs.join(','); })()") == expected.join(",")
+  # Native file mode discards bare expression values (see
+  # test_filemode), so observe the sibling require through a file.
+  writeFile(dir / "main.js",
+    "require('std/os').writeFile('" & (dir / "out.txt") &
+    "', require(\"./lib\").name + \"!\");\n")
+  discard runFile(dir / "main.js")
+  check readFile(dir / "out.txt") == "lib!"

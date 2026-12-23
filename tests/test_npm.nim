@@ -2,10 +2,9 @@ import std/[json, options, os, strutils, tables]
 import unittest
 
 import carne
-import carne/modules
-import carne/pkg/loader
 import carne/pkg/pkgman
 import carne/pkg/npm
+import carne/pkg/resolve
 
 proc freshHome(): string =
   result = getTempDir() / "carne_npm_test"
@@ -231,13 +230,17 @@ proc setupCompatFixtures(home: string): DatpkgrConfig =
     "module.exports = { tag: () => \"v1\" };\n")
   result.installFixture("barever", "2.0.0", "index.js",
     "module.exports = { tag: () => \"v2\" };\n")
-  initPkgLoader(result)
+  setPkgLoaderConfig(result)
+
+proc runCompat(code: string): string =
+  ## runCode with --compat bare-spec resolution (the native loader
+  ## takes compat per run, unlike the old compatNpm global).
+  runCodeEx(code, compat = true).output
 
 test "bare require without compat throws unknown module":
   let home = freshHome()
   defer: removeDir(home)
   discard setupCompatFixtures(home)
-  compatNpm = false
   expect CarneError:
     discard runCode("require('baredep')")
 
@@ -245,41 +248,32 @@ test "pkg require handles scoped names":
   let home = freshHome()
   defer: removeDir(home)
   discard setupCompatFixtures(home)
-  compatNpm = false
   check runCode("require('pkg/@compat/scope').tag()") == "scoped"
 
 test "compat resolves bare requires like pkg requires":
   let home = freshHome()
   defer: removeDir(home)
   discard setupCompatFixtures(home)
-  compatNpm = true
-  try:
-    check runCode("require('baredep').tag()") == "dep-1"
-    check runCode("require('baredep/extra').tag()") == "extra"
-    check runCode("require('@compat/scope').tag()") == "scoped"
-    check runCode("require('barever@1.0.0').tag()") == "v1"
-    check runCode("require('barever').tag()") == "v2"
-    # A package's own bare require (the is-odd/is-number shape).
-    check runCode("require('pkg/bareapp').who()") == "app+dep-1"
-    check runCode("require('bareapp').who()") == "app+dep-1"
-    # Both spellings share one instance.
-    check runCode("require('baredep') === require('pkg/baredep')") == "true"
-  finally:
-    compatNpm = false
+  check runCompat("require('baredep').tag()") == "dep-1"
+  check runCompat("require('baredep/extra').tag()") == "extra"
+  check runCompat("require('@compat/scope').tag()") == "scoped"
+  check runCompat("require('barever@1.0.0').tag()") == "v1"
+  check runCompat("require('barever').tag()") == "v2"
+  # A package's own bare require (the is-odd/is-number shape).
+  check runCompat("require('pkg/bareapp').who()") == "app+dep-1"
+  check runCompat("require('bareapp').who()") == "app+dep-1"
+  # Both spellings share one instance.
+  check runCompat("require('baredep') === require('pkg/baredep')") == "true"
 
 test "compat still rejects builtins unknown and escapes":
   let home = freshHome()
   defer: removeDir(home)
   discard setupCompatFixtures(home)
-  compatNpm = true
-  try:
-    expect CarneError:
-      discard runCode("require('node:fs')")
-    expect CarneError:
-      discard runCode("require('nope-not-installed')")
-    expect CarneError:
-      discard runCode("require('https://example.com/x.js')")
-    expect CarneError:
-      discard runCode("require('baredep/../evil')")
-  finally:
-    compatNpm = false
+  expect CarneError:
+    discard runCompat("require('node:fs')")
+  expect CarneError:
+    discard runCompat("require('nope-not-installed')")
+  expect CarneError:
+    discard runCompat("require('https://example.com/x.js')")
+  expect CarneError:
+    discard runCompat("require('baredep/../evil')")

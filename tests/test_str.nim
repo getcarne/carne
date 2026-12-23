@@ -3,15 +3,14 @@ import std/strutils
 import unittest
 
 import carne
-import carne/modules
-import carne/pkg/stdsync
+import carne/pkg/stdstore
 
 let stdHome = getTempDir() / "carne_std_str"
 removeDir(stdHome)
 createDir(stdJsStore(stdHome))
 copyFile(currentSourcePath.parentDir() / ".." / "src" / "carne" /
   "std" / "js" / "str.js", stdJsStore(stdHome) / "str.js")
-initStdDispatcher(stdHome)
+setStdHome(stdHome)
 
 test "indexOf basics and JS parity":
   check runCode("require('std/str').indexOf('hello world', 'world')") == "6"

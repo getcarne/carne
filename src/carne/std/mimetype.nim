@@ -1,28 +1,16 @@
-# Carne std/mimetype: MIME type lookup via mimedb.
+# Native std/mimetype provider for the vancode JS engine.
 #
-#   const mimetype = require("std/mimetype");
-#   mimetype.lookup("html")       -> "text/html"
-#   mimetype.lookup(".PNG")       -> "image/png"
-#   mimetype.lookup("nope")       -> null
-#   mimetype.info("text/html")
-#     -> {source: "iana", extensions: ["html", "htm", "shtml"],
-#         compressible: true}
-#   mimetype.info("nope/x")       -> null
-#   mimetype.isExtension("html")  -> true
-#   mimetype.has("text/html")     -> true
-#   mimetype.charset("application/json") -> "UTF-8"
-#   mimetype.charset("image/png") -> null
-#
-# Extensions accept a leading dot and any case; MIME types match
-# exactly (lowercase). `charset` reflects the bundled mimedb
-# snapshot: only the 41 types carrying a default charset answer,
-# everything else is null.
+# Pure lookup over pkg/mimedb plus vancode value bindings. No JavaScriptCore
+# types are used.
 
-import std/options
-
-import javascriptcore
+import std/[options, tables]
 
 import pkg/mimedb
+
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 
 import ../bridge
 
@@ -70,9 +58,21 @@ const mimeCharsets = [
   ("text/vtt", "UTF-8"),
 ]
 
+# Memoized query results: the mime database is immutable once loaded
+# (lazy init wins on first query), and server workloads repeat the
+# same extensions/types constantly. Caches hold Nim strings only, so
+# they stay valid across runs; cleared wholesale at the cap.
+var mimeLookupCache = initTable[string, string]()
+var mimeCharsetCache = initTable[string, string]() # "" caches a miss
+var mimeHasCache = initTable[string, bool]()
+var mimeExtCache = initTable[string, bool]()
+
+proc cachePut[T](t: var Table[string, T], k: string, v: T) =
+  if t.len >= 8192:
+    t.clear()
+  t[k] = v
+
 proc mimeCharset(mimeType: string): Option[string] =
-  ## Bundled snapshot of mimedb defaults (exact lowercase match).
-  ## Returns none when the type is unknown or carries no charset.
   if not hasMimeType(mimeType):
     return none(string)
   for (name, cs) in mimeCharsets:
@@ -80,60 +80,74 @@ proc mimeCharset(mimeType: string): Option[string] =
       return some(cs)
   none(string)
 
-## Builds the std/mimetype namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
     module.registerFn lookup(ext: string):
-      ## mimetype.lookup(ext) -> MIME type string or null
+      ## mimetype.lookup(ext) -> string | null
+      let hit = mimeLookupCache.getOrDefault(ext)
+      if hit.len > 0:
+        return latinStringValue(ctx, hit)
       let t = getMimeType(ext)
       if t.isSome:
-        toJS(ctx, t.get())
+        cachePut(mimeLookupCache, ext, t.get())
+        latinStringValue(ctx, t.get())
       else:
-        JSValueMakeNull(ctx)
+        nullValue()
 
     module.registerFn info(mimeType: string):
-      ## mimetype.info(type) -> {source, extensions, compressible} or null
+      ## mimetype.info(mimeType) -> object | null
       let i = getMimeInfo(mimeType)
-      if i.isSome:
-        let info = i.get()
-        let opt = some(info)
-        let obj = newObject(ctx)
-        if not setPropChecked(ctx, obj, "source",
-            toJS(ctx, $opt.getSource()), "info", exception):
-          return nil
-        if not setPropChecked(ctx, obj, "compressible",
-            toJS(ctx, opt.isCompressible()), "info", exception):
-          return nil
-        var vals: seq[JSValueRef] = @[]
-        let known = opt.getExtensions()
-        if known.isSome:
-          for e in known.get():
-            vals.add(toJS(ctx, e))
-        let exts = makeJSArray(ctx, vals)
-        if exts == nil:
-          throwError(ctx, "info: could not convert result to JS",
-            exception)
-          return nil
-        if not setPropChecked(ctx, obj, "extensions", exts, "info",
-            exception):
-          return nil
-        obj
-      else:
-        JSValueMakeNull(ctx)
+      if i.isNone:
+        return nullValue()
+      let info = i.get()
+      let opt = some(info)
+      let obj = newObjectValue(ctx)
+      discard pushRoot(ctx, obj)
+      setStringProp(ctx, obj, "source", $opt.getSource())
+      setBoolProp(ctx, obj, "compressible", opt.isCompressible())
+      var exts: seq[string] = @[]
+      let known = opt.getExtensions()
+      if known.isSome:
+        for e in known.get():
+          exts.add(e)
+      let arr = newArrayValue(ctx, exts.len)
+      discard pushRoot(ctx, arr)
+      for e in exts:
+        let ev = hostStringValue(ctx, e)
+        discard pushRoot(ctx, ev)
+        arrayPush(arr, ev)
+        discard popRoot(ctx)
+      setProp(ctx, obj, "extensions", arr)
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      obj
 
     module.registerFn isExtension(ext: string):
       ## mimetype.isExtension(ext) -> bool
-      toJS(ctx, isExtension(ext))
+      if mimeExtCache.hasKey(ext):
+        return boolValue(mimeExtCache[ext])
+      let r = isExtension(ext)
+      cachePut(mimeExtCache, ext, r)
+      boolValue(r)
 
     module.registerFn has(mimeType: string):
-      ## mimetype.has(type) -> bool
-      toJS(ctx, hasMimeType(mimeType))
+      ## mimetype.has(mimeType) -> bool
+      if mimeHasCache.hasKey(mimeType):
+        return boolValue(mimeHasCache[mimeType])
+      let r = hasMimeType(mimeType)
+      cachePut(mimeHasCache, mimeType, r)
+      boolValue(r)
 
     module.registerFn charset(mimeType: string):
-      ## mimetype.charset(type) -> default charset string or null
+      ## mimetype.charset(mimeType) -> string | null
+      if mimeCharsetCache.hasKey(mimeType):
+        let hit = mimeCharsetCache[mimeType]
+        return if hit.len > 0: latinStringValue(ctx, hit) else: nullValue()
       let cs = mimeCharset(mimeType)
       if cs.isSome:
-        toJS(ctx, cs.get())
+        cachePut(mimeCharsetCache, mimeType, cs.get())
+        latinStringValue(ctx, cs.get())
       else:
-        JSValueMakeNull(ctx)
+        cachePut(mimeCharsetCache, mimeType, "")
+        nullValue()

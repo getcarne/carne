@@ -1,4 +1,4 @@
-# Promise machinery for the vanjit JS engine.
+# Promise machinery for the vancode JS engine.
 #
 # JS-visible promises are plain objects built by a small internal
 # factory module (compiled lazily by the loader); all state lives in
@@ -13,16 +13,16 @@
 # loader-installed `ProcessState.resumer` (backend `resumeSuspended`),
 # delivering the value or unwinding the rejection into its handler
 # stack. Async-function promises are minted and settled by the
-# backend async hooks (see vanjit_adapter), which land here.
+# backend async hooks (see vancode_adapter), which land here.
 
 import std/tables
 
 import powpow/loop
 
-import vanjit/abi/value
-import vanjit/abi/instr
-import vanjit/frontend/symbols
-import vanjit/ffi/client
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 
 import ./hostapi
 
@@ -181,7 +181,7 @@ proc invokeThenable(p: ProcessState, rt: Runtime, targetId: int,
   discard popRoot(rt)
   if status == runUncaughtThrow:
     settleById(p, rt, targetId, true, res)
-  elif status notin {runDone, runReturn, runSuspended}:
+  elif not isRunOkOrSuspended(status):
     noteInfra(p, status)
     settleById(p, rt, targetId, true,
       makeError(rt, "Error", "promise: thenable invocation failed"))
@@ -264,7 +264,7 @@ proc doResume(p: ProcessState, rt: Runtime,
       if key notin p.suspendedTasks:
         p.suspendedTasks[key] = SuspendedTask(
           promiseId: reaction.asyncPromiseId, promise: task.promise)
-    elif status notin {runDone, runReturn, runUncaughtThrow}:
+    elif not isRunOkOrThrow(status):
       noteInfra(p, status)
     discard res
   else:
@@ -273,8 +273,8 @@ proc doResume(p: ProcessState, rt: Runtime,
       if state == psRejected: 1'i32 else: 0'i32, value)
     if status == runSuspended:
       recordThrown(p, makeError(rt, "Error",
-        "vanjit: await outside async function"))
-    elif status notin {runDone, runReturn, runUncaughtThrow}:
+        "vancode: await outside async function"))
+    elif not isRunOkOrThrow(status):
       noteInfra(p, status)
     discard res
 
@@ -298,7 +298,7 @@ proc execReaction(p: ProcessState, sourceId: int,
     discard popRoot(rt)
     if status == runUncaughtThrow:
       settleById(p, rt, reaction.derivedId, true, res)
-    elif status in {runDone, runReturn, runSuspended}:
+    elif isRunOkOrSuspended(status):
       adoptInto(p, rt, reaction.derivedId, res)
     else:
       noteInfra(p, status)
@@ -449,7 +449,7 @@ proc registerSuspendedTask*(p: ProcessState, rt: Runtime,
       promise: emptyValue())
     if rt != nil:
       recordThrown(p, makeError(rt, "Error",
-        "vanjit: await outside async function"))
+        "vancode: await outside async function"))
     return
   let (id, _) = p.entryByValue(promise)
   p.suspendedTasks[handle] = SuspendedTask(promiseId: id,
@@ -524,7 +524,7 @@ proc promiseNew*(p: ProcessState, rt: Runtime,
   discard popRoot(rt)
   if status == runUncaughtThrow:
     settleById(p, rt, id, true, res)
-  elif status notin {runDone, runReturn, runSuspended}:
+  elif not isRunOkOrSuspended(status):
     noteInfra(p, status)
     settleById(p, rt, id, true,
       makeError(rt, "Error", "Promise executor failed"))

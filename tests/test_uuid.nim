@@ -1,10 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/uuid
 
-registerStd("std/uuid", uuid.install)
 
 test "uuid4 destructures and yields a v4 rfc4122 string":
   check runCode(

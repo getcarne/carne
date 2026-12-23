@@ -2,11 +2,8 @@ import std/[os, osproc, strutils, sequtils, sets]
 import unittest
 
 import carne
-import carne/modules
 import carne/runtime
-import carne/std/path
 
-registerStd("std/path", path.install)
 
 test "pure-sync scripts never create an event loop":
   discard runCode("1 + 1")
@@ -23,7 +20,7 @@ test "timers create the loop lazily":
 test "require cache returns one instance per run, fresh per run":
   check runCode("require('std/path') === require('std/path')") == "true"
   check runCode(
-    "globalThis.__m = require('std/path'); String(__m === require('std/path'))"
+    "globalThis.__m = require('std/path'); String(globalThis.__m === require('std/path'))"
   ) == "true"
   # a new run does not see the previous run's globals
   check runCode("typeof globalThis.__m") == "undefined"
@@ -98,7 +95,7 @@ test "bare usage hides flags, --help expands them":
       check bare.contains("run <script.js> [args]")
       check bare.contains("pkg install <spec>")
       check bare.contains("gen bundle <entry>")
-      check not bare.contains("--vanjit")
+      check not bare.contains("--vancode")
       check not bare.contains("--stack-trace")
       check not bare.contains("--release")
       check not bare.contains("--url:<url>")
@@ -108,7 +105,7 @@ test "bare usage hides flags, --help expands them":
       check not bare.contains("--level:<level>")
       check not bare.contains("--isatty:<true|false>")
       check not bare.contains("--compat")
-      check full.contains("--vanjit")
+      check full.contains("--vancode")
       check full.contains("--url:<url>")
       check full.contains("--format:<json|html|all>")
       check full.contains("--isatty:<true|false>")

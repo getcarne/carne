@@ -4,14 +4,9 @@ from std/strutils import repeat
 import unittest
 
 import carne
-import carne/modules
-import carne/std/archive as stdarchive
-import carne/std/os as stdos
 ## Both std/os (above) and carne/std/os bind the name `os`: never
 ## qualify with bare `os` in this file, use the aliases unqualified.
 
-registerStd("std/archive", stdarchive.install)
-registerStd("std/os", stdos.install)
 
 proc tmpPath(name: string): string =
   getTempDir() / ("carne_archive_" & name)

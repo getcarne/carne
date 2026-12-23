@@ -2,15 +2,14 @@ import std/os
 import unittest
 
 import carne
-import carne/modules
-import carne/pkg/stdsync
+import carne/pkg/stdstore
 
 let stdHome = getTempDir() / "carne_std_bson"
 removeDir(stdHome)
 createDir(stdJsStore(stdHome))
 copyFile(currentSourcePath.parentDir() / ".." / "src" / "carne" /
   "std" / "js" / "bson.js", stdJsStore(stdHome) / "bson.js")
-initStdDispatcher(stdHome)
+setStdHome(stdHome)
 
 test "bson stringify/parse roundtrip":
   check runCode(

@@ -1,8 +1,8 @@
-# Native std-module binding helpers for the vanjit JS engine.
+# Native std-module binding helpers for the vancode JS engine.
 #
 # This layer is deliberately free of JavaScriptCore types. Native std
-# providers register host procs on a vanjit module and return a small JS
-# wrapper that exposes them as CommonJS exports. Values are vanjit ABI
+# providers register host procs on a vancode module and return a small JS
+# wrapper that exposes them as CommonJS exports. Values are vancode ABI
 # values; helpers below cover the sync object/array/string surface needed
 # by the first migrated modules.
 
@@ -10,11 +10,11 @@ import std/[math, monotimes, strutils, tables, times, unicode]
 
 import powpow/loop
 
-import vanjit/abi/value
-import vanjit/abi/types
-import vanjit/abi/instr
-import vanjit/frontend/symbols
-import vanjit/ffi/client
+import vancode/abi/value
+import vancode/abi/types
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 import pkg/openparser/json as ojson
 
 type
@@ -86,16 +86,41 @@ type
       ## for a suspend without a minted promise).
     promise*: Value
 
+  HostFastBox* = ref object
+    ## Boxes a registered host-proc closure for ctx-carrying fast
+    ## entries (stable address for backend inline caches).
+    impl*: HostProcImpl
+
+  HostCellBox* = ref object
+    ## Boxes a bridge host proc for a direct host-function cell on a
+    ## provider exports object (stable address for the run).
+    impl*: HostProcImpl
+    fname*: string
+    minA*: int
+    maxA*: int
+
   ProcessState* = ref object
     ## Per-run process state shared by the JS adapter (`process.*`) and
     ## native std providers (`std/env`, `std/os`).
+    script*: Script
+      ## The run's frontend script (set by the loader; the intrinsic
+      ## classifier resolves host ids to registered proc names here).
+    hostFastBoxes*: Table[int32, HostFastBox]
+      ## Host-id → boxed closure for ctx-carrying fast entries.
+    providerArity*: Table[string, tuple[minA: int, maxA: int]]
+      ## Bridge arity metadata per provider export (key moduleId/fname),
+      ## recorded at registration for direct-cell patching.
+    providerCellBoxes*: seq[HostCellBox]
+      ## Roots direct-cell boxes for the run.
+    sysPatched*: bool
+      ## Guards the one-time builtin-singleton direct-cell patch.
     argv*: seq[string]
     exitCode*: int
     exitRequested*: bool
     timers*: seq[JsTimer]
     nextTimerId*: int
     timerRoot*: Value
-      ## Rooted vanjit array holding [fn, args] entry arrays (one per
+      ## Rooted vancode array holding [fn, args] entry arrays (one per
       ## scheduled timer, kept for the run's lifetime).
     loop*: Loop
       ## Powpow event loop, created lazily on first timer schedule.
@@ -230,6 +255,33 @@ proc asString*(rt: Runtime, v: Value): string =
   else:
     ""
 
+proc latinStringCopy*(rt: Runtime, v: Value): string =
+  ## ASCII fast path for `asString`: exact-size byte copy when every
+  ## code unit is ASCII, full decode otherwise (identical semantics).
+  if not isStringValue(v):
+    return ""
+  let flat = flattenString(rt, v)
+  let n = stringLength(flat)
+  result = newString(n)
+  if n == 0:
+    return
+  let dst = cast[ptr UncheckedArray[char]](addr result[0])
+  for i in 0 ..< n:
+    let u = stringUnitAt(flat, i)
+    if u < 0 or u >= 128:
+      return asString(rt, v)
+    dst[i] = char(u)
+
+proc latinStringValue*(rt: Runtime, s: string): Value =
+  ## ASCII fast path for `hostStringValue`: direct byte-string cell
+  ## when every byte is ASCII, full encode otherwise.
+  if s.len == 0:
+    return newStringValue(rt, nil, 0)
+  for c in s:
+    if ord(c) >= 128:
+      return hostStringValue(rt, s)
+  newStringValue(rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
 type
   HostValueKind* = enum
     hvUndefined
@@ -245,7 +297,7 @@ type
     hvOther
 
   HostValue* = object
-    ## JSC-free snapshot of a vanjit value, used by native std providers.
+    ## JSC-free snapshot of a vancode value, used by native std providers.
     case kind*: HostValueKind
     of hvBool:
       boolVal*: bool
@@ -292,7 +344,7 @@ proc hostTypeName*(v: HostValue): string =
 
 proc toHostValue*(rt: Runtime, v: Value,
     depth = 0): HostValue =
-  ## Snapshot a vanjit value into plain Nim data. Raises CatchableError on
+  ## Snapshot a vancode value into plain Nim data. Raises CatchableError on
   ## excessive depth/size. Functions and other exotic cells become hvOther.
   if depth > maxHostValueDepth:
     raise newException(CatchableError,
@@ -339,7 +391,7 @@ proc toHostValue*(rt: Runtime, v: Value,
   HostValue(kind: hvOther)
 
 proc fromHostValue*(rt: Runtime, hv: HostValue): Value =
-  ## Materialize plain Nim data as vanjit values. Intermediate containers
+  ## Materialize plain Nim data as vancode values. Intermediate containers
   ## are rooted while children allocate.
   case hv.kind
   of hvUndefined:
@@ -731,9 +783,9 @@ proc jsAddValues*(rt: Runtime, a, b: Value): Value =
     return stringConcat(rt, a, b)
   if isStringCellValue(a) or isStringCellValue(b) or aIsObj or bIsObj:
     let left = jsToStringValue(rt, a)
-    let leftRoot = pushRoot(rt, left)
+    discard pushRoot(rt, left)
     let right = jsToStringValue(rt, b)
-    let rightRoot = pushRoot(rt, right)
+    discard pushRoot(rt, right)
     result = stringConcat(rt, left, right)
     discard popRoot(rt)
     discard popRoot(rt)
@@ -779,12 +831,18 @@ proc makeJsErrorValue*(rt: Runtime, name, msg: string): Value =
   discard pushRoot(rt, nameVal)
   let msgVal = hostStringValue(rt, msg)
   discard pushRoot(rt, msgVal)
-  let obj = newObjectValue(rt)
-  discard pushRoot(rt, obj)
+  let ctorObj = newObjectValue(rt)
+  discard pushRoot(rt, ctorObj)
   let nameKey = internKeyZ(rt, "name".cstring)
   let msgKey = internKeyZ(rt, "message".cstring)
+  let ctorKey = internKeyZ(rt, "constructor".cstring)
+  discard objectAddProperty(rt, ctorObj, nameKey, nameVal)
+  let obj = newObjectValue(rt)
+  discard pushRoot(rt, obj)
   discard objectAddProperty(rt, obj, nameKey, nameVal)
   discard objectAddProperty(rt, obj, msgKey, msgVal)
+  discard objectAddProperty(rt, obj, ctorKey, ctorObj)
+  discard popRoot(rt)
   discard popRoot(rt)
   discard popRoot(rt)
   discard popRoot(rt)
@@ -1015,20 +1073,7 @@ proc findInString*(hay, needle: string, start: int, backwards: bool): int =
   -1
 
 proc makeError*(rt: Runtime, name, msg: string): Value =
-  let nameKey = internKeyZ(rt, "name".cstring)
-  let msgKey = internKeyZ(rt, "message".cstring)
-  let nameVal = hostStringValue(rt, name)
-  discard pushRoot(rt, nameVal)
-  let msgVal = hostStringValue(rt, msg)
-  discard pushRoot(rt, msgVal)
-  let obj = newObjectValue(rt)
-  discard pushRoot(rt, obj)
-  discard objectAddProperty(rt, obj, nameKey, nameVal)
-  discard objectAddProperty(rt, obj, msgKey, msgVal)
-  discard popRoot(rt)
-  discard popRoot(rt)
-  discard popRoot(rt)
-  obj
+  makeJsErrorValue(rt, name, msg)
 
 proc rootAsyncValue*(p: ProcessState, rt: Runtime, v: Value)
 
@@ -1209,7 +1254,7 @@ proc fireJsCallback*(p: ProcessState, fn: Value, args: seq[Value],
     if not p.hasAsyncThrown and not p.hasTimerThrown:
       p.hasAsyncThrown = true
       p.firstAsyncThrown = res
-  elif status notin {runDone, runReturn, runSuspended}:
+  elif not isRunOkOrSuspended(status):
     if p.timerRunError == 0:
       p.timerRunError = status
     if p.loop != nil:
@@ -1230,22 +1275,55 @@ proc callJsFunctionOrThrow*(rt: Runtime, fn: Value,
   ## `callJsFunction` that raises `HostThrow` on an uncaught JS
   ## throw (adapter converts to a JS throw) and CatchableError on
   ## other run failures (adapter converts to Error).
-  let (result, status) = callJsFunction(rt, fn, args, thisValue)
+  let (res, status) = callJsFunction(rt, fn, args, thisValue)
   if status == runUncaughtThrow:
     let e = new(HostThrow)
-    e.value = result
+    e.value = res
     raise e
   if status == runSuspended:
-    # Async JS callback: result is its (pending) promise; the parked
+    # Async JS callback: res is its (pending) promise; the parked
     # root was registered with the run's suspended-task table.
-    return result
-  if status notin {runDone, runReturn}:
+    return res
+  if not isRunOk(status):
     raise newException(CatchableError,
       "callJsFunction: run status " & $status)
-  result
+  res
 
 proc addNativeProc*(ctx: NativeStdContext, name: string,
     params: seq[TempParamDef], impl: HostProcImpl): Sym {.discardable.} =
   ## Register a host proc on the native std module. The wrapper JS source
   ## calls it by `name`; codegen emits a direct host call.
   ctx.script.addProc(ctx.module, name, params, ttyAny, impl)
+
+proc recordProviderArity*(ctx: NativeStdContext, fname: string,
+    minA, maxA: int) =
+  ## Record a bridge member's arity range (keyed moduleId/fname) so
+  ## the loader can patch provider exports with direct host cells
+  ## that enforce the same arity errors as the JS wrappers.
+  if ctx.process == nil or ctx.module == nil:
+    return
+  ctx.process.providerArity[$ctx.module.id & "/" & fname] = (minA, maxA)
+
+proc hostCellCall*(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Direct host-cell entry for a bridge provider function: enforces
+  ## the wrapper's arity errors verbatim, then calls the impl.
+  discard thisValue
+  if ctx == nil or outValue == nil:
+    return hostCallUnhandled
+  let boxed = cast[HostCellBox](ctx)
+  if boxed == nil or boxed.impl == nil:
+    return hostCallUnhandled
+  let n = int(argc)
+  if n < boxed.minA or n > boxed.maxA:
+    let expected = if boxed.minA == boxed.maxA: $boxed.minA
+      else: $boxed.minA & "-" & $boxed.maxA
+    let msg = if n < boxed.minA:
+      boxed.fname & ": expected " & expected & " argument(s), got " & $n
+    else:
+      boxed.fname & ": expected " & expected &
+        " argument(s), got more than " & $boxed.maxA
+    outValue[] = makeJsErrorValue(rt, "TypeError", msg)
+    return hostCallThrow
+  boxed.impl(cast[pointer](rt), args, argc, outValue)

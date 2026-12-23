@@ -22,16 +22,16 @@
 # identity shape as user-class metadata; `libsystem.loadLibrary`
 # validates it on every native run.
 
-# NOTE: `vanjit_wires` stays the first import (extension-before-import,
-# like every module that pulls the vanjit AST): `extendEnum NodeKind`
-# has to run before `vanjit/ast` is analyzed.
-import ./vanjit_wires
+# NOTE: `vancode_wires` stays the first import (extension-before-import,
+# like every module that pulls the vancode AST): `extendEnum NodeKind`
+# has to run before `vancode/ast` is analyzed.
+import ./vancode_wires
 import std/strutils
 
 type
   JsHostTy* = enum
     ## Declared host return type recorded in the builtin tables. This
-    ## replaces the old VanCode `TypeKind` dependency: the vanjit
+    ## replaces the old VanCode `TypeKind` dependency: the vancode
     ## backend is dynamically typed, so the table carries the fact
     ## without an old-VM symbol system.
     ttyAny, ttyInt, ttyFloat, ttyBool, ttyString, ttyArray, ttyJson
@@ -190,7 +190,16 @@ const
       ret: retUnknown),
     (jsName: "search", impl: "strSearch", params: @["s", "w"], retTy: ttyInt, arity: 2, kind: dkPlain,
       ret: retUnknown),
-    (jsName: "toString", impl: "toStr", params: @["v"], retTy: ttyString, arity: 1, kind: dkPlain,
+    (jsName: "toString", impl: "toStr", params: @["v", "r"], retTy: ttyString, arity: 2, kind: dkPlain,
+      ret: retString),
+  ]
+
+  JsNumberMembers*: seq[JsMember] = @[
+    # `toString` shares the string row impl (runtime dispatch on the
+    # receiver: strings ignore the radix, numbers honor it).
+    (jsName: "toString", impl: "toStr", params: @["v", "r"], retTy: ttyString, arity: 2, kind: dkPlain,
+      ret: retString),
+    (jsName: "toFixed", impl: "numToFixed", params: @["v", "d"], retTy: ttyString, arity: 2, kind: dkPlain,
       ret: retString),
   ]
 
@@ -201,6 +210,85 @@ const
     ## Callback-taking methods: always a loud "callback" error (first-
     ## class callbacks cannot round-trip through the VM yet).
 
+proc mathStaticHostName*(jsName: string): string =
+  ## Registered host proc name for a direct `Math.<jsName>(...)` call,
+  ## or "" when the name is not a desugared static. Mirrors the
+  ## skCall rows of JsMathStatics (plus atan, which the table lacks).
+  case jsName
+  of "floor": result = "__native_sysMathFloor"
+  of "ceil": result = "__native_sysMathCeil"
+  of "round": result = "__native_sysMathRound"
+  of "trunc": result = "__native_sysMathTrunc"
+  of "abs": result = "__native_sysMathAbs"
+  of "sqrt": result = "__native_sysMathSqrt"
+  of "cbrt": result = "__native_sysMathCbrt"
+  of "exp": result = "__native_sysMathExp"
+  of "log": result = "__native_sysMathLog"
+  of "log10": result = "__native_sysMathLog10"
+  of "log2": result = "__native_sysMathLog2"
+  of "sin": result = "__native_sysMathSin"
+  of "cos": result = "__native_sysMathCos"
+  of "tan": result = "__native_sysMathTan"
+  of "atan": result = "__native_sysMathAtan"
+  of "pow": result = "__native_sysMathPow"
+  of "atan2": result = "__native_sysMathAtan2"
+  of "random": result = "__native_sysMathRandom"
+  else: result = ""
+
+proc staticHostCall*(cls, jsName: string): tuple[hostName: string,
+    packMode: int, arity: int] =
+  ## Direct host proc, argument packing, and declared arity for a
+  ## builtin static call (`Object.keys(x)` etc.), or ("", 0, 0) when
+  ## the name is not a desugared static. `packMode` 0 passes arguments
+  ## as written (padded/truncated to `arity`), 1 packs all arguments
+  ## into one array argument, and 2 keeps the first argument and
+  ## packs the rest (`Object.assign` sources).
+  case cls
+  of "Math":
+    let host = mathStaticHostName(jsName)
+    let arity = if host.len == 0: 0
+      elif jsName in ["pow", "atan2"]: 2
+      elif jsName == "random": 0
+      else: 1
+    result = (host, 0, arity)
+  of "JSON":
+    case jsName
+    of "parse": result = ("__native_sysJsonParse", 0, 1)
+    of "stringify": result = ("__native_sysJsonStringify", 0, 1)
+    else: result = ("", 0, 0)
+  of "Object":
+    case jsName
+    of "keys": result = ("__native_sysObjKeys", 0, 1)
+    of "values": result = ("__native_sysObjValues", 0, 1)
+    of "entries": result = ("__native_sysObjEntries", 0, 1)
+    of "assign": result = ("__native_sysObjAssign", 2, 2)
+    of "hasOwn": result = ("__native_sysObjHasOwn", 0, 2)
+    of "fromEntries": result = ("__native_sysObjFromEntries", 0, 1)
+    of "is": result = ("__native_sysObjIs", 0, 2)
+    else: result = ("", 0, 0)
+  of "Array":
+    case jsName
+    of "isArray": result = ("__native_sysArrayIsArray", 0, 1)
+    of "from": result = ("__native_sysArrayFrom", 0, 1)
+    else: result = ("", 0, 0)
+  of "String":
+    case jsName
+    of "fromCharCode": result = ("__native_sysStrFromCharCode", 1, 1)
+    of "fromCodePoint": result = ("__native_sysStrFromCodePoint", 1, 1)
+    else: result = ("", 0, 0)
+  of "Number":
+    case jsName
+    of "parseInt": result = ("__sysParseInt", 0, 2)
+    of "parseFloat": result = ("__sysParseFloat", 0, 1)
+    of "isInteger": result = ("__native_sysNumIsInteger", 0, 1)
+    of "isSafeInteger": result = ("__native_sysNumIsSafeInteger", 0, 1)
+    of "isFinite": result = ("__native_sysNumIsFinite", 0, 1)
+    of "isNaN": result = ("__native_sysNumIsNaN", 0, 1)
+    else: result = ("", 0, 0)
+  else:
+    result = ("", 0, 0)
+
+const
   JsMathStatics*: seq[JsStatic] = @[
     (jsName: "floor", impl: "Math_floor", params: @["x"], retTy: ttyFloat, arity: 1, kind: skCall,
       constVal: 0.0, ret: retFloat),
@@ -283,6 +371,7 @@ const
     (name: "Array", statics: JsArrayStatics,
       members: JsArrayMembers),
     (name: "String", statics: JsStringStatics, members: JsStringMembers),
+    (name: "Number", statics: @[], members: JsNumberMembers),
     (name: "Math", statics: JsMathStatics, members: @[]),
     (name: "JSON", statics: JsJsonStatics, members: @[]),
   ]

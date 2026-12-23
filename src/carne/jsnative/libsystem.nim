@@ -16,20 +16,290 @@ import std/[math, random, strutils, tables]
 
 import pkg/openparser/json as ojson
 
-import vanjit/abi/value
-import vanjit/abi/instr
-from vanjit/frontend/symbols import HostProcImpl, paramDef, ttyAny,
+import vancode/abi/value
+import vancode/abi/instr
+from vancode/frontend/symbols import HostProcImpl, paramDef, ttyAny,
   ttyFloat, ttyString
-import vanjit/ffi/client
+import vancode/ffi/client
 
 import ./hostapi
-import ./nativebridge
+import ../bridge
 import pkg/openparser/regex/[parser, compiler, vm]
 
-proc isFunctionValue(v: Value): bool {.inline.} =
-  isCell(v) and kindOfCell(v) == cellFunction
+proc implsysJsonParse*(ctx: Runtime, exception: ptr Value, s: string): Value =
+  try:
+    jsonNodeToValue(ctx, ojson.fromJson(s))
+  except CatchableError as e:
+    return throwError(ctx, "JSON.parse: " & e.msg, exception,
+      "SyntaxError")
 
-nativebridge.init proc(module: Module) =
+proc implsysJsonStringify*(ctx: Runtime, exception: ptr Value, v: Value): Value =
+  var stack: seq[uint64] = @[]
+  try:
+    let node = valueToJsonNode(ctx, v, stack, 0)
+    if node == nil:
+      undefinedValue()
+    else:
+      hostStringValue(ctx, ojson.toJson(node))
+  except CatchableError as e:
+    return throwError(ctx, "JSON.stringify: " & e.msg, exception,
+      "TypeError")
+
+proc implsysObjKeys*(ctx: Runtime, exception: ptr Value, o: Value): Value =
+  let entries = propertyEntries(ctx, o)
+  let arr = newArrayValue(ctx, entries.len)
+  discard pushRoot(ctx, arr)
+  for entry in entries:
+    let kv = hostStringValue(ctx, entry[0])
+    discard pushRoot(ctx, kv)
+    arrayPush(arr, kv)
+    discard popRoot(ctx)
+  discard popRoot(ctx)
+  arr
+
+proc implsysObjValues*(ctx: Runtime, exception: ptr Value, o: Value): Value =
+  let entries = propertyEntries(ctx, o)
+  let arr = newArrayValue(ctx, entries.len)
+  discard pushRoot(ctx, arr)
+  for entry in entries:
+    arrayPush(arr, entry[1])
+  discard popRoot(ctx)
+  arr
+
+proc implsysObjEntries*(ctx: Runtime, exception: ptr Value, o: Value): Value =
+  let entries = propertyEntries(ctx, o)
+  let arr = newArrayValue(ctx, entries.len)
+  discard pushRoot(ctx, arr)
+  for entry in entries:
+    let pair = newArrayValue(ctx, 2)
+    discard pushRoot(ctx, pair)
+    let kv = hostStringValue(ctx, entry[0])
+    discard pushRoot(ctx, kv)
+    arrayPush(pair, kv)
+    arrayPush(pair, entry[1])
+    discard popRoot(ctx)
+    arrayPush(arr, pair)
+    discard popRoot(ctx)
+  discard popRoot(ctx)
+  arr
+
+proc implsysObjAssign*(ctx: Runtime, exception: ptr Value, target: Value, srcs: Value): Value =
+  if not isObjectValue(target):
+    return throwError(ctx,
+      "Object.assign target must be an object", exception,
+      "TypeError")
+  if isArrayValue(srcs):
+    for i in 0 ..< arrayLength(srcs):
+      let src = arrayGet(srcs, i)
+      if isEmpty(src) or isNullOrUndefined(src):
+        continue
+      for entry in propertyEntries(ctx, src):
+        discard pushRoot(ctx, entry[1])
+        setPropValue(ctx, target, entry[0], entry[1])
+        discard popRoot(ctx)
+  target
+
+proc implsysObjHasOwn*(ctx: Runtime, exception: ptr Value, o: Value, k: Value): Value =
+  let key = jsDisplayString(ctx, k)
+  if isObjectValue(o):
+    let kk = internKeyZ(ctx, key.cstring)
+    let off = objectOffsetOfKey(ctx, o, kk)
+    var ok = off >= 0
+    if ok:
+      let v = objectGet(o, off)
+      ok = not isEmpty(v) and not isDeleted(v) and
+        not isUndefined(v)
+    return boolValue(ok)
+  if isArrayValue(o):
+    if key == "length":
+      return boolValue(true)
+    let idx = parseIndexKey(key)
+    var ok = idx >= 0 and idx < arrayLength(o)
+    if ok:
+      let v = arrayGet(o, idx)
+      ok = not isEmpty(v) and not isDeleted(v)
+    return boolValue(ok)
+  if isStringCellValue(o):
+    if key == "length":
+      return boolValue(true)
+    let idx = parseIndexKey(key)
+    return boolValue(idx >= 0 and idx < stringLength(o))
+  boolValue(false)
+
+proc implsysObjFromEntries*(ctx: Runtime, exception: ptr Value, a: Value): Value =
+  if not isArrayValue(a):
+    return throwError(ctx,
+      "Object.fromEntries needs an array of pairs", exception,
+      "TypeError")
+  let obj = newObjectValue(ctx)
+  discard pushRoot(ctx, obj)
+  for i in 0 ..< arrayLength(a):
+    let e = arrayGet(a, i)
+    var k, v: Value
+    if isArrayValue(e):
+      k = if arrayLength(e) > 0: arrayGet(e, 0)
+        else: undefinedValue()
+      v = if arrayLength(e) > 1: arrayGet(e, 1)
+        else: undefinedValue()
+    elif isStringCellValue(e):
+      let units = stringUnitsOf(ctx, e)
+      k = if units.len > 0: stringChar(ctx, units[0])
+        else: undefinedValue()
+      v = if units.len > 1: stringChar(ctx, units[1])
+        else: undefinedValue()
+    else:
+      discard popRoot(ctx)
+      return throwError(ctx,
+        "Object.fromEntries entry is not iterable", exception,
+        "TypeError")
+    discard pushRoot(ctx, k)
+    discard pushRoot(ctx, v)
+    let key = if isEmpty(k) or isNull(k) or isUndefined(k):
+        "undefined"
+      else:
+        jsDisplayString(ctx, k)
+    setPropValue(ctx, obj, key, v)
+    discard popRoot(ctx)
+    discard popRoot(ctx)
+  discard popRoot(ctx)
+  obj
+
+proc implsysNumIsInteger*(ctx: Runtime, exception: ptr Value, v: Value): Value =
+  if not isNumber(v):
+    return boolValue(false)
+  let d = asNumber(v)
+  boolValue(d == d and d != Inf and d != -Inf and d == trunc(d))
+
+proc implsysNumIsSafeInteger*(ctx: Runtime, exception: ptr Value, v: Value): Value =
+  if not isNumber(v):
+    return boolValue(false)
+  let d = asNumber(v)
+  boolValue(d == d and d != Inf and d != -Inf and d == trunc(d) and
+    abs(d) <= 9007199254740991.0)
+
+proc implsysNumIsFinite*(ctx: Runtime, exception: ptr Value, v: Value): Value =
+  if not isNumber(v):
+    return boolValue(false)
+  let d = asNumber(v)
+  boolValue(d == d and d != Inf and d != -Inf)
+
+proc implsysNumIsNaN*(ctx: Runtime, exception: ptr Value, v: Value): Value =
+  boolValue(isNumber(v) and asNumber(v) != asNumber(v))
+
+proc implsysArrayIsArray*(ctx: Runtime, exception: ptr Value, v: Value): Value =
+  boolValue(isArrayValue(v))
+
+proc implsysObjIs*(ctx: Runtime, exception: ptr Value, a: Value, b: Value): Value =
+  if isNumber(a) and isNumber(b):
+    let da = asNumber(a)
+    let db = asNumber(b)
+    if da != da and db != db:
+      return boolValue(true)
+    if da == 0.0 and db == 0.0:
+      return boolValue((1.0 / da) == (1.0 / db))
+    return boolValue(da == db)
+  boolValue(jsStrictEqValue(a, b))
+
+proc implsysArrayFrom*(ctx: Runtime, exception: ptr Value, x: Value): Value =
+  if isEmpty(x) or isNullOrUndefined(x):
+    return newArrayValue(ctx, 0)
+  if isBytesValue(x):
+    let arr = newArrayValue(ctx, bytesLength(x))
+    discard pushRoot(ctx, arr)
+    for i in 0 ..< bytesLength(x):
+      let bv = int32Value(int32(bytesGet(x, i)))
+      discard pushRoot(ctx, bv)
+      arrayPush(arr, bv)
+      discard popRoot(ctx)
+    discard popRoot(ctx)
+    return arr
+  if isArrayValue(x):
+    let arr = newArrayValue(ctx, arrayLength(x))
+    discard pushRoot(ctx, arr)
+    for i in 0 ..< arrayLength(x):
+      let elem = arrayGet(x, i)
+      arrayPush(arr, if isEmpty(elem) or isDeleted(elem):
+        undefinedValue() else: elem)
+    discard popRoot(ctx)
+    return arr
+  if isStringCellValue(x):
+    let flat = flattenString(ctx, x)
+    let n = stringLength(flat)
+    let arr = newArrayValue(ctx, n)
+    discard pushRoot(ctx, arr)
+    for i in 0 ..< n:
+      let cv = stringCharAt(ctx, flat, int64(i))
+      discard pushRoot(ctx, cv)
+      arrayPush(arr, cv)
+      discard popRoot(ctx)
+    discard popRoot(ctx)
+    return arr
+  if isObjectValue(x):
+    var n = 0
+    let lenVal = getProp(ctx, x, "length")
+    if isNumber(lenVal):
+      n = max(0, toIntIndex(lenVal))
+    let arr = newArrayValue(ctx, n)
+    discard pushRoot(ctx, arr)
+    for i in 0 ..< n:
+      let elem = getProp(ctx, x, $i)
+      discard pushRoot(ctx, elem)
+      arrayPush(arr, elem)
+      discard popRoot(ctx)
+    discard popRoot(ctx)
+    return arr
+  newArrayValue(ctx, 0)
+
+proc implsysStrFromCharCode*(ctx: Runtime, exception: ptr Value, codes: Value): Value =
+  var units: seq[uint16] = @[]
+  for i in 0 ..< arrayLength(codes):
+    let d = jsToNumberValue(arrayGet(codes, i))
+    var u: uint16 = 0
+    if d == d and d != Inf and d != -Inf and abs(d) < 9.0e18:
+      let m = int64(d) mod 65536
+      u = uint16(if m < 0: m + 65536 else: m)
+    units.add(u)
+  var allLatin = true
+  for u in units:
+    if u > 255'u16:
+      allLatin = false
+      break
+  if allLatin:
+    var bytes: seq[char] = @[]
+    for u in units:
+      bytes.add(char(u))
+    if bytes.len > 0:
+      newStringValue(ctx,
+        cast[ptr UncheckedArray[char]](addr bytes[0]), bytes.len)
+    else:
+      newStringValue(ctx, nil, 0)
+  else:
+    newStringUtf16(ctx,
+      cast[ptr UncheckedArray[uint16]](addr units[0]), units.len)
+
+proc implsysStrFromCodePoint*(ctx: Runtime, exception: ptr Value, codes: Value): Value =
+  var units: seq[uint16] = @[]
+  for i in 0 ..< arrayLength(codes):
+    let d = jsToNumberValue(arrayGet(codes, i))
+    if d != d or d == Inf or d == -Inf or trunc(d) != d or
+        d < 0.0 or d > 1114111.0:
+      return throwError(ctx,
+        "String.fromCodePoint: invalid code point", exception,
+        "RangeError")
+    let cp = int64(d)
+    if cp > 0xFFFF:
+      let v = cp - 0x10000
+      units.add(uint16(0xD800 + (v shr 10)))
+      units.add(uint16(0xDC00 + (v and 0x3FF)))
+    else:
+      units.add(uint16(cp))
+  if units.len == 0:
+    newStringValue(ctx, nil, 0)
+  else:
+    newStringUtf16(ctx,
+      cast[ptr UncheckedArray[uint16]](addr units[0]), units.len)
+
+bridge.init proc(module: bridge.Module) =
   exportObject:
 
     module.registerFn sysMathFloor(x: float):
@@ -106,317 +376,96 @@ nativebridge.init proc(module: Module) =
 
     module.registerFn sysMathMax(vals: Value):
       ## Math.max(...values) -> number (arguments array from wrapper)
-      var result = -Inf
+      var best = -Inf
       for i in 0 ..< arrayLength(vals):
         let d = jsToNumberValue(arrayGet(vals, i))
         if d != d:
           return doubleValue(d)
-        result = max(result, d)
-      doubleValue(result)
+        best = max(best, d)
+      doubleValue(best)
 
     module.registerFn sysMathMin(vals: Value):
       ## Math.min(...values) -> number (arguments array from wrapper)
-      var result = Inf
+      var best = Inf
       for i in 0 ..< arrayLength(vals):
         let d = jsToNumberValue(arrayGet(vals, i))
         if d != d:
           return doubleValue(d)
-        result = min(result, d)
-      doubleValue(result)
+        best = min(best, d)
+      doubleValue(best)
 
     module.registerFn sysJsonParse(s: string):
       ## JSON.parse(text) -> value
-      try:
-        jsonNodeToValue(ctx, ojson.fromJson(s))
-      except CatchableError as e:
-        return throwError(ctx, "JSON.parse: " & e.msg, exception,
-          "SyntaxError")
+      implsysJsonParse(ctx, exception, s)
 
     module.registerFn sysJsonStringify(v: Value):
       ## JSON.stringify(value) -> string | undefined
-      var stack: seq[uint64] = @[]
-      try:
-        let node = valueToJsonNode(ctx, v, stack, 0)
-        if node == nil:
-          undefinedValue()
-        else:
-          hostStringValue(ctx, ojson.toJson(node))
-      except CatchableError as e:
-        return throwError(ctx, "JSON.stringify: " & e.msg, exception,
-          "TypeError")
+      implsysJsonStringify(ctx, exception, v)
 
     module.registerFn sysObjKeys(o: Value):
       ## Object.keys(obj) -> string[]
-      let entries = propertyEntries(ctx, o)
-      let arr = newArrayValue(ctx, entries.len)
-      discard pushRoot(ctx, arr)
-      for entry in entries:
-        let kv = hostStringValue(ctx, entry[0])
-        discard pushRoot(ctx, kv)
-        arrayPush(arr, kv)
-        discard popRoot(ctx)
-      discard popRoot(ctx)
-      arr
+      implsysObjKeys(ctx, exception, o)
 
     module.registerFn sysObjValues(o: Value):
       ## Object.values(obj) -> any[]
-      let entries = propertyEntries(ctx, o)
-      let arr = newArrayValue(ctx, entries.len)
-      discard pushRoot(ctx, arr)
-      for entry in entries:
-        arrayPush(arr, entry[1])
-      discard popRoot(ctx)
-      arr
+      implsysObjValues(ctx, exception, o)
 
     module.registerFn sysObjEntries(o: Value):
       ## Object.entries(obj) -> [string, any][]
-      let entries = propertyEntries(ctx, o)
-      let arr = newArrayValue(ctx, entries.len)
-      discard pushRoot(ctx, arr)
-      for entry in entries:
-        let pair = newArrayValue(ctx, 2)
-        discard pushRoot(ctx, pair)
-        let kv = hostStringValue(ctx, entry[0])
-        discard pushRoot(ctx, kv)
-        arrayPush(pair, kv)
-        arrayPush(pair, entry[1])
-        discard popRoot(ctx)
-        arrayPush(arr, pair)
-        discard popRoot(ctx)
-      discard popRoot(ctx)
-      arr
+      implsysObjEntries(ctx, exception, o)
 
     module.registerFn sysObjAssign(target: Value, srcs: Value):
       ## Object.assign(target, ...sources) -> target (sources array)
-      if not isObjectValue(target):
-        return throwError(ctx,
-          "Object.assign target must be an object", exception,
-          "TypeError")
-      if isArrayValue(srcs):
-        for i in 0 ..< arrayLength(srcs):
-          let src = arrayGet(srcs, i)
-          if isEmpty(src) or isNullOrUndefined(src):
-            continue
-          for entry in propertyEntries(ctx, src):
-            discard pushRoot(ctx, entry[1])
-            setPropValue(ctx, target, entry[0], entry[1])
-            discard popRoot(ctx)
-      target
+      implsysObjAssign(ctx, exception, target, srcs)
 
     module.registerFn sysObjHasOwn(o: Value, k: Value):
       ## Object.hasOwn(obj, key) -> boolean
-      let key = jsDisplayString(ctx, k)
-      if isObjectValue(o):
-        let kk = internKeyZ(ctx, key.cstring)
-        let off = objectOffsetOfKey(ctx, o, kk)
-        var ok = off >= 0
-        if ok:
-          let v = objectGet(o, off)
-          ok = not isEmpty(v) and not isDeleted(v) and
-            not isUndefined(v)
-        return boolValue(ok)
-      if isArrayValue(o):
-        if key == "length":
-          return boolValue(true)
-        let idx = parseIndexKey(key)
-        var ok = idx >= 0 and idx < arrayLength(o)
-        if ok:
-          let v = arrayGet(o, idx)
-          ok = not isEmpty(v) and not isDeleted(v)
-        return boolValue(ok)
-      if isStringCellValue(o):
-        if key == "length":
-          return boolValue(true)
-        let idx = parseIndexKey(key)
-        return boolValue(idx >= 0 and idx < stringLength(o))
-      boolValue(false)
+      implsysObjHasOwn(ctx, exception, o, k)
 
     module.registerFn sysObjFromEntries(a: Value):
       ## Object.fromEntries(entries) -> object
-      if not isArrayValue(a):
-        return throwError(ctx,
-          "Object.fromEntries needs an array of pairs", exception,
-          "TypeError")
-      let obj = newObjectValue(ctx)
-      discard pushRoot(ctx, obj)
-      for i in 0 ..< arrayLength(a):
-        let e = arrayGet(a, i)
-        var k, v: Value
-        if isArrayValue(e):
-          k = if arrayLength(e) > 0: arrayGet(e, 0)
-            else: undefinedValue()
-          v = if arrayLength(e) > 1: arrayGet(e, 1)
-            else: undefinedValue()
-        elif isStringCellValue(e):
-          let units = stringUnitsOf(ctx, e)
-          k = if units.len > 0: stringChar(ctx, units[0])
-            else: undefinedValue()
-          v = if units.len > 1: stringChar(ctx, units[1])
-            else: undefinedValue()
-        else:
-          discard popRoot(ctx)
-          return throwError(ctx,
-            "Object.fromEntries entry is not iterable", exception,
-            "TypeError")
-        discard pushRoot(ctx, k)
-        discard pushRoot(ctx, v)
-        let key = if isEmpty(k) or isNull(k) or isUndefined(k):
-            "undefined"
-          else:
-            jsDisplayString(ctx, k)
-        setPropValue(ctx, obj, key, v)
-        discard popRoot(ctx)
-        discard popRoot(ctx)
-      discard popRoot(ctx)
-      obj
+      implsysObjFromEntries(ctx, exception, a)
 
     module.registerFn sysNumIsInteger(v: Value):
       ## Number.isInteger(value) -> boolean
-      if not isNumber(v):
-        return boolValue(false)
-      let d = asNumber(v)
-      boolValue(d == d and d != Inf and d != -Inf and d == trunc(d))
+      implsysNumIsInteger(ctx, exception, v)
 
     module.registerFn sysNumIsSafeInteger(v: Value):
       ## Number.isSafeInteger(value) -> boolean
-      if not isNumber(v):
-        return boolValue(false)
-      let d = asNumber(v)
-      boolValue(d == d and d != Inf and d != -Inf and d == trunc(d) and
-        abs(d) <= 9007199254740991.0)
+      implsysNumIsSafeInteger(ctx, exception, v)
 
     module.registerFn sysNumIsFinite(v: Value):
       ## Number.isFinite(value) -> boolean
-      if not isNumber(v):
-        return boolValue(false)
-      let d = asNumber(v)
-      boolValue(d == d and d != Inf and d != -Inf)
+      implsysNumIsFinite(ctx, exception, v)
 
     module.registerFn sysNumIsNaN(v: Value):
       ## Number.isNaN(value) -> boolean
-      boolValue(isNumber(v) and asNumber(v) != asNumber(v))
+      implsysNumIsNaN(ctx, exception, v)
 
     module.registerFn sysArrayIsArray(v: Value):
       ## Array.isArray(value) -> boolean
-      boolValue(isArrayValue(v))
+      implsysArrayIsArray(ctx, exception, v)
 
     module.registerFn sysObjIs(a: Value, b: Value):
       ## Object.is(a, b) -> boolean (SameValue: NaN equals NaN,
       ## +0 differs from -0)
-      if isNumber(a) and isNumber(b):
-        let da = asNumber(a)
-        let db = asNumber(b)
-        if da != da and db != db:
-          return boolValue(true)
-        if da == 0.0 and db == 0.0:
-          return boolValue((1.0 / da) == (1.0 / db))
-        return boolValue(da == db)
-      boolValue(jsStrictEqValue(a, b))
+      implsysObjIs(ctx, exception, a, b)
 
     module.registerFn sysArrayFrom(x: Value):
       ## Array.from(value) -> any[]
-      if isEmpty(x) or isNullOrUndefined(x):
-        return newArrayValue(ctx, 0)
-      if isBytesValue(x):
-        let arr = newArrayValue(ctx, bytesLength(x))
-        discard pushRoot(ctx, arr)
-        for i in 0 ..< bytesLength(x):
-          let bv = int32Value(int32(bytesGet(x, i)))
-          discard pushRoot(ctx, bv)
-          arrayPush(arr, bv)
-          discard popRoot(ctx)
-        discard popRoot(ctx)
-        return arr
-      if isArrayValue(x):
-        let arr = newArrayValue(ctx, arrayLength(x))
-        discard pushRoot(ctx, arr)
-        for i in 0 ..< arrayLength(x):
-          let elem = arrayGet(x, i)
-          arrayPush(arr, if isEmpty(elem) or isDeleted(elem):
-            undefinedValue() else: elem)
-        discard popRoot(ctx)
-        return arr
-      if isStringCellValue(x):
-        let flat = flattenString(ctx, x)
-        let n = stringLength(flat)
-        let arr = newArrayValue(ctx, n)
-        discard pushRoot(ctx, arr)
-        for i in 0 ..< n:
-          let cv = stringCharAt(ctx, flat, int64(i))
-          discard pushRoot(ctx, cv)
-          arrayPush(arr, cv)
-          discard popRoot(ctx)
-        discard popRoot(ctx)
-        return arr
-      if isObjectValue(x):
-        var n = 0
-        let lenVal = getProp(ctx, x, "length")
-        if isNumber(lenVal):
-          n = max(0, toIntIndex(lenVal))
-        let arr = newArrayValue(ctx, n)
-        discard pushRoot(ctx, arr)
-        for i in 0 ..< n:
-          let elem = getProp(ctx, x, $i)
-          discard pushRoot(ctx, elem)
-          arrayPush(arr, elem)
-          discard popRoot(ctx)
-        discard popRoot(ctx)
-        return arr
-      newArrayValue(ctx, 0)
+      implsysArrayFrom(ctx, exception, x)
 
     module.registerFn sysStrFromCharCode(codes: Value):
       ## String.fromCharCode(...codes) -> string (codes array)
-      var units: seq[uint16] = @[]
-      for i in 0 ..< arrayLength(codes):
-        let d = jsToNumberValue(arrayGet(codes, i))
-        var u: uint16 = 0
-        if d == d and d != Inf and d != -Inf and abs(d) < 9.0e18:
-          let m = int64(d) mod 65536
-          u = uint16(if m < 0: m + 65536 else: m)
-        units.add(u)
-      var allLatin = true
-      for u in units:
-        if u > 255'u16:
-          allLatin = false
-          break
-      if allLatin:
-        var bytes: seq[char] = @[]
-        for u in units:
-          bytes.add(char(u))
-        if bytes.len > 0:
-          newStringValue(ctx,
-            cast[ptr UncheckedArray[char]](addr bytes[0]), bytes.len)
-        else:
-          newStringValue(ctx, nil, 0)
-      else:
-        newStringUtf16(ctx,
-          cast[ptr UncheckedArray[uint16]](addr units[0]), units.len)
+      implsysStrFromCharCode(ctx, exception, codes)
 
     module.registerFn sysStrFromCodePoint(codes: Value):
       ## String.fromCodePoint(...codePoints) -> string
       ## (codePoints array from wrapper; RangeError out of range)
-      var units: seq[uint16] = @[]
-      for i in 0 ..< arrayLength(codes):
-        let d = jsToNumberValue(arrayGet(codes, i))
-        if d != d or d == Inf or d == -Inf or trunc(d) != d or
-            d < 0.0 or d > 1114111.0:
-          return throwError(ctx,
-            "String.fromCodePoint: invalid code point", exception,
-            "RangeError")
-        let cp = int64(d)
-        if cp > 0xFFFF:
-          let v = cp - 0x10000
-          units.add(uint16(0xD800 + (v shr 10)))
-          units.add(uint16(0xDC00 + (v and 0x3FF)))
-        else:
-          units.add(uint16(cp))
-      if units.len == 0:
-        newStringValue(ctx, nil, 0)
-      else:
-        newStringUtf16(ctx,
-          cast[ptr UncheckedArray[uint16]](addr units[0]), units.len)
+      implsysStrFromCodePoint(ctx, exception, codes)
 
   module.addWrapperLine("""
+const __sysGlobalThisObj = {};
 const __sysMathObj = {
   floor: function(x) { return __native_sysMathFloor(x); },
   ceil: function(x) { return __native_sysMathCeil(x); },
@@ -541,6 +590,7 @@ exports.ClearTimeout = __sysClearFn;
 exports.ClearInterval = __sysClearFn;
 exports.__makeBoundMethod = __makeBoundMethod;
 exports.Math = __sysMathObj;
+exports.GlobalThis = __sysGlobalThisObj;
 exports.JSON = __sysJSONObj;
 exports.Object = __sysObjectObj;
 exports.Array = __sysArrayObj;
@@ -569,6 +619,540 @@ exports.Process = __sysProcessObj;
 proc buildRegExp(rt: Runtime, patVal: Value, flagsStr: string,
     outValue: ptr Value): cint
 
+# --- Math statics: direct host procs + cells -------------------------
+# Registered on every user module by the loader (declareSystemGlobals)
+# under the same names the system-module bridge uses, so the parser
+# can desugar `Math.floor(x)` to a direct host call (which the
+# optimizing tier classifies as an intrinsic) and the Math singleton
+# can expose direct host cells in value positions. Semantics mirror
+# the bridge-registered sysMath* procs above (ToNumber conversion,
+# NaN on missing arguments).
+
+proc makeSysMathProcs*(p: ProcessState):
+    seq[tuple[name: string, arity: int, impl: HostProcImpl]] =
+  discard p
+  proc unary(f: proc (x: float64): float64 {.closure.}): HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      discard rtPtr
+      let d = if argc >= 1 and args != nil: jsToNumberValue(args[0])
+        else: 0.0 / 0.0
+      outValue[] = doubleValue(f(d))
+      hostCallHandled
+  proc binary(f: proc (x, y: float64): float64 {.closure.}): HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      discard rtPtr
+      let a = if argc >= 1 and args != nil: jsToNumberValue(args[0])
+        else: 0.0 / 0.0
+      let b = if argc >= 2 and args != nil: jsToNumberValue(args[1])
+        else: 0.0 / 0.0
+      outValue[] = doubleValue(f(a, b))
+      hostCallHandled
+  result = @[
+    ("__native_sysMathFloor", 1, unary(proc (x: float64): float64 = floor(x))),
+    ("__native_sysMathCeil", 1, unary(proc (x: float64): float64 = ceil(x))),
+    ("__native_sysMathRound", 1,
+      unary(proc (x: float64): float64 = floor(x + 0.5))),
+    ("__native_sysMathTrunc", 1, unary(proc (x: float64): float64 = trunc(x))),
+    ("__native_sysMathAbs", 1, unary(proc (x: float64): float64 = abs(x))),
+    ("__native_sysMathSqrt", 1, unary(proc (x: float64): float64 = sqrt(x))),
+    ("__native_sysMathCbrt", 1,
+      unary(proc (x: float64): float64 =
+        if x < 0.0: -pow(-x, 1.0 / 3.0) else: pow(x, 1.0 / 3.0))),
+    ("__native_sysMathExp", 1, unary(proc (x: float64): float64 = exp(x))),
+    ("__native_sysMathLog", 1, unary(proc (x: float64): float64 = ln(x))),
+    ("__native_sysMathLog10", 1,
+      unary(proc (x: float64): float64 = log10(x))),
+    ("__native_sysMathLog2", 1, unary(proc (x: float64): float64 = log2(x))),
+    ("__native_sysMathSin", 1, unary(proc (x: float64): float64 = sin(x))),
+    ("__native_sysMathCos", 1, unary(proc (x: float64): float64 = cos(x))),
+    ("__native_sysMathTan", 1, unary(proc (x: float64): float64 = tan(x))),
+    ("__native_sysMathAtan", 1, unary(proc (x: float64): float64 = arctan(x))),
+    ("__native_sysMathPow", 2,
+      binary(proc (x, y: float64): float64 = pow(x, y))),
+    ("__native_sysMathAtan2", 2,
+      binary(proc (x, y: float64): float64 = arctan2(x, y))),
+    ("__native_sysMathRandom", 0,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+          argc: int32, outValue: ptr Value): cint {.closure.} =
+        discard rtPtr
+        discard args
+        discard argc
+        outValue[] = doubleValue(rand(1.0))
+        hostCallHandled)]
+
+type
+  MathCellProc = proc (ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.}
+
+proc mathFloorCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard thisValue
+  let d = if argc >= 1 and args != nil: jsToNumberValue(args[0]) else: 0.0 / 0.0
+  outValue[] = doubleValue(floor(d))
+  hostCallHandled
+
+proc mathCeilCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard thisValue
+  let d = if argc >= 1 and args != nil: jsToNumberValue(args[0]) else: 0.0 / 0.0
+  outValue[] = doubleValue(ceil(d))
+  hostCallHandled
+
+proc mathAbsCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard thisValue
+  let d = if argc >= 1 and args != nil: jsToNumberValue(args[0]) else: 0.0 / 0.0
+  outValue[] = doubleValue(abs(d))
+  hostCallHandled
+
+proc mathSqrtCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard thisValue
+  let d = if argc >= 1 and args != nil: jsToNumberValue(args[0]) else: 0.0 / 0.0
+  outValue[] = doubleValue(sqrt(d))
+  hostCallHandled
+
+proc mathRoundCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard thisValue
+  let d = if argc >= 1 and args != nil: jsToNumberValue(args[0]) else: 0.0 / 0.0
+  outValue[] = doubleValue(floor(d + 0.5))
+  hostCallHandled
+
+proc mathTruncCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard thisValue
+  let d = if argc >= 1 and args != nil: jsToNumberValue(args[0]) else: 0.0 / 0.0
+  outValue[] = doubleValue(trunc(d))
+  hostCallHandled
+
+proc valueArg(args: ptr UncheckedArray[Value], argc: int32, idx: int): Value =
+  if args != nil and idx >= 0 and idx < int(argc): args[idx]
+  else: undefinedValue()
+
+proc callImpl(rt: Runtime, outValue: ptr Value,
+    f: proc (ctx: Runtime, ex: ptr Value): Value {.closure.}): cint =
+  var ex = emptyValue()
+  try:
+    outValue[] = f(rt, addr ex)
+    if not isEmpty(ex):
+      outValue[] = ex
+      return hostCallThrow
+  except HostThrow as e:
+    outValue[] = e.value
+    return hostCallThrow
+  hostCallHandled
+
+proc packArgs(rt: Runtime, args: ptr UncheckedArray[Value],
+    argc: int32, lo: int): Value =
+  let n = max(0, int(argc) - lo)
+  result = newArrayValue(rt, n)
+  discard pushRoot(rt, result)
+  for i in 0 ..< n:
+    arrayPush(result, args[lo + i])
+  discard popRoot(rt)
+
+proc cellJsonParse(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let (ok, s) = stringParam(rt, valueArg(args, argc, 0), "sysJsonParse",
+    "s", "JSON.parse(text) -> value", outValue)
+  if not ok:
+    return hostCallThrow
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysJsonParse(c, ex, s))
+
+proc cellJsonStringify(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysJsonStringify(c, ex, v))
+
+proc cellObjKeys(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjKeys(c, ex, v))
+
+proc cellObjValues(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjValues(c, ex, v))
+
+proc cellObjEntries(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjEntries(c, ex, v))
+
+proc cellObjAssign(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let t = valueArg(args, argc, 0)
+  let packed = packArgs(rt, args, argc, 1)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjAssign(c, ex, t, packed))
+
+proc cellObjHasOwn(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let a = valueArg(args, argc, 0)
+  let b = valueArg(args, argc, 1)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjHasOwn(c, ex, a, b))
+
+proc cellObjFromEntries(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjFromEntries(c, ex, v))
+
+proc cellObjIs(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let a = valueArg(args, argc, 0)
+  let b = valueArg(args, argc, 1)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjIs(c, ex, a, b))
+
+proc cellArrayIsArray(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysArrayIsArray(c, ex, v))
+
+proc cellArrayFrom(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysArrayFrom(c, ex, v))
+
+proc cellStrFromCharCode(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let packed = packArgs(rt, args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysStrFromCharCode(c, ex, packed))
+
+proc cellStrFromCodePoint(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let packed = packArgs(rt, args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysStrFromCodePoint(c, ex, packed))
+
+proc cellNumIsInteger(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysNumIsInteger(c, ex, v))
+
+proc cellNumIsSafeInteger(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysNumIsSafeInteger(c, ex, v))
+
+proc cellNumIsFinite(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysNumIsFinite(c, ex, v))
+
+proc cellNumIsNaN(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysNumIsNaN(c, ex, v))
+
+proc patchMathCells*(p: ProcessState, rt: Runtime, mathObj: Value) =
+  ## Replace the JS wrapper functions on the Math singleton with
+  ## direct host cells (one-time, called by the loader's sysObject
+  ## accessor on first Math access). Direct `Math.floor(x)` calls
+  ## are desugared by the parser and never reach these cells; they
+  ## serve value positions (`const f = Math.floor`).
+  if rt == nil or not isObjectValue(mathObj):
+    return
+  proc install(name: string, cellFn: MathCellProc) =
+    let cell = newHostFunctionValue(rt, nil, cast[pointer](cellFn))
+    setProp(rt, mathObj, name, cell)
+    if p != nil and not isEmpty(cell):
+      fnPropSet(p, rt, cell, "name", newStringValueZ(rt, name.cstring))
+      fnPropSet(p, rt, cell, "length", int32Value(1))
+  install("floor", mathFloorCell)
+  install("ceil", mathCeilCell)
+  install("abs", mathAbsCell)
+  install("sqrt", mathSqrtCell)
+  install("round", mathRoundCell)
+  install("trunc", mathTruncCell)
+
+proc patchSysCells*(p: ProcessState, rt: Runtime, obj: Value, kind: string) =
+  ## Replace the JS wrapper functions on a builtin singleton with
+  ## direct host cells (one-time, called by the loader's sysObject
+  ## accessor together with `patchMathCells`). Direct calls are
+  ## desugared by the parser to host procs; these cells serve value
+  ## positions (`const k = Object.keys`, `typeof JSON.parse`).
+  ## Lengths match the JS builtins. `Number.parseInt`/`parseFloat`
+  ## keep their wrappers (direct calls desugar to the
+  ## `__sysParseInt`/`__sysParseFloat` globals).
+  if rt == nil or isEmpty(obj):
+    return
+  proc install(name: string, cellFn: MathCellProc, len: int32) =
+    let cell = newHostFunctionValue(rt, nil, cast[pointer](cellFn))
+    if isEmpty(cell):
+      return
+    if isObjectValue(obj):
+      setProp(rt, obj, name, cell)
+    elif p != nil and isCell(obj) and kindOfCell(obj) == cellFunction:
+      # Function singletons (Array) keep props in the side table.
+      fnPropSet(p, rt, obj, name, cell)
+    else:
+      return
+    if p != nil:
+      fnPropSet(p, rt, cell, "name", newStringValueZ(rt, name.cstring))
+      fnPropSet(p, rt, cell, "length", int32Value(len))
+  case kind
+  of "JSON":
+    install("parse", cellJsonParse, 2)
+    install("stringify", cellJsonStringify, 3)
+  of "Object":
+    install("keys", cellObjKeys, 1)
+    install("values", cellObjValues, 1)
+    install("entries", cellObjEntries, 1)
+    install("assign", cellObjAssign, 2)
+    install("hasOwn", cellObjHasOwn, 2)
+    install("fromEntries", cellObjFromEntries, 1)
+    install("is", cellObjIs, 2)
+  of "Array":
+    install("isArray", cellArrayIsArray, 1)
+    install("from", cellArrayFrom, 1)
+  of "String":
+    install("fromCharCode", cellStrFromCharCode, 1)
+    install("fromCodePoint", cellStrFromCodePoint, 1)
+  of "Number":
+    install("isInteger", cellNumIsInteger, 1)
+    install("isSafeInteger", cellNumIsSafeInteger, 1)
+    install("isFinite", cellNumIsFinite, 1)
+    install("isNaN", cellNumIsNaN, 1)
+    # parseInt/parseFloat keep their JS wrappers (direct calls
+    # desugar to the __sysParseInt/__sysParseFloat globals); give
+    # the wrappers correct name/length side-table props.
+    if p != nil:
+      for (wname, wlen) in [("parseInt", 2'i32), ("parseFloat", 1'i32)]:
+        let w = getProp(rt, obj, wname)
+        if not isEmpty(w) and isCell(w) and kindOfCell(w) == cellFunction:
+          fnPropSet(p, rt, w, "name", newStringValueZ(rt, wname.cstring))
+          fnPropSet(p, rt, w, "length", int32Value(wlen))
+  else:
+    discard
+
+# --- Builtin statics: direct host procs + cells ----------------------
+# Registered on every user module by the loader (declareSystemGlobals)
+# under the same names the system-module bridge uses, so the parser
+# can desugar `Object.keys(x)` etc. to direct host calls and the
+# singletons can expose direct host cells in value positions. Impls
+# delegate to the extracted implSys* bodies above (shared with the
+# bridge registrations on the system module).
+
+proc makeSysJsonProcs*(p: ProcessState):
+    seq[tuple[name: string, arity: int, impl: HostProcImpl]] =
+  discard p
+  result = @[
+    ("__native_sysJsonParse", 1,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let (ok, s) = stringParam(rt, valueArg(args, argc, 0),
+          "sysJsonParse", "s", "JSON.parse(text) -> value", outValue)
+        if not ok:
+          return hostCallThrow
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysJsonParse(ctx, ex, s))),
+    ("__native_sysJsonStringify", 1,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let v = valueArg(args, argc, 0)
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysJsonStringify(ctx, ex, v)))]
+
+proc makeSysObjectProcs*(p: ProcessState):
+    seq[tuple[name: string, arity: int, impl: HostProcImpl]] =
+  discard p
+  proc v1(f: proc (ctx: Runtime, ex: ptr Value, a: Value): Value {.closure.}):
+      HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      let v = valueArg(args, argc, 0)
+      callImpl(rt, outValue,
+        proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+          f(ctx, ex, v))
+  proc v2(f: proc (ctx: Runtime, ex: ptr Value, a, b: Value): Value {.closure.}):
+      HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      let a = valueArg(args, argc, 0)
+      let b = valueArg(args, argc, 1)
+      callImpl(rt, outValue,
+        proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+          f(ctx, ex, a, b))
+  result = @[
+    ("__native_sysObjKeys", 1, v1(implSysObjKeys)),
+    ("__native_sysObjValues", 1, v1(implSysObjValues)),
+    ("__native_sysObjEntries", 1, v1(implSysObjEntries)),
+    ("__native_sysObjHasOwn", 2, v2(implSysObjHasOwn)),
+    ("__native_sysObjFromEntries", 1, v1(implSysObjFromEntries)),
+    ("__native_sysObjIs", 2, v2(implSysObjIs)),
+    ("__native_sysObjAssign", 2,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let t = valueArg(args, argc, 0)
+        # The parser packs the sources into the second argument.
+        let srcs = valueArg(args, argc, 1)
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysObjAssign(ctx, ex, t, srcs)))]
+
+proc makeSysStringProcs*(p: ProcessState):
+    seq[tuple[name: string, arity: int, impl: HostProcImpl]] =
+  discard p
+  proc packAll(f: proc (ctx: Runtime, ex: ptr Value, codes: Value): Value {.
+      closure.}): HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      # The parser packs the codes into the single argument.
+      let codes = valueArg(args, argc, 0)
+      callImpl(rt, outValue,
+        proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+          f(ctx, ex, codes))
+  result = @[
+    ("__native_sysStrFromCharCode", 1, packAll(implSysStrFromCharCode)),
+    ("__native_sysStrFromCodePoint", 1, packAll(implSysStrFromCodePoint))]
+
+proc makeSysNumberProcs*(p: ProcessState):
+    seq[tuple[name: string, arity: int, impl: HostProcImpl]] =
+  discard p
+  proc v1(f: proc (ctx: Runtime, ex: ptr Value, a: Value): Value {.closure.}):
+      HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      let v = valueArg(args, argc, 0)
+      callImpl(rt, outValue,
+        proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+          f(ctx, ex, v))
+  result = @[
+    ("__native_sysNumIsInteger", 1, v1(implSysNumIsInteger)),
+    ("__native_sysNumIsSafeInteger", 1, v1(implSysNumIsSafeInteger)),
+    ("__native_sysNumIsFinite", 1, v1(implSysNumIsFinite)),
+    ("__native_sysNumIsNaN", 1, v1(implSysNumIsNaN))]
+
+proc makeSysArrayProcs*(p: ProcessState):
+    seq[tuple[name: string, arity: int, impl: HostProcImpl]] =
+  discard p
+  proc v1(f: proc (ctx: Runtime, ex: ptr Value, a: Value): Value {.closure.}):
+      HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      let v = valueArg(args, argc, 0)
+      callImpl(rt, outValue,
+        proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+          f(ctx, ex, v))
+  result = @[
+    ("__native_sysArrayIsArray", 1, v1(implSysArrayIsArray)),
+    ("__native_sysArrayFrom", 1, v1(implSysArrayFrom))]
+
 proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
     impl: HostProcImpl]] =
   result = @[]
@@ -590,6 +1174,7 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
       ("Array", "__sysArray"), ("String", "__sysString"),
       ("Number", "__sysNumber"), ("Boolean", "__sysBoolean"),
       ("Console", "__sysConsole"), ("Process", "__sysProcess"),
+      ("GlobalThis", "__sysGlobalThis"),
       ("Uint8Array", "__sysUint8Array"),
       ("Uint8ClampedArray", "__sysUint8ClampedArray"),
       ("ArrayBuffer", "__sysArrayBuffer"), ("RegExp", "__sysRegExp"),
@@ -771,8 +1356,15 @@ proc arrPushImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
   discard p
-  if argc < 2 or not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+  if argc < 1 or args == nil:
     return 0
+  if not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+    return throwJsError(rt, outValue, "TypeError",
+      "push called on a non-array receiver")
+  if argc < 2:
+    # Bound `push()` with no value: length unchanged, like JS.
+    outValue[] = int32Value(cast[int32](arrayLength(args[0])))
+    return 1
   for i in 1 ..< int(argc):
     arrayPush(args[0], args[i])
   outValue[] = int32Value(cast[int32](arrayLength(args[0])))
@@ -782,10 +1374,38 @@ proc arrPopImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
   discard p
-  if argc < 1 or not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+  if argc < 1 or args == nil:
     return 0
+  if not isCell(args[0]) or kindOfCell(args[0]) != cellArray:
+    return throwJsError(rt, outValue, "TypeError",
+      "pop called on a non-array receiver")
   outValue[] = arrayPop(args[0])
   return 1
+
+proc arrPushFast*(rt: Runtime, args: ptr UncheckedArray[Value],
+    argc: int32, outValue: ptr Value): cint {.cdecl.} =
+  ## Legacy-signature fast entry for the `arrPush` builtin (the impl
+  ## ignores ProcessState, so no context is needed).
+  arrPushImpl(nil, rt, args, argc, outValue)
+
+proc arrPopFast*(rt: Runtime, args: ptr UncheckedArray[Value],
+    argc: int32, outValue: ptr Value): cint {.cdecl.} =
+  ## Legacy-signature fast entry for the `arrPop` builtin.
+  arrPopImpl(nil, rt, args, argc, outValue)
+
+proc arrPushFast2*(ctx: pointer, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Ctx-carrying fast entry for the `arrPush` builtin.
+  discard ctx
+  arrPushImpl(nil, rt, args, argc, outValue)
+
+proc arrPopFast2*(ctx: pointer, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Ctx-carrying fast entry for the `arrPop` builtin.
+  discard ctx
+  arrPopImpl(nil, rt, args, argc, outValue)
 
 proc arrJoinImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
@@ -1356,32 +1976,32 @@ proc replacementText(p: ProcessState, rt: Runtime, repl: Value,
     if status == runUncaughtThrow:
       outValue[] = res
       return (false, "")
-    if status notin {runDone, runReturn}:
+    if not isRunOk(status):
       discard throwJsError(rt, outValue, "Error",
         "replace callback failed")
       return (false, "")
     return (true, asString(rt, jsToStringValue(rt, res)))
   let tpl = asString(rt, jsToStringValue(rt, repl))
-  var result = ""
+  var acc = ""
   var i = 0
   while i < tpl.len:
     let c = tpl[i]
     if c != '$' or i + 1 >= tpl.len:
-      result.add(c)
+      acc.add(c)
       inc i
       continue
     let nxt = tpl[i + 1]
     if nxt == '$':
-      result.add('$')
+      acc.add('$')
       inc i, 2
     elif nxt == '&':
-      result.add(rxSlice(text, m.start, m.stop))
+      acc.add(rxSlice(text, m.start, m.stop))
       inc i, 2
     elif nxt == '`':
-      result.add(rxSlice(text, 0, m.start))
+      acc.add(rxSlice(text, 0, m.start))
       inc i, 2
     elif nxt == '\'':
-      result.add(rxSlice(text, m.stop, text.len))
+      acc.add(rxSlice(text, m.stop, text.len))
       inc i, 2
     elif nxt in {'0'..'9'}:
       let d1 = ord(nxt) - ord('0')
@@ -1395,15 +2015,15 @@ proc replacementText(p: ProcessState, rt: Runtime, repl: Value,
       if gnum >= 1 and gnum <= groupCount(m):
         let g = m.group(gnum)
         if g.matched:
-          result.add(rxSlice(text, g.start, g.stop))
+          acc.add(rxSlice(text, g.start, g.stop))
         i += used
       else:
-        result.add(c)
+        acc.add(c)
         inc i
     else:
-      result.add(c)
+      acc.add(c)
       inc i
-  (true, result)
+  (true, acc)
 
 proc regexReplace(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], outValue: ptr Value): cint =
@@ -1416,25 +2036,25 @@ proc regexReplace(p: ProcessState, rt: Runtime,
   let subjVal = args[0]
   let text = asString(rt, subjVal)
   let maps = rxByteMaps(text)
-  var result = ""
+  var acc = ""
   var lastEnd = 0
   var pos = 0
   while pos <= text.len:
     let m = vm.find(text, pos)
     if not m.matched:
       break
-    result.add(rxSlice(text, lastEnd, m.start))
+    acc.add(rxSlice(text, lastEnd, m.start))
     let (ok, replText) = replacementText(p, rt, args[2], subjVal, text,
       maps, m, outValue)
     if not ok:
       return hostCallThrow
-    result.add(replText)
+    acc.add(replText)
     lastEnd = m.stop
     if not flags.global:
       break
     pos = if m.stop == m.start: rxNextBoundary(text, m.stop) else: m.stop
-  result.add(rxSlice(text, lastEnd, text.len))
-  outValue[] = hostStringValue(rt, result)
+  acc.add(rxSlice(text, lastEnd, text.len))
+  outValue[] = hostStringValue(rt, acc)
   return 1
 
 proc regexSplit(p: ProcessState, rt: Runtime,
@@ -1561,7 +2181,8 @@ proc strStartsWithImpl(p: ProcessState, rt: Runtime,
     return 0
   let s = asString(rt, args[0])
   let w = jsDisplayString(rt, args[1])
-  var pos = if argc > 2 and not isUndefined(args[2]): toIntIndex(args[2]) else: 0
+  var pos = if argc > 2 and not isEmpty(args[2]) and
+      not isNullOrUndefined(args[2]): toIntIndex(args[2]) else: 0
   pos = clamp(pos, 0, s.len)
   outValue[] = boolValue(pos + w.len <= s.len and s[pos ..< pos + w.len] == w)
   return 1
@@ -1575,7 +2196,7 @@ proc strEndsWithImpl(p: ProcessState, rt: Runtime,
   let s = asString(rt, args[0])
   let w = jsDisplayString(rt, args[1])
   var endPos = s.len
-  if argc > 2 and not isUndefined(args[2]):
+  if argc > 2 and not isEmpty(args[2]) and not isNullOrUndefined(args[2]):
     endPos = clamp(toIntIndex(args[2]), 0, s.len)
   outValue[] = boolValue(w.len <= endPos and s[endPos - w.len ..< endPos] == w)
   return 1
@@ -1618,7 +2239,7 @@ proc strReplaceImpl(p: ProcessState, rt: Runtime,
     if status == runUncaughtThrow:
       outValue[] = res
       return hostCallThrow
-    if status notin {runDone, runReturn}:
+    if not isRunOk(status):
       return throwJsError(rt, outValue, "Error",
         "replace callback failed")
     let replText = asString(rt, jsToStringValue(rt, res))
@@ -1967,6 +2588,34 @@ proc jsConcatImpl(p: ProcessState, rt: Runtime,
   outValue[] = undefinedValue()
   return 1
 
+proc findUnits(hayFlat, needleFlat: Value, start: int,
+    backwards: bool): int =
+  ## UTF-16 code-unit search for the String indexOf family (results
+  ## are unit indices, matching JS String semantics). Callers clamp
+  ## `start` per spec before calling.
+  let hayLen = stringLength(hayFlat)
+  let needleLen = stringLength(needleFlat)
+  if needleLen == 0:
+    return clamp(start, 0, hayLen)
+  proc matches(pos: int): bool =
+    for k in 0 ..< needleLen:
+      if stringUnitAt(hayFlat, pos + k) != stringUnitAt(needleFlat, k):
+        return false
+    true
+  if backwards:
+    var i = min(start, hayLen - needleLen)
+    while i >= 0:
+      if matches(i):
+        return i
+      dec i
+  else:
+    var i = max(0, start)
+    while i + needleLen <= hayLen:
+      if matches(i):
+        return i
+      inc i
+  -1
+
 proc jsIndexOfImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
@@ -1994,11 +2643,12 @@ proc jsIndexOfImpl(p: ProcessState, rt: Runtime,
     outValue[] = int32Value(int32(found))
     return 1
   if isStringCellValue(v):
-    let hay = asString(rt, v)
-    let needle = valueStringArg(rt, args[1])
-    let start = if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
+    let hayFlat = flattenString(rt, v)
+    let needleFlat = flattenString(rt, jsToStringValue(rt, args[1]))
+    var start = if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
       toIntIndex(args[2]) else: 0
-    outValue[] = int32Value(int32(findInString(hay, needle, start, false)))
+    start = clamp(start, 0, stringLength(hayFlat))
+    outValue[] = int32Value(int32(findUnits(hayFlat, needleFlat, start, false)))
     return 1
   outValue[] = int32Value(-1)
   return 1
@@ -2034,15 +2684,14 @@ proc jsLastIndexOfImpl(p: ProcessState, rt: Runtime,
     outValue[] = int32Value(int32(found))
     return 1
   if isStringCellValue(v):
-    let hay = asString(rt, v)
-    let needle = valueStringArg(rt, args[1])
-    var start = hay.len
+    let hayFlat = flattenString(rt, v)
+    let needleFlat = flattenString(rt, jsToStringValue(rt, args[1]))
+    let hayLen = stringLength(hayFlat)
+    var start = hayLen
     if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
-      let raw = toIntIndex(args[2])
-      start = if raw < 0: max(0, hay.len + raw) else: min(raw, hay.len)
-    if needle.len > 0:
-      start = min(start, hay.len - needle.len)
-    outValue[] = int32Value(int32(findInString(hay, needle, start, true)))
+      start = toIntIndex(args[2])
+    start = clamp(start, 0, max(0, hayLen - stringLength(needleFlat)))
+    outValue[] = int32Value(int32(findUnits(hayFlat, needleFlat, start, true)))
     return 1
   outValue[] = int32Value(-1)
   return 1
@@ -2074,11 +2723,12 @@ proc jsIncludesImpl(p: ProcessState, rt: Runtime,
     outValue[] = boolValue(found)
     return 1
   if isStringCellValue(v):
-    let hay = asString(rt, v)
-    let needle = valueStringArg(rt, args[1])
-    let start = if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
+    let hayFlat = flattenString(rt, v)
+    let needleFlat = flattenString(rt, jsToStringValue(rt, args[1]))
+    var start = if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
       toIntIndex(args[2]) else: 0
-    outValue[] = boolValue(findInString(hay, needle, start, false) >= 0)
+    start = clamp(start, 0, stringLength(hayFlat))
+    outValue[] = boolValue(findUnits(hayFlat, needleFlat, start, false) >= 0)
     return 1
   outValue[] = boolValue(false)
   return 1
@@ -2220,14 +2870,128 @@ proc strPadEndImpl(p: ProcessState, rt: Runtime,
 
 # --- Console/process host procs (system module scope) -----------------
 
+proc formatNumberRadix(x: float64, radix: int): string =
+  ## `Number.prototype.toString(radix)` body for radix != 10
+  ## (radix already validated; NaN/Infinity format as in JS).
+  ## Float arithmetic throughout, so digits past 2^53 are
+  ## approximate like `formatJsNumber`'s `$d` fallback.
+  if x != x:
+    return "NaN"
+  if x == Inf:
+    return "Infinity"
+  if x == -Inf:
+    return "-Infinity"
+  if x == 0:
+    return "0"
+  var s = ""
+  var ax = x
+  if ax < 0:
+    s.add('-')
+    ax = -ax
+  let r = float64(radix)
+  var intPart = trunc(ax)
+  let fracPart = ax - intPart
+  if intPart == 0:
+    s.add('0')
+  else:
+    var digits = ""
+    while intPart >= 1:
+      let d = int(intPart mod r)
+      digits.add(if d < 10: char(ord('0') + d)
+        else: char(ord('a') + d - 10))
+      intPart = trunc(intPart / r)
+    for i in countdown(digits.high, 0):
+      s.add(digits[i])
+  if fracPart > 0:
+    s.add('.')
+    var f = fracPart
+    var guard = 0
+    while f > 0 and guard < 64:
+      f *= r
+      let d = int(trunc(f))
+      s.add(if d < 10: char(ord('0') + d)
+        else: char(ord('a') + d - 10))
+      f -= float64(d)
+      inc guard
+  s
+
 proc toStrImpl(p: ProcessState, rt: Runtime,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint =
   discard p
   if argc < 1:
     return 0
+  # Number receivers honor an explicit radix; strings and every
+  # other receiver ignore extra args (JS semantics).
+  if isNumber(args[0]) and argc >= 2 and
+      not isEmpty(args[1]) and not isNullOrUndefined(args[1]):
+    let rnum = jsToNumberValue(args[1])
+    if rnum != rnum or trunc(rnum) < 2 or trunc(rnum) > 36:
+      outValue[] = makeJsErrorValue(rt, "RangeError",
+        "toString() radix must be between 2 and 36")
+      return hostCallThrow
+    let radix = int(trunc(rnum))
+    if radix != 10:
+      outValue[] = hostStringValue(rt,
+        formatNumberRadix(asNumber(args[0]), radix))
+      return 1
   outValue[] = jsToStringValue(rt, args[0])
   return 1
+
+proc numToFixedImpl(p: ProcessState, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint =
+  ## `Number.prototype.toFixed(digits)`: round half up on the
+  ## magnitude (ties to the larger scaled integer, like JS, so
+  ## binary-float artifacts match), digits 0..100, default 0.
+  discard p
+  if argc < 1 or not isNumber(args[0]):
+    return 0
+  let x = asNumber(args[0])
+  var f = 0
+  if argc >= 2 and not isEmpty(args[1]) and not isNullOrUndefined(args[1]):
+    let dn = jsToNumberValue(args[1])
+    if dn == dn and (dn < 0 or dn > 100):
+      outValue[] = makeJsErrorValue(rt, "RangeError",
+        "toFixed() digits argument must be between 0 and 100")
+      return hostCallThrow
+    if dn == dn:
+      f = int(trunc(dn))
+  var body: string
+  if x != x:
+    body = "NaN"
+  elif x == Inf:
+    body = "Infinity"
+  elif x == -Inf:
+    body = "-Infinity"
+  elif abs(x) >= 1e21:
+    body = formatJsNumber(x)
+  else:
+    let scaled = abs(x) * pow(10.0, float64(f))
+    var n = floor(scaled + 0.5)
+    var digits = ""
+    if n == 0:
+      digits = "0"
+    else:
+      while n >= 1:
+        let d = int(n mod 10.0)
+        digits.add(char(ord('0') + d))
+        n = trunc(n / 10.0)
+      var rev = ""
+      for i in countdown(digits.high, 0):
+        rev.add(digits[i])
+      digits = rev
+    while digits.len < f + 1:
+      digits = "0" & digits
+    if f > 0:
+      body = digits[0 ..< digits.len - f] & "." &
+        digits[digits.len - f .. ^1]
+    else:
+      body = digits
+    if x < 0:
+      body = "-" & body
+  outValue[] = hostStringValue(rt, body)
+  1
 
 proc makeSysConsoleLogProc*(p: ProcessState): HostProcImpl =
   ## `__native_sysConsoleLog(argumentsArray, kind)`: formats each
@@ -2276,7 +3040,7 @@ proc makeCallFnProc*(p: ProcessState): HostProcImpl =
     if status == runUncaughtThrow:
       outValue[] = res
       return hostCallThrow
-    if status notin {runDone, runReturn, runSuspended}:
+    if not isRunOkOrSuspended(status):
       outValue[] = makeJsErrorValue(rt, "Error",
         "function invocation failed")
       return hostCallThrow
@@ -2763,10 +3527,81 @@ import thetos/triemap
 
 import ./classlib
 
+# Fixed (name, impl) pairs for the builtin table; built once at
+# startup (module-level let), iterated by `buildBuiltinTable` below.
+let builtinPairs: array[69, tuple[name: string, impl: BuiltinImpl]] = [
+  ("arrPush", arrPushImpl),
+  ("arrPop", arrPopImpl),
+  ("arrJoin", arrJoinImpl),
+  ("arrReverse", arrReverseImpl),
+  ("arrShift", arrShiftImpl),
+  ("arrUnshift", arrUnshiftImpl),
+  ("arrFill", arrFillImpl),
+  ("arrSplice", arrSpliceImpl),
+  ("arrSort", arrSortImpl),
+  ("strCharCodeAt", strCharCodeAtImpl),
+  ("strCharAt", strCharAtImpl),
+  ("strSubstring", strSubstringImpl),
+  ("strSubstr", strSubstrImpl),
+  ("strSplit", strSplitImpl),
+  ("strUpper", strUpperImpl),
+  ("strLower", strLowerImpl),
+  ("strTrim", strTrimImpl),
+  ("strStartsWith", strStartsWithImpl),
+  ("strEndsWith", strEndsWithImpl),
+  ("strRepeat", strRepeatImpl),
+  ("strReplace", strReplaceImpl),
+  ("patRoot", patRootImpl),
+  ("patRootArr", patRootArrImpl),
+  ("isArray", isArrayImpl),
+  ("arrSpread", arrSpreadImpl),
+  ("arrConcat", arrConcatImpl),
+  ("arrTail", arrTailImpl),
+  ("objRest", objRestImpl),
+  ("objSpread", objSpreadImpl),
+  ("deleteProp", deletePropImpl),
+  ("objKeys", objKeysImpl),
+  ("jsSlice", jsSliceImpl),
+  ("jsConcat", jsConcatImpl),
+  ("jsIndexOf", jsIndexOfImpl),
+  ("jsLastIndexOf", jsLastIndexOfImpl),
+  ("jsIncludes", jsIncludesImpl),
+  ("jsAt", jsAtImpl),
+  ("len", lenImpl),
+  ("strTrimStart", strTrimStartImpl),
+  ("strTrimLeft", strTrimLeftImpl),
+  ("strTrimEnd", strTrimEndImpl),
+  ("strTrimRight", strTrimRightImpl),
+  ("strPadStart", strPadStartImpl),
+  ("strPadEnd", strPadEndImpl),
+  ("toStr", toStrImpl),
+  ("numToFixed", numToFixedImpl),
+  ("bytesSubarray", bytesSubarrayImpl),
+  ("bytesSet", bytesSetImpl),
+  ("bytesToString", bytesToStringImpl),
+  ("regexTest", regexTestImpl),
+  ("regexExec", regexExecImpl),
+  ("strMatch", strMatchImpl),
+  ("strSearch", strSearchImpl),
+  ("dvGetInt8", dvGetImpl(1, true, false)),
+  ("dvGetUint8", dvGetImpl(1, false, false)),
+  ("dvGetInt16", dvGetImpl(2, true, false)),
+  ("dvGetUint16", dvGetImpl(2, false, false)),
+  ("dvGetInt32", dvGetImpl(4, true, false)),
+  ("dvGetUint32", dvGetImpl(4, false, false)),
+  ("dvGetFloat32", dvGetImpl(4, false, true)),
+  ("dvGetFloat64", dvGetImpl(8, false, true)),
+  ("dvSetInt8", dvSetImpl(1, false)),
+  ("dvSetUint8", dvSetImpl(1, false)),
+  ("dvSetInt16", dvSetImpl(2, false)),
+  ("dvSetUint16", dvSetImpl(2, false)),
+  ("dvSetInt32", dvSetImpl(4, false)),
+  ("dvSetUint32", dvSetImpl(4, false)),
+  ("dvSetFloat32", dvSetImpl(4, true)),
+  ("dvSetFloat64", dvSetImpl(8, true))]
 proc buildBuiltinTable(): TrieMap[string, BuiltinImpl] =
   result = initTrieMap[string, BuiltinImpl]()
-  let pairs: seq[tuple[name: string, impl: BuiltinImpl]] = @[("arrPush", arrPushImpl), ("arrPop", arrPopImpl), ("arrJoin", arrJoinImpl), ("arrReverse", arrReverseImpl), ("arrShift", arrShiftImpl), ("arrUnshift", arrUnshiftImpl), ("arrFill", arrFillImpl), ("arrSplice", arrSpliceImpl), ("arrSort", arrSortImpl), ("strCharCodeAt", strCharCodeAtImpl), ("strCharAt", strCharAtImpl), ("strSubstring", strSubstringImpl), ("strSubstr", strSubstrImpl), ("strSplit", strSplitImpl), ("strUpper", strUpperImpl), ("strLower", strLowerImpl), ("strTrim", strTrimImpl), ("strStartsWith", strStartsWithImpl), ("strEndsWith", strEndsWithImpl), ("strRepeat", strRepeatImpl), ("strReplace", strReplaceImpl), ("patRoot", patRootImpl), ("patRootArr", patRootArrImpl), ("isArray", isArrayImpl), ("arrSpread", arrSpreadImpl), ("arrConcat", arrConcatImpl), ("arrTail", arrTailImpl), ("objRest", objRestImpl), ("objSpread", objSpreadImpl), ("deleteProp", deletePropImpl), ("objKeys", objKeysImpl), ("jsSlice", jsSliceImpl), ("jsConcat", jsConcatImpl), ("jsIndexOf", jsIndexOfImpl), ("jsLastIndexOf", jsLastIndexOfImpl), ("jsIncludes", jsIncludesImpl), ("jsAt", jsAtImpl), ("len", lenImpl), ("strTrimStart", strTrimStartImpl), ("strTrimLeft", strTrimLeftImpl), ("strTrimEnd", strTrimEndImpl), ("strTrimRight", strTrimRightImpl), ("strPadStart", strPadStartImpl), ("strPadEnd", strPadEndImpl), ("toStr", toStrImpl), ("bytesSubarray", bytesSubarrayImpl), ("bytesSet", bytesSetImpl), ("bytesToString", bytesToStringImpl), ("regexTest", regexTestImpl), ("regexExec", regexExecImpl), ("strMatch", strMatchImpl), ("strSearch", strSearchImpl), ("dvGetInt8", dvGetImpl(1, true, false)), ("dvGetUint8", dvGetImpl(1, false, false)), ("dvGetInt16", dvGetImpl(2, true, false)), ("dvGetUint16", dvGetImpl(2, false, false)), ("dvGetInt32", dvGetImpl(4, true, false)), ("dvGetUint32", dvGetImpl(4, false, false)), ("dvGetFloat32", dvGetImpl(4, false, true)), ("dvGetFloat64", dvGetImpl(8, false, true)), ("dvSetInt8", dvSetImpl(1, false)), ("dvSetUint8", dvSetImpl(1, false)), ("dvSetInt16", dvSetImpl(2, false)), ("dvSetUint16", dvSetImpl(2, false)), ("dvSetInt32", dvSetImpl(4, false)), ("dvSetUint32", dvSetImpl(4, false)), ("dvSetFloat32", dvSetImpl(4, true)), ("dvSetFloat64", dvSetImpl(8, true))]
-  for (name, impl) in pairs:
+  for (name, impl) in builtinPairs:
     result = result.put(name, impl)
   # Coverage: every classlib member row with an impl must resolve.
   for c in classlib.JsBuiltinClasses:
@@ -2789,11 +3624,15 @@ proc buildProtoTable(className: string): TrieMap[string, string] =
   for c in classlib.JsBuiltinClasses:
     if c.name == className:
       for m in c.members:
-        if m.impl.len > 0 and m.impl != "toStr":
+        # String#toString is identity (handled without the table);
+        # Number#toString needs the shared toStr impl (radix).
+        if m.impl.len > 0 and
+            not (className == "String" and m.impl == "toStr"):
           result = result.put(m.jsName, m.impl)
 
 var arrProtoTable = buildProtoTable("Array")
 var strProtoTable = buildProtoTable("String")
+var numProtoTable = buildProtoTable("Number")
 
 var dvProtoTable = initTrieMap[string, string]()
 for (jsName, implName) in [("getInt8", "dvGetInt8"), ("getUint8", "dvGetUint8"),
@@ -2824,6 +3663,9 @@ proc protoImplFor*(v: Value, jsName: string): string =
   elif isStringCellValue(v):
     if strProtoTable.hasKey(jsName):
       return strProtoTable[jsName]
+  elif isNumber(v):
+    if numProtoTable.hasKey(jsName):
+      return numProtoTable[jsName]
   elif isBytesValue(v):
     if bytesProtoTable.hasKey(jsName):
       return bytesProtoTable[jsName]
@@ -2857,7 +3699,7 @@ proc makeBoundMethod*(p: ProcessState, rt: Runtime, recv: Value,
     undefinedValue())
   discard popRoot(rt)
   discard popRoot(rt)
-  if status in {runDone, runReturn, runSuspended}:
+  if isRunOkOrSuspended(status):
     res
   else:
     emptyValue()
@@ -2881,7 +3723,7 @@ proc makeCallMethod*(p: ProcessState, rt: Runtime, fn: Value,
   discard pushRoot(rt, fn)
   let (res, status) = callJsFunction(rt, fn2, [fn], undefinedValue())
   discard popRoot(rt)
-  if status in {runDone, runReturn, runSuspended}:
+  if isRunOkOrSuspended(status):
     res
   else:
     emptyValue()

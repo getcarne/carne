@@ -105,7 +105,7 @@
 #   loud errors). Unknown `.m(...)` calls dispatch dynamically through
 #   the runtime method lookup (same for object-literal methods, which
 #   are now callable)
-# Explicitly rejected with a clear error (JSC fallback: drop `--vanjit`):
+# Explicitly rejected with a clear error (JSC fallback: drop `--vancode`):
 # `import/export`, generators/`yield`,
 # getters/setters, generator methods,
 # tagged templates. Regex literals are supported (openparser/regex
@@ -150,12 +150,10 @@
 # hot loops over those calls blank or runError; single-shot calls
 # are unaffected.
 
-import std/[strutils, tables, unicode]
-import ./vanjit_wires
+import std/[math, strutils, tables, unicode]
+import ./vancode_wires
 import ./classlib
-import ./hostapi
-import pkg/openparser/regex/[parser, compiler]
-import vanjit/frontend/ast
+import vancode/frontend/ast
 
 type
   JsParseError* = object of ValueError
@@ -499,10 +497,60 @@ proc readTok(p: var Parser): Tok =
         of 'n': s.add('\n')
         of 't': s.add('\t')
         of 'r': s.add('\r')
+        of 'b': s.add('\b')
+        of 'f': s.add('\f')
+        of 'v': s.add('\v')
         of '\\': s.add('\\')
         of '"': s.add('"')
         of '\'': s.add('\'')
         of '0': s.add('\0')
+        of '\n': discard # line continuation
+        of '\r':
+          if p.pos + 2 < p.src.len and p.src[p.pos+2] == '\n':
+            inc p.pos
+            inc p.col
+        of 'x':
+          if p.pos + 3 >= p.src.len or p.src[p.pos+2] notin HexDigits or
+              p.src[p.pos+3] notin HexDigits:
+            raise err(Tok(kind: tkString, ln: startLn, col: startCol),
+              "bad hex escape in string literal")
+          s.add(chr(fromHex[int](p.src[p.pos+2 .. p.pos+3])))
+          inc p.pos, 2
+          inc p.col, 2
+        of 'u':
+          if p.pos + 2 < p.src.len and p.src[p.pos+2] == '{':
+            var j = p.pos + 3
+            var hex = ""
+            while j < p.src.len and p.src[j] != '}':
+              hex.add(p.src[j])
+              inc j
+            if j >= p.src.len or hex.len == 0 or hex.len > 6:
+              raise err(Tok(kind: tkString, ln: startLn, col: startCol),
+                "bad unicode escape in string literal")
+            for c in hex:
+              if c notin HexDigits:
+                raise err(Tok(kind: tkString, ln: startLn, col: startCol),
+                  "bad unicode escape in string literal")
+            let cp = fromHex[int](hex)
+            if cp > 0x10FFFF:
+              raise err(Tok(kind: tkString, ln: startLn, col: startCol),
+                "bad unicode escape in string literal")
+            s.add(toUTF8(Rune(cp)))
+            let adv = (j + 1) - p.pos - 2
+            inc p.pos, adv
+            inc p.col, adv
+          else:
+            if p.pos + 5 >= p.src.len:
+              raise err(Tok(kind: tkString, ln: startLn, col: startCol),
+                "bad unicode escape in string literal")
+            for k in 2..5:
+              if p.src[p.pos+k] notin HexDigits:
+                raise err(Tok(kind: tkString, ln: startLn, col: startCol),
+                  "bad unicode escape in string literal")
+            let cp = fromHex[int](p.src[p.pos+2 .. p.pos+5])
+            s.add(toUTF8(Rune(cp)))
+            inc p.pos, 4
+            inc p.col, 4
         else:
           s.add(nx)
         inc p.pos, 2
@@ -539,7 +587,7 @@ proc readTok(p: var Parser): Tok =
         raise (ref JsParseError)(msg: "bad numeric literal", ln: startLn, col: startCol)
       if j < p.src.len and p.src[j] == 'n':
         raise (ref JsParseError)(msg: "BigInt literals are not yet supported " &
-          "in the vanjit engine (run without --vanjit to use JavaScriptCore)",
+          "in the vancode engine (run without --vancode to use JavaScriptCore)",
           ln: startLn, col: startCol)
       try:
         let v = parseRadixInt(digits, base)
@@ -568,7 +616,7 @@ proc readTok(p: var Parser): Tok =
         hasDot = true
     if j < p.src.len and p.src[j] == 'n':
       raise (ref JsParseError)(msg: "BigInt literals are not yet supported " &
-        "in the vanjit engine (run without --vanjit to use JavaScriptCore)",
+        "in the vancode engine (run without --vancode to use JavaScriptCore)",
         ln: startLn, col: startCol)
     var lex = p.src[p.pos ..< j]
     # numeric separators have no value
@@ -957,8 +1005,8 @@ proc checkLabelRef(p: var Parser, lt: Tok, node: Node,
   if not p.labels[idx].isLoop:
     raise err(lt, "'" & lt.s & "' labels a " &
       (if isContinue: "non-loop construct: 'continue <label>'" else: "non-loop construct: 'break <label>'") &
-      " is not yet supported in the vanjit engine (labels work on " &
-      "loops; run without --vanjit to use JavaScriptCore)")
+      " is not yet supported in the vancode engine (labels work on " &
+      "loops; run without --vancode to use JavaScriptCore)")
   node
 
 proc collectLabelRefs(n: Node, label: string, needBrk, needCont: var bool) =
@@ -1094,7 +1142,7 @@ proc applyLabel(p: var Parser, lt: Tok, stmt: Node, isLoop: bool): Node =
   if not isLoop:
     raise err(lt, "label '" & lt.s & "' is on a non-loop statement: " &
       "labeled `break`/`continue` is only supported on loops in the " &
-      "vanjit engine (run without --vanjit to use JavaScriptCore)")
+      "vancode engine (run without --vancode to use JavaScriptCore)")
   # Locate the target loop: the statement itself, or the trailing
   # `while` of a for-desugar wrapper block (init/let decls first).
   var target: Node = nil
@@ -1106,7 +1154,7 @@ proc applyLabel(p: var Parser, lt: Tok, stmt: Node, isLoop: bool): Node =
   else:
     raise err(lt, "label '" & lt.s & "' is on a non-loop statement: " &
       "labeled `break`/`continue` is only supported on loops in the " &
-      "vanjit engine (run without --vanjit to use JavaScriptCore)")
+      "vancode engine (run without --vancode to use JavaScriptCore)")
   let brk = ast.newIdent("__brk" & lt.s & $p.tmpSeq)
   inc p.tmpSeq
   let cont = ast.newIdent("__cont" & lt.s & $p.tmpSeq)
@@ -1183,7 +1231,7 @@ proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
   ## left-associative via the caller loop.
   if rhs.kind != nkIdent:
     raise err(t, "only `instanceof` with a plain constructor name is " &
-      "supported in the vanjit engine (run without --vanjit to use " &
+      "supported in the vancode engine (run without --vancode to use " &
       "JavaScriptCore)")
   if rhs.ident in ["Date"]:
     # No Date values exist in the subset; pass the name so the
@@ -1604,6 +1652,8 @@ proc inferTy(p: Parser, n: Node): JsTy =
   of nkCall:
     if n.len == 0 or n[0].kind != nkIdent:
       return jtUnknown
+    if n[0].ident == "require":
+      return jtRequire
     let lowered = n[0].ident.toLowerAscii()
     # Class-table impls first (single source of truth for their static
     # result types); the residual list below covers operators, globals,
@@ -1893,8 +1943,11 @@ proc parseTemplateLit(p: var Parser, inner: string, ln, col: int): Node =
   for (isExpr, text) in parts:
     if isExpr:
       var sub = Parser(src: text, pos: 0, ln: ln, col: col,
-        regexAllowed: true)
+        regexAllowed: true, asyncDepth: p.asyncDepth,
+        allowTopAwait: p.allowTopAwait, tyEnv: p.tyEnv)
       let e = sub.parseExpr()
+      if sub.hasTopAwait:
+        p.hasTopAwait = true
       if sub.peek().kind != tkEof:
         raise err(sub.peek(),
           "unexpected token in template substitution")
@@ -2072,7 +2125,7 @@ proc parsePrimary(p: var Parser): Node =
   # at the top level of an entry script (wrapped async there).
   if p.peek().kind == tkIdent and p.peek().s == "await" and
       (p.asyncDepth > 0 or p.allowTopAwait):
-    let at = p.next()
+    discard p.next()
     if p.asyncDepth == 0:
       p.hasTopAwait = true
     let operand = p.parsePostfix(p.parsePrimary())
@@ -2147,15 +2200,19 @@ proc parsePrimary(p: var Parser): Node =
         "top-level await in the entry script) in the native engine")
     if t.s == "yield":
       raise err(t, "'yield' is not yet supported in the native " &
-        "engine (run without --vanjit to use JavaScriptCore)")
+        "engine (run without --vancode to use JavaScriptCore)")
     if t.s == "Promise":
       # The Promise constructor object (host-built per run, like the
       # Error family); a user binding named Promise is shadowed at
       # use sites, like the timer globals.
       return ast.newTree(nkCall,
         ast.newIdent("__promiseCtorObj", t.ln, t.col))
+    if t.s == "NaN" and t.s notin p.tyEnv:
+      return ast.newFloatLit(NaN)
+    if t.s == "Infinity" and t.s notin p.tyEnv:
+      return ast.newFloatLit(Inf)
     if t.s in ["Math", "JSON", "Object", "Array", "String", "Number",
-        "Boolean", "console", "process", "print", "Uint8Array",
+        "Boolean", "console", "process", "print", "globalThis", "Uint8Array",
         "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView",
         "setTimeout", "setInterval", "clearTimeout", "clearInterval"]:
       # Libsystem singletons (real objects from the system module);
@@ -2171,6 +2228,7 @@ proc parsePrimary(p: var Parser): Node =
         of "Number": "__sysNumber"
         of "console": "__sysConsole"
         of "process": "__sysProcess"
+        of "globalThis": "__sysGlobalThis"
         of "print": "__sysPrint"
         of "Uint8Array": "__sysUint8Array"
         of "Uint8ClampedArray": "__sysUint8ClampedArray"
@@ -2194,10 +2252,20 @@ proc parsePrimary(p: var Parser): Node =
     # to their lowered constructor (`__cls<cid>_new`); anything else
     # keeps the factory-call semantics.
     discard p.next()
-    let nt = p.next()
-    if nt.kind != tkIdent:
-      raise err(nt, "only `new F()` on plain names is supported in " &
-        "the vanjit engine (run without --vanjit to use JavaScriptCore)")
+    var calleeNode: Node = nil
+    var nt: Tok
+    if p.atPunct("("):
+      # `new (expr)(...)`: arbitrary constructor expression, lowered
+      # through the same `__jsNew` host path as plain names.
+      discard p.next()
+      calleeNode = p.parseExpr()
+      p.expectPunct(")")
+      nt = Tok(kind: tkIdent, s: "", ln: calleeNode.ln, col: calleeNode.col)
+    else:
+      nt = p.next()
+      if nt.kind != tkIdent:
+        raise err(nt, "only `new F()` on plain names is supported in " &
+          "the vancode engine (run without --vancode to use JavaScriptCore)")
     var args: seq[Node] = @[]
     if p.atPunct("("):
       discard p.next()
@@ -2208,6 +2276,10 @@ proc parsePrimary(p: var Parser): Node =
             discard p.next()
           else: break
       p.expectPunct(")")
+    if calleeNode != nil:
+      result = ast.newTree(nkJsNew, calleeNode)
+      for a in args: result.add(a)
+      return result
     if nt.s == "Promise":
       # `new Promise(executor)` -> host deferred factory call.
       result = ast.newTree(nkCall,
@@ -2282,8 +2354,8 @@ proc parsePrimary(p: var Parser): Node =
       raise err(t, "expected `(` or `.method` after 'super'")
   of tkInstanceof:
     raise err(t, "'instanceof' needs a left-hand value " &
-      "(like `x instanceof Array`) in the vanjit engine (run without " &
-      "--vanjit to use JavaScriptCore)")
+      "(like `x instanceof Array`) in the vancode engine (run without " &
+      "--vancode to use JavaScriptCore)")
   of tkFunction:
     result = p.parseFunctionExpr()
   of tkPunct:
@@ -2382,7 +2454,7 @@ proc parsePrimary(p: var Parser): Node =
             else: break
           if p.peek().kind == tkOp and p.peek().s == "*":
             raise err(p.peek(), "generator methods are not yet supported " &
-              "in the vanjit engine (run without --vanjit to use JavaScriptCore)")
+              "in the vancode engine (run without --vancode to use JavaScriptCore)")
           var kt = p.next()
           # `async m() {}`: async marker + ident + `(` is an async
           # method; otherwise `async` is a plain key.
@@ -2395,7 +2467,7 @@ proc parsePrimary(p: var Parser): Node =
           if not asyncM and kt.kind == tkIdent and
               kt.s in ["get", "set"] and p.peek().kind == tkIdent:
             raise err(kt, "object getters and setters are " &
-              "not yet supported in the vanjit engine (run without --vanjit to use JavaScriptCore)")
+              "not yet supported in the vancode engine (run without --vancode to use JavaScriptCore)")
           # method shorthand: `m() {}`, `"m"() {}`, `0() {}`, `[k]() {}`.
           # A `(` after the key name can only be a method (properties
           # need `:`), so there is no ambiguity with plain keys.
@@ -2532,7 +2604,7 @@ proc parsePrimary(p: var Parser): Node =
     raise err(t, "unexpected end of input")
   of tkIn:
     raise err(t, "'in' needs a left-hand value (like `k in obj`) " &
-      "in the vanjit engine (run without --vanjit to use JavaScriptCore)")
+      "in the vancode engine (run without --vancode to use JavaScriptCore)")
   else:
     raise err(t, "unexpected '" & t.s & "'")
 
@@ -2600,6 +2672,13 @@ proc desugarCallbackMethod(obj: Node, m: string, args: seq[Node],
   ## loop invokes the (first-class) callback value, and the final
   ## expression statement yields the result. A `thisArg` second
   ## argument is ignored (documented caveat).
+  ##
+  ## Runtime guard: plain objects with own methods named like array
+  ## callback methods (db models' `find`, a `filter` export, ...)
+  ## must dispatch dynamically, so the loop desugar only applies
+  ## when the receiver really is an array at runtime. The receiver
+  ## binds to a temp first, so it still evaluates exactly once.
+  let recvBind = cbTmpName("recv")
   let recv = cbTmpName("r")
   let fn = cbTmpName("f")
   let outTmp = cbTmpName("o")
@@ -2610,7 +2689,7 @@ proc desugarCallbackMethod(obj: Node, m: string, args: seq[Node],
   let hasInit = args.len >= 2
   let cbArg = if args.len > 0: args[0] else: ast.newNil()
   var blk = ast.newTree(nkBlock)
-  blk.add(letDecl(ast.newIdent(recv), obj))
+  blk.add(letDecl(ast.newIdent(recv), ast.newIdent(recvBind)))
   blk.add(letDecl(ast.newIdent(fn), cbArg))
   proc idxInit(): Node =
     if backwards:
@@ -2728,8 +2807,14 @@ proc desugarCallbackMethod(obj: Node, m: string, args: seq[Node],
       ast.newTree(nkPrefix, ast.newIdent("not"), ast.newIdent(done)))
   blk.add(ast.newTree(nkWhile, cond, body))
   blk.add(if m == "forEach": ast.newNil() else: ast.newIdent(outTmp))
-  result = ast.newTree(nkIf, ast.newBoolLit(true), blk,
-    ast.newTree(nkBlock, ast.newNil()))
+  let tup = ast.newTree(nkTuple)
+  tup.add(ast.newTree(nkInfix, ast.newIdent("="),
+    ast.newIdent(recvBind), obj))
+  tup.add(ast.newTree(nkIf, patOpNode("isArray", ast.newIdent(recvBind)),
+    blk,
+    ast.newTree(nkBlock,
+      jsDispatch(ast.newIdent(recvBind), ast.newStringLit(m), args, false))))
+  result = tup
 
 proc desugarSortCmp(obj, cmp: Node): Node =
   ## `arr.sort(cmp)` as an insertion-sort `nkIf`-expression block
@@ -2932,16 +3017,16 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     raise err(Tok(kind: tkIdent, s: callee.ident,
         ln: callee.ln, col: callee.col),
       "`" & callee.ident & "` constructors are not " &
-      "supported in the vanjit engine (use array/object literals; " &
-      "run without --vanjit to use JavaScriptCore)")
+      "supported in the vancode engine (use array/object literals; " &
+      "run without --vancode to use JavaScriptCore)")
   if callee.kind == nkIdent and callee.ident == "objAssign":
     # `Object.assign(target, ...sources)`: pack sources so the host
     # proc sees exact arity (target, sources array).
     if args.len == 0:
       raise err(Tok(kind: tkIdent, s: "assign",
           ln: callee.ln, col: callee.col),
-        "`Object.assign` needs a target object in the vanjit engine " &
-        "(run without --vanjit to use JavaScriptCore)")
+        "`Object.assign` needs a target object in the vancode engine " &
+        "(run without --vancode to use JavaScriptCore)")
     var sources: seq[Node] = @[]
     for i in 1 ..< args.len: sources.add(args[i])
     return ast.newTree(nkCall, callee, args[0], arrLit(sources))
@@ -2970,11 +3055,9 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     # the `(` site, which rebuilds dotted calls into this branch for
     # builtins only).
     #
-    # NOTE: vancode itself can resolve `x.m(...)` nim-style (UFCS) when
-    # a proc `m` taking the receiver first is in scope; that lookup
-    # lives in vancode codegen and can be disabled per-build with
-    # `-d:features.vancode.disableUFCS` (JS has no UFCS, so JS
-    # frontends can opt out of nim-style method binding).
+    # NOTE: the new vancode core codegen has no UFCS-style method
+    # resolution (dot calls lower to dynamic property dispatch), so
+    # this desugar is the only method binding JS gets.
     let m = callee[1].ident
     let at = Tok(kind: tkIdent, s: m, ln: callee[1].ln, col: callee[1].col)
     let (found, bm) = desugarBuiltinMethod(callee[0], m, args, at)
@@ -3007,7 +3090,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
     let t = p.peek()
     if t.kind == tkTemplate:
       raise err(t, "tagged templates are not yet supported in the " &
-        "vanjit engine (run without --vanjit to use JavaScriptCore)")
+        "vancode engine (run without --vancode to use JavaScriptCore)")
     if t.kind == tkOp and t.s == "?.":
       discard p.next()
       dyn = true
@@ -3056,7 +3139,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         # name (dynamic dispatch is unsupported)
         if result.kind != nkIdent:
           raise err(f, "optional call is only supported on plain names " &
-            "like `f?.(args)` in the vanjit engine (run without --vanjit " &
+            "like `f?.(args)` in the vancode engine (run without --vancode " &
             "to use JavaScriptCore)")
         var args: seq[Node] = @[]
         if not p.atPunct(")"):
@@ -3082,7 +3165,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           raise err(pf, "expected private name after '#'")
         if p.atPunct("("):
           raise err(pf, "private methods are not yet supported in the " &
-            "vanjit engine (private fields only; run without --vanjit " &
+            "vancode engine (private fields only; run without --vancode " &
             "to use JavaScriptCore)")
         result = ast.newTree(nkCall, ast.newIdent("jsPrivGet"),
           result, ast.newEmpty(), ast.newStringLit(pf.s))
@@ -3102,8 +3185,8 @@ proc parsePostfix(p: var Parser, base: Node): Node =
             if i > 0: supported.add("/")
             supported.add(s.jsName)
           raise err(f, "only `" & result.ident & "." & supported &
-            "` are supported in the vanjit engine (run without " &
-            "--vanjit to use JavaScriptCore)")
+            "` are supported in the vancode engine (run without " &
+            "--vancode to use JavaScriptCore)")
         case st.kind
         of classlib.skConst:
           result = ast.newFloatLit(st.constVal)
@@ -3136,12 +3219,12 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       p.expectPunct(")")
       if result.kind in {nkInt, nkFloat, nkString, nkBool, nkNil}:
         raise err(t, "cannot call a literal value here (only plain named " &
-          "functions can be called in the vanjit engine)")
+          "functions can be called in the vancode engine)")
       if result.kind == nkDot and result.len == 2 and
           result[1].kind == nkIdent:
         if dyn:
           raise err(t, "cannot call an optional-chain result in the native " &
-            "engine (run without --vanjit to use JavaScriptCore)")
+            "engine (run without --vancode to use JavaScriptCore)")
         # Method call on a dynamic read: builtins keep their desugars
         # (rebuilt as a dotted call so `desugarCall` handles arities
         # and callback rejections); everything else dispatches through
@@ -3173,7 +3256,52 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           # array/string receivers still reach builtin rows through
           # jsGetMethod's runtime fallback on the dispatch path.
           let rty = p.inferTy(recv)
-          if rty != jtRequire and (mname in classlib.JsCallbackMethods or
+          var staticCls = ""
+          if recv.kind == nkIdent and recv.ident in
+              ["Math", "JSON", "Object", "Array", "String", "Number"]:
+            staticCls = recv.ident
+          elif recv.kind == nkCall and recv.len >= 1 and
+              recv[0].kind == nkIdent:
+            staticCls = case recv[0].ident
+              of "__sysMath": "Math"
+              of "__sysJson": "JSON"
+              of "__sysObject": "Object"
+              of "__sysArray": "Array"
+              of "__sysString": "String"
+              of "__sysNumber": "Number"
+              else: ""
+          let (staticHost, packMode, staticArity) = if staticCls.len > 0:
+            classlib.staticHostCall(staticCls, mname)
+          else:
+            ("", 0, 0)
+          if staticHost.len > 0:
+            # `Math.floor(x)`, `JSON.stringify(x)`, etc. desugar to
+            # the direct host proc (the optimizing tier classifies
+            # the pure Math ones as intrinsics); the singletons must
+            # not be user-shadowed.
+            result = ast.newTree(nkCall,
+              ast.newIdent(staticHost, t.ln, t.col))
+            case packMode
+            of 1:
+              result.add(arrLit(args))
+            of 2:
+              if args.len > 0:
+                result.add(args[0])
+              else:
+                result.add(ast.newNil())
+              var rest: seq[Node] = @[]
+              for i in 1 ..< args.len:
+                rest.add(args[i])
+              result.add(arrLit(rest))
+            else:
+              # Exact declared arity (the host-call path pops a
+              # fixed slot count): pad missing with nil, drop extras.
+              for i in 0 ..< staticArity:
+                if i < args.len:
+                  result.add(args[i])
+                else:
+                  result.add(ast.newNil())
+          elif rty != jtRequire and (mname in classlib.JsCallbackMethods or
               (mname == "sort" and args.len > 0)):
             # Callback methods desugar to loops for every receiver
             # shape (call/dot receivers are usually array-valued);
@@ -3181,7 +3309,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
             # `map` export wins. Own `map` fields on plain objects
             # are hijacked like other builtin namesakes (documented).
             result = desugarBuiltinMethod(recv, mname, args, at).node
-          elif rty in {jtArray, jtString} or
+          elif rty in {jtArray, jtString, jtInt, jtFloat} or
               (recv.kind in {nkIdent, nkBracket} and rty != jtRequire):
             let (found, bm) = desugarBuiltinMethod(recv, mname,
               args, at)
@@ -3197,7 +3325,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       elif result.kind == nkBracket and result.len == 2:
         if dyn:
           raise err(t, "cannot call an optional-chain result in the native " &
-            "engine (run without --vanjit to use JavaScriptCore)")
+            "engine (run without --vancode to use JavaScriptCore)")
         # Method call on a dynamic subscript: the key is dynamic, so
         # stringify it first, then follow the builtin/static/
         # dynamic-dispatch ladder above.
@@ -3217,7 +3345,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
                (name.stringVal == "sort" and args.len > 0)):
             result = desugarBuiltinMethod(recv, name.stringVal,
               args, at).node
-          elif rty in {jtArray, jtString} or
+          elif rty in {jtArray, jtString, jtInt, jtFloat} or
               (recv.kind in {nkIdent, nkBracket} and rty != jtRequire):
             let (found, bm) = desugarBuiltinMethod(recv,
               name.stringVal, args, at)
@@ -3748,8 +3876,8 @@ proc wrapExits(p: var Parser, n: Node, regions: seq[TryRegion],
     return n
 
 proc unsupportedMsg(what: string): string =
-  what & " is not yet supported in the vanjit engine " &
-    "(run without --vanjit to use JavaScriptCore)"
+  what & " is not yet supported in the vancode engine " &
+    "(run without --vancode to use JavaScriptCore)"
 
 proc parseBlock(p: var Parser): Node =
   p.expectPunct("{")
@@ -3817,7 +3945,7 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
         p.expectPunct("]")
       if p.peek().kind != tkOp or p.peek().s != "=":
         raise err(p.peek(), "expected '=' after destructuring pattern " &
-          "(patterns need an initializer in the vanjit engine)")
+          "(patterns need an initializer in the vancode engine)")
       discard p.next()
       let init = p.parseExpr()
       let check = if isObj: "patRoot" else: "patRootArr"
@@ -4201,14 +4329,14 @@ proc parseClassMember(p: var Parser): Node =
       isStatic = true
     elif nx.kind == tkPunct and nx.s == "{":
       raise err(nx, "static initialization blocks are not yet supported " &
-        "in the vanjit engine (run without --vanjit to use JavaScriptCore)")
+        "in the vancode engine (run without --vancode to use JavaScriptCore)")
   let nt = p.next()
   if nt.kind == tkPunct and nt.s == "[":
     raise err(nt, "computed class member names are not yet supported in " &
-      "the vanjit engine (run without --vanjit to use JavaScriptCore)")
+      "the vancode engine (run without --vancode to use JavaScriptCore)")
   if nt.kind == tkOp and nt.s == "*":
     raise err(nt, "generator methods are not yet supported in the native " &
-      "engine (run without --vanjit to use JavaScriptCore)")
+      "engine (run without --vancode to use JavaScriptCore)")
   var isPriv = false
   var nameTok: Tok
   if nt.kind == tkOp and nt.s == "#":
@@ -4225,11 +4353,11 @@ proc parseClassMember(p: var Parser): Node =
       p.peek().kind == tkIdent and p.peekAt(1).kind == tkPunct and
       p.peekAt(1).s == "(":
     raise err(nameTok, "getters/setters are not yet supported in the " &
-      "vanjit engine (run without --vanjit to use JavaScriptCore)")
+      "vancode engine (run without --vancode to use JavaScriptCore)")
   if p.peek().kind == tkPunct and p.peek().s == "(":
     if isPriv:
       raise err(nameTok, "private methods are not yet supported in the " &
-        "vanjit engine (private fields only; run without --vanjit to " &
+        "vancode engine (private fields only; run without --vancode to " &
         "use JavaScriptCore)")
     discard p.next()
     let (formal, names) = p.parseClassMethodParams()
@@ -4511,7 +4639,7 @@ proc parseStmt(p: var Parser): Node =
         if intok.kind != tkIn:
           raise err(intok, "expected 'in' in for-in loop")
         if isAwait:
-          raise err(t, "'for await' is only valid with 'of' in the vanjit engine")
+          raise err(t, "'for await' is only valid with 'of' in the vancode engine")
         let recv = p.parseExpr()
         let iterHoists = p.flushHoists()
         p.expectPunct(")")
@@ -4530,7 +4658,7 @@ proc parseStmt(p: var Parser): Node =
       if intok.kind != tkIn:
         raise err(intok, "expected 'in' in for-in loop")
       if isAwait:
-        raise err(t, "'for await' is only valid with 'of' in the vanjit engine")
+        raise err(t, "'for await' is only valid with 'of' in the vancode engine")
       let recv = p.parseExpr()
       let iterHoists = p.flushHoists()
       p.expectPunct(")")
@@ -4548,7 +4676,7 @@ proc parseStmt(p: var Parser): Node =
         iterHoists)
     of 'c':
       if isAwait:
-        raise err(t, "'for await' is only valid with 'of' in the vanjit engine")
+        raise err(t, "'for await' is only valid with 'of' in the vancode engine")
       p.prescanLoopDecay(1)
       var initN = ast.newEmpty()
       if not p.atPunct(";"):
@@ -4816,7 +4944,7 @@ proc parseStmt(p: var Parser): Node =
       finBody = p.parseBlock()
     if catchBody.kind == nkEmpty and finBody.kind == nkEmpty:
       raise err(p.peek(), "'try' without 'catch' or 'finally' is not " &
-        "supported in the vanjit engine (run without --vanjit to use " &
+        "supported in the vancode engine (run without --vancode to use " &
         "JavaScriptCore)")
     let node = ast.newTree(nkTry, body, param, catchBody, finBody)
     node.ln = tk.ln
@@ -4831,13 +4959,13 @@ proc parseStmt(p: var Parser): Node =
   of tkCatch, tkFinally:
     let kt = p.next()
     raise err(kt, "'" & kt.s & "' without 'try' is not supported in " &
-      "the vanjit engine (run without --vanjit to use JavaScriptCore)")
+      "the vancode engine (run without --vancode to use JavaScriptCore)")
   of tkCase, tkDefault,
       tkExtends, tkImport, tkExport, tkDebugger, tkWith:
     let kt = p.next()
     if t.kind in {tkCase, tkDefault}:
       raise err(kt, "'" & kt.s & "' outside switch " &
-        "(switch statements are not yet supported in the vanjit engine)")
+        "(switch statements are not yet supported in the vancode engine)")
     raise err(kt, unsupportedMsg("'" & kt.s & "'"))
   else:
     let pa = p.tryParsePatAssign()
@@ -4868,11 +4996,15 @@ proc wrapTopLevelAsync(p: var Parser, nodes: seq[Node]): seq[Node] =
     body.add(n)
   if body.len > 0:
     let last = body[^1]
+    # A trailing `if` statement without `else` completes undefined in
+    # JS; promoting it to a return would leak the condition's last
+    # temp (e.g. the awaited value) as the completion.
     if last.kind in {nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString,
         nkIdent, nkVarTy, nkPrefix, nkPostfix, nkInfix, nkDot,
         nkBracket, nkIndex, nkCall, nkIf, nkAssign, nkDynOp, nkPatOp,
         nkTuple, nkArray, nkObjectStorage, nkAwait, nkJsNew,
-        nkJsCallInd, nkJsCallIndOwn}:
+        nkJsCallInd, nkJsCallIndOwn} and
+        not (last.kind == nkIf and last.len < 3):
       body.children[^1] = ast.newTree(nkReturn, last)
   let gname = p.freshTmp("tla")
   let formal = ast.newTree(nkFormalParams, ast.newIdent("any"))

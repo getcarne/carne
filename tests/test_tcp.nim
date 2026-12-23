@@ -1,10 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/tcp
 
-registerStd("std/tcp", tcp.install)
 
 test "tcp echo roundtrip":
   check runCode(

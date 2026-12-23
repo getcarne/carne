@@ -1,6 +1,6 @@
 # Engine-neutral package and relative CommonJS module resolution.
 #
-# Shared by the JavaScriptCore loader and the native vanjit loader. This
+# Shared by the JavaScriptCore loader and the native vancode loader. This
 # module has no JavaScriptCore dependency; it only maps specs to files and
 # classifies the result.
 

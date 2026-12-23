@@ -1,10 +1,7 @@
 import unittest
 
 import carne
-import carne/modules
-import carne/std/html
 
-registerStd("std/html", html.install)
 
 test "html parse element shape":
   let res = runCode(

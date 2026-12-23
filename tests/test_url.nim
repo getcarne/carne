@@ -2,15 +2,14 @@ import std/os
 import unittest
 
 import carne
-import carne/modules
-import carne/pkg/stdsync
+import carne/pkg/stdstore
 
 let stdHome = getTempDir() / "carne_std_url"
 removeDir(stdHome)
 createDir(stdJsStore(stdHome))
 copyFile(currentSourcePath.parentDir() / ".." / "src" / "carne" /
   "std" / "js" / "url.js", stdJsStore(stdHome) / "url.js")
-initStdDispatcher(stdHome)
+setStdHome(stdHome)
 
 test "url parse exposes parts":
   check runCode(

@@ -29,7 +29,7 @@ const cliSrcDir = currentSourcePath().parentDir()
   ## (clue strips `src/` on install).
 
 const checkoutNimble = cliSrcDir / ".." / ".." / "carne.nimble"
-const installedNimble = cliSrcDir / ".." / "carne.nimble"
+const installedNimble = currentSourcePath().parentDir / ".." / "carne.nimble"
 
 const nimblePath =
   when staticFileExists(checkoutNimble): checkoutNimble
@@ -329,7 +329,7 @@ proc splitScriptArgs*(raw: seq[string]): tuple[cli: seq[string],
     return
   (raw, @[])
 
-const runTailFlagKeys* = ["--vanjit", "--compat", "--isatty",
+const runTailFlagKeys* = ["--vancode", "--vanjit", "--compat", "--isatty",
   "--stack-trace"]
   ## Global run-affecting options honored on either side of the script
   ## path. Everything else after the script (script args, `--help`,
@@ -340,7 +340,7 @@ proc splitTailFlags*(tail: seq[string]): tuple[args: seq[string],
     opts: seq[string]] =
   ## Pulls `runTailFlagKeys` (bare or `=`/`:`-valued) out of a verbatim
   ## script-arg tail. A bare `--` stops extraction: everything from it
-  ## on is positional, so `run x.js -- --vanjit` still hands `--vanjit`
+  ## on is positional, so `run x.js -- --vancode` still hands `--vancode`
   ## to the script.
   var args: seq[string] = @[]
   var opts: seq[string] = @[]
@@ -376,8 +376,8 @@ proc printHelp*(detailed = false) =
   echo label("Scripting:")
   cmdHelp("run <script.js> [args]", "run a .js file (script args pass through verbatim)")
   if detailed:
-    flagHelp("--vanjit", "pure-Nim vanjit interpreter via the JS adapter (experimental, smaller subset; before or after the script)")
-    flagHelp("--stack-trace", "accepted for compatibility (currently ignored by the vanjit engine; before or after the script)")
+    flagHelp("--vancode", "pure-Nim vancode engine (default; --vanjit accepted as legacy alias, before or after the script)")
+    flagHelp("--stack-trace", "accepted for compatibility (currently ignored by the vancode engine; before or after the script)")
   cmdHelp("test [file] [...]", "run tests/**/*.test.js (or the given file)")
   cmdHelp("build [input.nim [output]]", "compile a native addon (.addon)")
   if detailed:

@@ -1,21 +1,11 @@
-# Carne std/qr: QR code generation, decoding and payload builders.
+# Native std/qr provider for the vancode JS engine.
 #
-#   const qr = require("std/qr");
-#   qr.encode("hello")
-#     -> {family, version, width, height, size, ecLevel, mask, svg, terminal, modules}
-#   qr.encode("hello", {family: "micro", ecLevel: "L"}) -> Micro QR symbol
-#   qr.decode(matrix) -> {text, family, version, ecLevel, mask, eci}
-#   qr.wifi("cafe", {password: "secret"}) -> "WIFI:..."
-#   qr.sqrc("public", "private", key) -> encrypted-payload symbol
-#
-# Families: model2 (default), model1, micro, rmqr, aqr (via encodeAqr)
-# and sqrc (Model 2 carrying an encrypted area). Contact cards come from
-# std/vcard (feed its output to encode); image decode stays out of
-# scope: decode reads a clean module grid, e.g. from .modules.
+# QR code generation, decoding and payload builders via openparser.
+# Member bodies mirror `src/carne/std/qr.nim` (the JSC version)
+# through the native bridge. Key params accept a string, a
+# Uint8Array, or a plain byte-number array.
 
-import std/strutils
-
-import javascriptcore
+import std/[math, strutils, tables]
 
 import pkg/openparser/qr/common
 import pkg/openparser/qr/model2
@@ -26,6 +16,11 @@ import pkg/openparser/qr/aqr
 import pkg/openparser/qr/sqrc
 import pkg/openparser/qr/payload
 import pkg/openparser/qr/render
+
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 
 import ../bridge
 
@@ -43,22 +38,27 @@ proc ecName(level: QrEcLevel): string =
   of ecQuartile: "Q"
   of ecHigh: "H"
 
-proc ecLevelArg(ctx: JSContextRef; obj: JSValueRef): QrEcLevel =
+proc optField(opts: HostValue; key: string): HostValue =
+  if opts.kind != hvObject or key notin opts.objVal:
+    return hvUndefined()
+  opts.objVal[key]
+
+proc ecLevelArg(opts: HostValue): QrEcLevel =
   ## Reads {ecLevel?}; absent and undefined both mean M. Raises with a
   ## bare options message (callers add their "fn: " prefix once).
   result = ecMedium
-  if obj == nil:
+  if opts.kind in {hvUndefined, hvNull}:
     return
-  var err = ""
-  let f = getField(ctx, obj, "ecLevel", err)
-  if err != "":
-    raise newException(CatchableError, "options.ecLevel " & err)
-  if f.kind == nvkUndefined:
+  if opts.kind != hvObject:
+    raise newException(CatchableError,
+      "options must be an object")
+  let f = optField(opts, "ecLevel")
+  if f.kind == hvUndefined:
     return
-  if f.kind != nvkString:
+  if f.kind != hvString:
     raise newException(CatchableError,
       "options.ecLevel must be one of L, M, Q, H")
-  case f.s.toUpperAscii()
+  case f.strVal.toUpperAscii()
   of "L":
     result = ecLow
   of "M":
@@ -71,65 +71,46 @@ proc ecLevelArg(ctx: JSContextRef; obj: JSValueRef): QrEcLevel =
     raise newException(CatchableError,
       "options.ecLevel must be one of L, M, Q, H")
 
-proc getOptStr(ctx: JSContextRef; obj: JSValueRef; key: string;
-    val: var string): bool =
-  ## Optional string option. Returns true when present (val set),
-  ## false when absent/undefined. Raises with a bare options message.
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    raise newException(CatchableError, "options." & key & " " & err)
-  if f.kind == nvkUndefined:
-    return false
-  if f.kind != nvkString:
+proc getOptStr(opts: HostValue; key: string): tuple[present: bool,
+    val: string] =
+  ## Optional string option (bare options messages, like JSC).
+  let f = optField(opts, key)
+  if f.kind == hvUndefined:
+    return (false, "")
+  if f.kind != hvString:
     raise newException(CatchableError, "options." & key &
-      " must be a string, got " & jsTypeName(f.kind))
-  val = f.s
-  true
+      " must be a string, got " & hostTypeName(f))
+  (true, f.strVal)
 
-proc getOptInt(ctx: JSContextRef; obj: JSValueRef; key: string;
-    val: var int64): bool =
-  ## Optional integer option (integral floats accepted). Same contract
-  ## as getOptStr.
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    raise newException(CatchableError, "options." & key & " " & err)
-  if f.kind == nvkUndefined:
-    return false
-  try:
-    val = f.asInt(key)
-  except CatchableError:
+proc getOptInt(opts: HostValue; key: string): tuple[present: bool,
+    val: int64] =
+  ## Optional integer option (integral floats accepted).
+  let f = optField(opts, key)
+  if f.kind == hvUndefined:
+    return (false, 0)
+  case f.kind
+  of hvInt:
+    (true, f.intVal)
+  of hvFloat:
+    if f.floatVal == trunc(f.floatVal):
+      (true, int64(f.floatVal))
+    else:
+      raise newException(CatchableError, "options." & key &
+        " must be an integer, got " & hostTypeName(f))
+  else:
     raise newException(CatchableError, "options." & key &
-      " must be an integer, got " & jsTypeName(f.kind))
-  true
+      " must be an integer, got " & hostTypeName(f))
 
-proc getOptBool(ctx: JSContextRef; obj: JSValueRef; key: string;
-    val: var bool): bool =
-  ## Optional boolean option. Same contract as getOptStr.
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    raise newException(CatchableError, "options." & key & " " & err)
-  if f.kind == nvkUndefined:
-    return false
-  if f.kind != nvkBool:
+proc getOptBool(opts: HostValue; key: string): tuple[present: bool,
+    val: bool] =
+  ## Optional boolean option.
+  let f = optField(opts, key)
+  if f.kind == hvUndefined:
+    return (false, false)
+  if f.kind != hvBool:
     raise newException(CatchableError, "options." & key &
-      " must be a boolean, got " & jsTypeName(f.kind))
-  val = f.b
-  true
-
-proc getVersionField(ctx: JSContextRef;
-    obj: JSValueRef): NimValue =
-  ## Raw options.version (possibly undefined) for per-family parsing.
-  ## Raises with a bare options message.
-  result = NimValue(kind: nvkUndefined)
-  if obj == nil:
-    return
-  var err = ""
-  result = getField(ctx, obj, "version", err)
-  if err != "":
-    raise newException(CatchableError, "options.version " & err)
+      " must be a boolean, got " & hostTypeName(f))
+  (true, f.boolVal)
 
 proc parseFamily(s: string): QrFam =
   ## "model2" | "model1" | "micro" | "rmqr", forgiving on separators.
@@ -146,20 +127,19 @@ proc parseFamily(s: string): QrFam =
     raise newException(CatchableError,
       "options.family must be one of model2, model1, micro, rmqr")
 
-proc versionInt(f: NimValue; lo, hi: int; label: string): int =
+proc versionInt(f: HostValue; lo, hi: int; label: string): int =
   ## Integer version pin for Model 2 / Model 1. Raises with a bare,
   ## family-specific range message.
   var v: int64 = 0
   case f.kind
-  of nvkInt:
-    v = f.i
-  of nvkFloat:
-    try:
-      v = f.asInt("options.version")
-    except CatchableError:
+  of hvInt:
+    v = f.intVal
+  of hvFloat:
+    if f.floatVal != trunc(f.floatVal):
       raise newException(CatchableError,
         "options.version for " & label & " must be " &
         $lo & " .. " & $hi)
+    v = int64(f.floatVal)
   else:
     raise newException(CatchableError, "options.version for " &
       label & " must be " & $lo & " .. " & $hi)
@@ -168,10 +148,10 @@ proc versionInt(f: NimValue; lo, hi: int; label: string): int =
       label & " must be " & $lo & " .. " & $hi)
   int(v)
 
-proc parseMicroVersion(f: NimValue): MicroVersion =
+proc parseMicroVersion(f: HostValue): MicroVersion =
   ## "M1" .. "M4" (case-insensitive) or 1 .. 4.
-  if f.kind == nvkString:
-    case f.s.toUpperAscii()
+  if f.kind == hvString:
+    case f.strVal.toUpperAscii()
     of "M1": return mvM1
     of "M2": return mvM2
     of "M3": return mvM3
@@ -206,68 +186,37 @@ proc aqrCoreVersion(outer: int): int =
     inc n, 4
   0
 
-proc matrixModules(ctx: JSContextRef; m: QrMatrix): JSValueRef =
-  ## Nested 0/1 rows for the modules field (feeds qr.decode).
-  var rows: seq[JSValueRef] = @[]
-  for y in 0 ..< m.height:
-    var cols: seq[JSValueRef] = @[]
-    for x in 0 ..< m.width:
-      cols.add(toJS(ctx, if m[x, y]: 1 else: 0))
-    let row = makeJSArray(ctx, cols)
-    if row == nil:
-      return nil
-    rows.add(row)
-  makeJSArray(ctx, rows)
-
-proc matrixResult(ctx: JSContextRef; m: QrMatrix; family, version,
-    ec: string; mask: int; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
+proc matrixResult(m: QrMatrix; family, version,
+    ec: string; mask: int): HostValue =
   ## Shared encode-shape object: {family, version, width, height, size,
-  ## ecLevel, mask, svg, terminal, modules}. nil + JS throw on failure.
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "family", toJS(ctx, family),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "version", toJS(ctx, version),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "width", toJS(ctx, m.width),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "height", toJS(ctx, m.height),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "size", toJS(ctx, m.width),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "ecLevel", toJS(ctx, ec),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "mask", toJS(ctx, mask),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "svg", toJS(ctx, toSvg(m)),
-      fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "terminal", toJS(ctx, toTerminal(m)),
-      fname, exception):
-    return nil
-  let mods = matrixModules(ctx, m)
-  if mods == nil:
-    throwError(ctx, fname & ": could not convert result to JS", exception)
-    return nil
-  if not setPropChecked(ctx, obj, "modules", mods, fname, exception):
-    return nil
-  obj
+  ## ecLevel, mask, svg, terminal, modules}.
+  var obj = initOrderedTable[string, HostValue]()
+  obj["family"] = hvString(family)
+  obj["version"] = hvString(version)
+  obj["width"] = hvInt(int64(m.width))
+  obj["height"] = hvInt(int64(m.height))
+  obj["size"] = hvInt(int64(m.width))
+  obj["ecLevel"] = hvString(ec)
+  obj["mask"] = hvInt(int64(mask))
+  obj["svg"] = hvString(toSvg(m))
+  obj["terminal"] = hvString(toTerminal(m))
+  var rows: seq[HostValue] = @[]
+  for y in 0 ..< m.height:
+    var cols: seq[HostValue] = @[]
+    for x in 0 ..< m.width:
+      cols.add(hvInt(if m[x, y]: 1 else: 0))
+    rows.add(hvArray(cols))
+  obj["modules"] = hvArray(rows)
+  hvObject(obj)
 
-proc doEncodeQr(text: string; fam: QrFam; ec: QrEcLevel; ver: NimValue;
+proc doEncodeQr(text: string; fam: QrFam; ec: QrEcLevel; ver: HostValue;
     mask: int; eci: int64): tuple[m: QrMatrix, version: string] =
-  ## Family dispatch for encode. Raises bare messages; the registerFn
+  ## Family dispatch for encode. Raises bare messages; the member
   ## adds its prefix once.
   case fam
   of qfModel2:
     var pinned = 0
-    if ver.kind != nvkUndefined:
+    if ver.kind != hvUndefined:
       pinned = versionInt(ver, 1, 40, "Model 2")
     var opts = defaultQrEncodeOptions()
     opts.ecLevel = ec
@@ -280,65 +229,66 @@ proc doEncodeQr(text: string; fam: QrFam; ec: QrEcLevel; ver: NimValue;
     (m, $((m.width - 17) div 4))
   of qfModel1:
     var v = 0
-    if ver.kind != nvkUndefined:
+    if ver.kind != hvUndefined:
       v = versionInt(ver, 0, 12, "Model 1")
     let m = encodeModel1(text, ec, v, mask)
     (m, $((m.width - 17) div 4))
   of qfMicro:
     var mv = mvAuto
-    if ver.kind != nvkUndefined:
+    if ver.kind != hvUndefined:
       mv = parseMicroVersion(ver)
     let m = encodeMicro(text, ec, mv, mask)
     (m, microVersionName(m.width))
   of qfRmqr:
     var name = ""
-    if ver.kind != nvkUndefined:
-      if ver.kind != nvkString:
+    if ver.kind != hvUndefined:
+      if ver.kind != hvString:
         raise newException(CatchableError,
           "options.version for rMQR must be a size designation like \"R11x139\"")
-      name = ver.s
+      name = ver.strVal
     let m = encodeRmqr(text, ec, name)
     (m, rmqrVersionName(m))
 
-proc matrixFromJS(v: NimValue; fname: string): QrMatrix =
+proc matrixFromHost(v: HostValue; fname: string): QrMatrix =
   ## 2D grid of 0/1 (booleans accepted) into a QrMatrix. Raises on
   ## ragged, empty, oversized or non-binary input.
-  if v.kind != nvkArray or v.arr.len == 0:
+  if v.kind != hvArray or v.arrVal.len == 0:
     raise newException(CatchableError,
       fname & ": matrix must be a non-empty array of rows")
-  let h = v.arr.len
+  let h = v.arrVal.len
   if h > 512:
     raise newException(CatchableError,
       fname & ": matrix has too many rows (" & $h & ", cap 512)")
   var w = -1
-  for row in v.arr:
-    if row.kind != nvkArray or row.arr.len == 0:
+  for row in v.arrVal:
+    if row.kind != hvArray or row.arrVal.len == 0:
       raise newException(CatchableError,
         fname & ": matrix rows must be non-empty arrays")
     if w < 0:
-      w = row.arr.len
+      w = row.arrVal.len
       if w > 512:
         raise newException(CatchableError,
           fname & ": matrix has too many columns (" & $w & ", cap 512)")
-    elif row.arr.len != w:
+    elif row.arrVal.len != w:
       raise newException(CatchableError, fname &
-        ": matrix rows have uneven lengths (" & $row.arr.len & " vs " & $w & ")")
-    for cell in row.arr:
+        ": matrix rows have uneven lengths (" & $row.arrVal.len &
+        " vs " & $w & ")")
+    for cell in row.arrVal:
       case cell.kind
-      of nvkBool, nvkInt:
-        if cell.kind == nvkInt and cell.i != 0 and cell.i != 1:
+      of hvBool, hvInt:
+        if cell.kind == hvInt and cell.intVal != 0 and cell.intVal != 1:
           raise newException(CatchableError, fname &
             ": matrix cells must be 0, 1 or boolean")
       else:
         raise newException(CatchableError, fname &
           ": matrix cells must be 0, 1 or boolean, got " &
-          jsTypeName(cell.kind))
+          hostTypeName(cell))
   result = initQrMatrix(w, h)
   for y in 0 ..< h:
     for x in 0 ..< w:
-      let cell = v.arr[y].arr[x]
-      result[x, y] = cell.kind == nvkBool and cell.b or
-        cell.kind == nvkInt and cell.i == 1
+      let cell = v.arrVal[y].arrVal[x]
+      result[x, y] = cell.kind == hvBool and cell.boolVal or
+        cell.kind == hvInt and cell.intVal == 1
 
 proc decodeFamilyName(f: QrFamily): string =
   case f
@@ -363,11 +313,33 @@ proc decodeVersionName(r: QrDecodeResult): string =
   else:
     $r.version
 
-## Builds the std/qr namespace object.
-init proc(module: Module) =
+proc bytesParam(rt: Runtime, v: Value, pname: string): string =
+  ## String-or-byte-array key arg (bridge type-mismatch format).
+  if isStringValue(v):
+    return asString(rt, v)
+  if isBytesValue(v) or isArrayBufferValue(v):
+    let (ok, s) = valueBytes(rt, v)
+    if ok:
+      return s
+  if isArrayValue(v):
+    var data = newString(arrayLength(v))
+    for i in 0 ..< arrayLength(v):
+      let item = arrayGet(v, i)
+      if isInt32(item) or isDouble(item):
+        data[i] = char(uint8(int64(toNumberValue(item)) and 0xFF))
+      else:
+        raise newException(CatchableError,
+          "type mismatch parameter: `" & pname & "`. Got `" &
+          valueTypeName(rt, item) & "`, expected `string`")
+    return data
+  raise newException(CatchableError,
+    "type mismatch parameter: `" & pname & "`. Got `" &
+    valueTypeName(rt, v) & "`, expected `string`")
+
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn encode(text: string, optsObj ?: JSObjectRef):
+    module.registerFn encode(text: string, optsObj ?: HostValue):
       ## qr.encode(text[, {ecLevel, family, version, mask, eci}]) ->
       ## {family, version, width, height, size, ecLevel, mask, svg,
       ## terminal, modules}. family is model2 (default), model1, micro
@@ -379,37 +351,39 @@ init proc(module: Module) =
       var fam = qfModel2
       var mask = -1
       var eci: int64 = 0
-      var ver = NimValue(kind: nvkUndefined)
-      if optsObj != nil:
+      var ver = hvUndefined()
+      if optsObj.kind == hvObject:
         try:
-          level = ecLevelArg(ctx, optsObj)
-          var famStr = ""
-          if getOptStr(ctx, optsObj, "family", famStr):
+          level = ecLevelArg(optsObj)
+          let (hasFam, famStr) = getOptStr(optsObj, "family")
+          if hasFam:
             fam = parseFamily(famStr)
-          ver = getVersionField(ctx, optsObj)
-          var maskV: int64 = -1
-          if getOptInt(ctx, optsObj, "mask", maskV):
+          ver = optField(optsObj, "version")
+          let (hasMask, maskV) = getOptInt(optsObj, "mask")
+          if hasMask:
             if maskV < -1 or maskV > 7:
               raise newException(CatchableError,
                 "options.mask must be 0 .. 7 (-1 = auto)")
             mask = int(maskV)
-          var eciV: int64 = 0
-          if getOptInt(ctx, optsObj, "eci", eciV):
+          let (hasEci, eciV) = getOptInt(optsObj, "eci")
+          if hasEci:
             if eciV < 0:
               raise newException(CatchableError,
                 "options.eci must be a non-negative integer")
             eci = eciV
         except CatchableError as e:
-          throwTypeError(ctx, "encode: " & e.msg, exception)
-          return nil
+          return throwError(ctx, "encode: " & e.msg, exception, "TypeError")
+      elif optsObj.kind notin {hvUndefined, hvNull}:
+        return throwError(ctx, "encode: options must be an object",
+          exception, "TypeError")
       if fam == qfRmqr and mask != -1:
-        throwTypeError(ctx, "encode: options.mask is not supported for rMQR",
-          exception)
-        return nil
+        return throwError(ctx,
+          "encode: options.mask is not supported for rMQR", exception,
+          "TypeError")
       if eci != 0 and fam != qfModel2:
-        throwTypeError(ctx, "encode: options.eci is only supported for Model 2",
-          exception)
-        return nil
+        return throwError(ctx,
+          "encode: options.eci is only supported for Model 2", exception,
+          "TypeError")
       try:
         let (m, version) = doEncodeQr(text, fam, level, ver, mask, eci)
         let famName = case fam
@@ -417,39 +391,38 @@ init proc(module: Module) =
           of qfModel1: "model1"
           of qfMicro: "micro"
           of qfRmqr: "rmqr"
-        matrixResult(ctx, m, famName, version, ecName(level), mask,
-          "encode", exception)
+        toJS(ctx, matrixResult(m, famName, version, ecName(level), mask))
       except CatchableError as e:
-        throwTypeError(ctx, "encode: " & e.msg, exception)
-        nil
+        return throwError(ctx, "encode: " & e.msg, exception, "TypeError")
 
     module.registerFn encodeAqr(mainPayload: string, ringPayload: string,
-        optsObj ?: JSObjectRef):
+        optsObj ?: HostValue):
       ## qr.encodeAqr(mainPayload, ringPayload[, {ecLevel, version}]) ->
       ## encode-shape object with family "aqr": a Model 2 core plus a
       ## data ring around it. version pins the core Model 2 version.
       var level = ecMedium
       var pinned = 0
-      if optsObj != nil:
+      if optsObj.kind == hvObject:
         try:
-          level = ecLevelArg(ctx, optsObj)
-          let ver = getVersionField(ctx, optsObj)
-          if ver.kind != nvkUndefined:
+          level = ecLevelArg(optsObj)
+          let ver = optField(optsObj, "version")
+          if ver.kind != hvUndefined:
             pinned = versionInt(ver, 0, 40, "AQR core")
         except CatchableError as e:
-          throwTypeError(ctx, "encodeAqr: " & e.msg, exception)
-          return nil
+          return throwError(ctx, "encodeAqr: " & e.msg, exception,
+            "TypeError")
+      elif optsObj.kind notin {hvUndefined, hvNull}:
+        return throwError(ctx, "encodeAqr: options must be an object",
+          exception, "TypeError")
       try:
         let m = encodeAqr(mainPayload, ringPayload, level, pinned)
         let core = aqrCoreVersion(m.width)
         let version = if core > 0: $core else: $m.width
-        matrixResult(ctx, m, "aqr", version, ecName(level), -1,
-          "encodeAqr", exception)
+        toJS(ctx, matrixResult(m, "aqr", version, ecName(level), -1))
       except CatchableError as e:
-        throwTypeError(ctx, "encodeAqr: " & e.msg, exception)
-        nil
+        return throwError(ctx, "encodeAqr: " & e.msg, exception, "TypeError")
 
-    module.registerFn decode(matrix: NimValue, optsObj ?: JSObjectRef):
+    module.registerFn decode(matrix: HostValue, optsObj ?: HostValue):
       ## qr.decode(matrix[, {family}]) -> {text, family, version,
       ## ecLevel, mask, eci} (plus ring for AQR). matrix is an array of
       ## equal-length rows of 0/1 (booleans work too), e.g. from
@@ -457,26 +430,28 @@ init proc(module: Module) =
       ## pass family ("model2", "model1", "micro", "rmqr", "aqr") to
       ## pin it.
       var famName = ""
-      if optsObj != nil:
+      if optsObj.kind == hvObject:
         try:
-          discard getOptStr(ctx, optsObj, "family", famName)
+          let (hasFam, famVal) = getOptStr(optsObj, "family")
+          if hasFam:
+            famName = famVal
         except CatchableError as e:
-          throwTypeError(ctx, "decode: " & e.msg, exception)
-          return nil
+          return throwError(ctx, "decode: " & e.msg, exception, "TypeError")
+      elif optsObj.kind notin {hvUndefined, hvNull}:
+        return throwError(ctx, "decode: options must be an object",
+          exception, "TypeError")
       if famName.len > 0 and famName.toLowerAscii() notin
           ["model2", "model-2", "m2", "qr", "model1", "model-1", "m1",
            "micro", "microqr", "micro-qr", "micro-qr-code", "rmqr",
            "r-mqr", "rectangular", "rectangular-micro", "aqr"]:
-        throwTypeError(ctx, "decode: options.family must be one of model2, " &
-          "model1, micro, rmqr, aqr", exception)
-        return nil
+        return throwError(ctx, "decode: options.family must be one of " &
+          "model2, model1, micro, rmqr, aqr", exception, "TypeError")
       let famKey = famName.toLowerAscii()
       var m: QrMatrix
       try:
-        m = matrixFromJS(matrix, "decode")
+        m = matrixFromHost(matrix, "decode")
       except CatchableError as e:
-        throwTypeError(ctx, e.msg, exception)
-        return nil
+        return throwError(ctx, e.msg, exception, "TypeError")
       let square = m.width == m.height
       var res: QrDecodeResult
       var ring = ""
@@ -525,82 +500,73 @@ init proc(module: Module) =
           except CatchableError:
             discard
       except CatchableError as e:
-        throwTypeError(ctx, "decode: " & e.msg, exception)
-        return nil
+        return throwError(ctx, "decode: " & e.msg, exception, "TypeError")
       if not found:
         if famKey.len > 0:
-          throwError(ctx, "decode: matrix is not a readable " & famName &
-            " symbol", exception)
-        else:
-          throwError(ctx, "decode: no readable QR symbol in matrix",
-            exception)
-        return nil
-      let obj = newObject(ctx)
-      if not setPropChecked(ctx, obj, "text", toJS(ctx, res.text),
-          "decode", exception):
-        return nil
+          return throwError(ctx, "decode: matrix is not a readable " &
+            famName & " symbol", exception)
+        return throwError(ctx, "decode: no readable QR symbol in matrix",
+          exception)
+      var obj = initOrderedTable[string, HostValue]()
+      obj["text"] = hvString(res.text)
       let famStr = if viaAqr: "aqr" else: decodeFamilyName(res.family)
-      if not setPropChecked(ctx, obj, "family", toJS(ctx, famStr),
-          "decode", exception):
-        return nil
-      if not setPropChecked(ctx, obj, "version",
-          toJS(ctx, decodeVersionName(res)), "decode", exception):
-        return nil
-      if not setPropChecked(ctx, obj, "ecLevel",
-          toJS(ctx, ecName(res.ecLevel)), "decode", exception):
-        return nil
-      if not setPropChecked(ctx, obj, "mask", toJS(ctx, res.mask),
-          "decode", exception):
-        return nil
-      if not setPropChecked(ctx, obj, "eci", toJS(ctx, res.eci),
-          "decode", exception):
-        return nil
+      obj["family"] = hvString(famStr)
+      obj["version"] = hvString(decodeVersionName(res))
+      obj["ecLevel"] = hvString(ecName(res.ecLevel))
+      obj["mask"] = hvInt(int64(res.mask))
+      obj["eci"] = hvInt(int64(res.eci))
       if famStr == "aqr":
-        if not setPropChecked(ctx, obj, "ring", toJS(ctx, ring),
-            "decode", exception):
-          return nil
-      obj
+        obj["ring"] = hvString(ring)
+      toJS(ctx, hvObject(obj))
 
-    module.registerFn wifi(ssid: string, optsObj ?: JSObjectRef):
+    module.registerFn wifi(ssid: string, optsObj ?: HostValue):
       ## qr.wifi(ssid[, {password, encryption, hidden}]) -> string
       ## ("WIFI:..."). encryption is WPA, WEP or nopass; an empty
       ## password implies nopass. hidden marks the network hidden.
       var password = ""
       var encryption = "WPA"
       var hidden = false
-      if optsObj != nil:
+      if optsObj.kind == hvObject:
         try:
-          discard getOptStr(ctx, optsObj, "password", password)
-          discard getOptStr(ctx, optsObj, "encryption", encryption)
-          discard getOptBool(ctx, optsObj, "hidden", hidden)
+          let (hasPw, pwVal) = getOptStr(optsObj, "password")
+          if hasPw:
+            password = pwVal
+          let (hasEnc, encVal) = getOptStr(optsObj, "encryption")
+          if hasEnc:
+            encryption = encVal
+          let (hasHidden, hiddenVal) = getOptBool(optsObj, "hidden")
+          if hasHidden:
+            hidden = hiddenVal
         except CatchableError as e:
-          throwTypeError(ctx, "wifi: " & e.msg, exception)
-          return nil
+          return throwError(ctx, "wifi: " & e.msg, exception, "TypeError")
+      elif optsObj.kind notin {hvUndefined, hvNull}:
+        return throwError(ctx, "wifi: options must be an object",
+          exception, "TypeError")
       try:
         toJS(ctx, makeWifi(ssid, password, encryption, hidden))
       except CatchableError as e:
-        throwTypeError(ctx, "wifi: " & e.msg, exception)
-        nil
+        return throwError(ctx, "wifi: " & e.msg, exception, "TypeError")
 
-    module.registerFn mecard(name: string, optsObj ?: JSObjectRef):
+    module.registerFn mecard(name: string, optsObj ?: HostValue):
       ## qr.mecard(name[, {phone, email, url}]) -> string
       ## ("MECARD:...").
       var phone = ""
       var email = ""
       var url = ""
-      if optsObj != nil:
+      if optsObj.kind == hvObject:
         try:
-          discard getOptStr(ctx, optsObj, "phone", phone)
-          discard getOptStr(ctx, optsObj, "email", email)
-          discard getOptStr(ctx, optsObj, "url", url)
+          phone = getOptStr(optsObj, "phone").val
+          email = getOptStr(optsObj, "email").val
+          url = getOptStr(optsObj, "url").val
         except CatchableError as e:
-          throwTypeError(ctx, "mecard: " & e.msg, exception)
-          return nil
+          return throwError(ctx, "mecard: " & e.msg, exception, "TypeError")
+      elif optsObj.kind notin {hvUndefined, hvNull}:
+        return throwError(ctx, "mecard: options must be an object",
+          exception, "TypeError")
       try:
         toJS(ctx, makeMecard(name, phone, email, url))
       except CatchableError as e:
-        throwTypeError(ctx, "mecard: " & e.msg, exception)
-        nil
+        return throwError(ctx, "mecard: " & e.msg, exception, "TypeError")
 
     module.registerFn url(url: string):
       ## qr.url(url) -> string. A bare domain gains an https:// scheme;
@@ -608,52 +574,54 @@ init proc(module: Module) =
       try:
         toJS(ctx, makeUrl(url))
       except CatchableError as e:
-        throwTypeError(ctx, "url: " & e.msg, exception)
-        nil
+        return throwError(ctx, "url: " & e.msg, exception, "TypeError")
 
     module.registerFn sms(phone: string, message ?: string):
       ## qr.sms(phone[, message]) -> string ("SMSTO:...").
       try:
         toJS(ctx, makeSms(phone, message))
       except CatchableError as e:
-        throwTypeError(ctx, "sms: " & e.msg, exception)
-        nil
+        return throwError(ctx, "sms: " & e.msg, exception, "TypeError")
 
-    module.registerFn email(to: string, optsObj ?: JSObjectRef):
+    module.registerFn email(to: string, optsObj ?: HostValue):
       ## qr.email(to[, {subject, body}]) -> string ("mailto:...").
       var subject = ""
       var body = ""
-      if optsObj != nil:
+      if optsObj.kind == hvObject:
         try:
-          discard getOptStr(ctx, optsObj, "subject", subject)
-          discard getOptStr(ctx, optsObj, "body", body)
+          subject = getOptStr(optsObj, "subject").val
+          body = getOptStr(optsObj, "body").val
         except CatchableError as e:
-          throwTypeError(ctx, "email: " & e.msg, exception)
-          return nil
+          return throwError(ctx, "email: " & e.msg, exception, "TypeError")
+      elif optsObj.kind notin {hvUndefined, hvNull}:
+        return throwError(ctx, "email: options must be an object",
+          exception, "TypeError")
       try:
         toJS(ctx, makeEmail(to, subject, body))
       except CatchableError as e:
-        throwTypeError(ctx, "email: " & e.msg, exception)
-        nil
+        return throwError(ctx, "email: " & e.msg, exception, "TypeError")
 
     module.registerFn sqrc(publicData: string, privateData: string,
-        key: JSValueRef, optsObj ?: JSObjectRef):
+        key: Value, optsObj ?: HostValue):
       ## qr.sqrc(publicData, privateData, key[, {ecLevel, extended}]) ->
       ## encode-shape object with family "sqrc": a Model 2 symbol whose
-      ## private area opens only with the key (string or Uint8Array).
+      ## private area opens only with the key (string or byte array).
       var keyBytes: string
-      if not readBytesParam(ctx, key, "sqrc", "key", docBlock, exception,
-          keyBytes):
-        return nil
+      try:
+        keyBytes = bytesParam(ctx, key, "key")
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception, "TypeError")
       var level = ecMedium
       var extended = false
-      if optsObj != nil:
+      if optsObj.kind == hvObject:
         try:
-          level = ecLevelArg(ctx, optsObj)
-          discard getOptBool(ctx, optsObj, "extended", extended)
+          level = ecLevelArg(optsObj)
+          extended = getOptBool(optsObj, "extended").val
         except CatchableError as e:
-          throwTypeError(ctx, "sqrc: " & e.msg, exception)
-          return nil
+          return throwError(ctx, "sqrc: " & e.msg, exception, "TypeError")
+      elif optsObj.kind notin {hvUndefined, hvNull}:
+        return throwError(ctx, "sqrc: options must be an object",
+          exception, "TypeError")
       try:
         var opts = defaultQrEncodeOptions()
         opts.ecLevel = level
@@ -664,34 +632,28 @@ init proc(module: Module) =
           else:
             encodeSqrc(publicData, privateData, newSeq[byte](), opts,
               extended)
-        matrixResult(ctx, m, "sqrc", $((m.width - 17) div 4),
-          ecName(level), -1, "sqrc", exception)
+        toJS(ctx, matrixResult(m, "sqrc", $((m.width - 17) div 4),
+          ecName(level), -1))
       except CatchableError as e:
-        throwTypeError(ctx, "sqrc: " & e.msg, exception)
-        nil
+        return throwError(ctx, "sqrc: " & e.msg, exception, "TypeError")
 
-    module.registerFn unsqrc(text: string, key: JSValueRef):
+    module.registerFn unsqrc(text: string, key: Value):
       ## qr.unsqrc(text, key) -> {ok, publicText, privateText}. Opens a
       ## scanned SQRC payload; privateText is empty when the key is
       ## wrong (ok stays true, the public area still reads).
       var keyBytes: string
-      if not readBytesParam(ctx, key, "unsqrc", "key", docBlock, exception,
-          keyBytes):
-        return nil
+      try:
+        keyBytes = bytesParam(ctx, key, "key")
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception, "TypeError")
       let r =
         if keyBytes.len > 0:
           decodeSqrcText(text,
             keyBytes.toOpenArrayByte(0, keyBytes.high))
         else:
           decodeSqrcText(text, newSeq[byte]())
-      let obj = newObject(ctx)
-      if not setPropChecked(ctx, obj, "ok", toJS(ctx, r.ok),
-          "unsqrc", exception):
-        return nil
-      if not setPropChecked(ctx, obj, "publicText",
-          toJS(ctx, r.publicText), "unsqrc", exception):
-        return nil
-      if not setPropChecked(ctx, obj, "privateText",
-          toJS(ctx, r.privateText), "unsqrc", exception):
-        return nil
-      obj
+      var obj = initOrderedTable[string, HostValue]()
+      obj["ok"] = hvBool(r.ok)
+      obj["publicText"] = hvString(r.publicText)
+      obj["privateText"] = hvString(r.privateText)
+      toJS(ctx, hvObject(obj))

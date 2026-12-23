@@ -1,5 +1,5 @@
 # Pure package/module path helpers shared by the JavaScriptCore and
-# native vanjit loaders. No JavaScriptCore dependency.
+# native vancode loaders. No JavaScriptCore dependency.
 
 import std/[os, strutils]
 

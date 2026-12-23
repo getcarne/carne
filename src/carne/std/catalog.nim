@@ -1,10 +1,9 @@
 # Pure catalog of native std module names.
 #
-# The vanjit JS engine serves these from Nim providers registered in
-# `jsnative/native_std_registry.nim`; the JSC engine serves them from
-# the JavaScriptCore bridge modules in `std/`. Keeping the names in a
-# pure module lets the loaders classify specs without importing
-# javascriptcore or pulling the full std implementation graph.
+# The vancode JS engine serves these from Nim providers in this
+# directory, registered by `std/all.nim`. Keeping the names in a pure
+# module lets the loaders classify specs without pulling the full std
+# implementation graph.
 
 const nativeStdNames* = [
   "std/env", "std/os", "std/archive", "std/yaml", "std/toml", "std/ical",

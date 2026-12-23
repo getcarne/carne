@@ -68,19 +68,19 @@ test "splitScriptArgs splits bare script paths, not commands":
   removeDir(dir)
 
 test "splitTailFlags honors run flags anywhere, keeps script args":
-  check splitTailFlags(@["--vanjit"]) == (@[], @["--vanjit"])
-  check splitTailFlags(@["foo", "--vanjit", "bar"]) ==
-    (@["foo", "bar"], @["--vanjit"])
-  check splitTailFlags(@["--vanjit=false", "--isatty:0"]) ==
-    (@[], @["--vanjit=false", "--isatty:0"])
-  check splitTailFlags(@["foo", "--vanjit", "--compat", "bar"]) ==
-    (@["foo", "bar"], @["--vanjit", "--compat"])
+  check splitTailFlags(@["--vancode"]) == (@[], @["--vancode"])
+  check splitTailFlags(@["foo", "--vancode", "bar"]) ==
+    (@["foo", "bar"], @["--vancode"])
+  check splitTailFlags(@["--vancode=false", "--isatty:0"]) ==
+    (@[], @["--vancode=false", "--isatty:0"])
+  check splitTailFlags(@["foo", "--vancode", "--compat", "bar"]) ==
+    (@["foo", "bar"], @["--vancode", "--compat"])
   check splitTailFlags(@["--compat", "--format", "json"]) ==
     (@["--format", "json"], @["--compat"])
   check splitTailFlags(@["--help", "--unknown", "--name", "ada"]) ==
     (@["--help", "--unknown", "--name", "ada"], @[])
-  check splitTailFlags(@["--", "--vanjit"]) ==
-    (@["--", "--vanjit"], @[])
+  check splitTailFlags(@["--", "--vancode"]) ==
+    (@["--", "--vancode"], @[])
   check splitTailFlags(@[]) == (@[], @[])
   check splitTailFlags(@["foo", "--stack-trace", "bar"]) ==
     (@["foo", "bar"], @["--stack-trace"])

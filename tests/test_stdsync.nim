@@ -7,9 +7,7 @@ import unittest
 import pkg/nimcypher/hash
 
 import carne
-import carne/modules
-import carne/std/env
-import carne/pkg/stdsync
+import carne/pkg/stdstore
 
 proc fakeRepo(): tuple[base, home: string] =
   ## Builds a file:// registry: <tmp>/repo/main/src/carne/std/js/
@@ -143,7 +141,7 @@ test "dispatcher loads store files and hints on misses":
   createDir(stdJsStore(home))
   writeFile(stdJsStore(home) / "a.js",
     "module.exports = {hello: function () { return \"hi\"; }};\n")
-  initStdDispatcher(home)
+  putEnv("CARNE_HOME", home)
   check runCode("require('std/a').hello()") == "hi"
   var hinted = false
   try:
@@ -159,13 +157,3 @@ test "dispatcher loads store files and hints on misses":
     unknown = true
     check "unknown module" in e.msg
   check unknown
-
-test "registeredStdNames lists built-in modules sorted":
-  registerStd("std/zz-test", env.install)
-  registerStd("std/aa-test", env.install)
-  let names = registeredStdNames()
-  check "std/zz-test" in names
-  check "std/aa-test" in names
-  var sortedNames = names
-  sortedNames.sort()
-  check names == sortedNames

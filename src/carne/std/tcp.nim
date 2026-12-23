@@ -1,103 +1,112 @@
-# Carne std/tcp: async TCP client + server via powpow.
+# Native std/tcp provider for the vancode JS engine.
 #
-#   const tcp = require("std/tcp");
-#   const srv = tcp.serve(9000, {onData: (conn, chunk) => conn.write("echo:" + chunk)});
-#   const c = await tcp.connect("127.0.0.1", 9000, {onData: (chunk) => console.log(chunk)});
-#   c.write("hello"); c.close(); tcp.close(9000);
-#
-# connect returns a Promise for the connection handle: `await
-# tcp.connect(host, port[, opts])`. serve borrows the run's shared powpow
-# loop and holds it alive until close (Node semantics). Handlers are
-# {onOpen?, onData?, onClose?, onError?}: server-side callbacks receive
-# (conn, payload), client-side callbacks receive just (payload) (onOpen
-# takes no arguments).
-#
-# Handles are `{write(text), close(), remoteAddress, remotePort}`.
-# Messages arrive as UTF-8 strings in v1 (same rule as std/http bodies);
-# onClose receives no payload; onError fires for connect-phase failures
-# (the connect promise rejects too, like std/ws). close() is final and
-# idempotent.
-#
-# TLS: serve opts {certFile?, keyFile?} (both required together, PEM;
-# the handshake starts on accept, writes before it completes buffer).
-# connect opts {tls?, serverName?, rejectUnauthorized?} (default
-# serverName is the host, rejectUnauthorized defaults to true; wss-style
-# per-run shared client context, system CAs).
+# Async TCP client + server via powpow, mirroring the JSC version
+# through the native bridge. connect() returns a real Promise for
+# the handle (settled on open/error, JSC parity).
+# TLS: serve opts {certFile?, keyFile?} (both required together,
+# PEM; handshake starts on accept, writes before it completes
+# buffer). connect opts {tls?, serverName?, rejectUnauthorized?}
+# (default serverName is the host, rejectUnauthorized defaults to
+# true; per-run shared client context, system CAs).
+# Handles are JS objects built by the wrapper factory (`__tcpHandle`
+# kept exported for the accept path to construct server handles);
+# entries are keyed by conn pointer with a JS-visible id counter.
 
-import std/[tables, json]
-import std/[monotimes, times]
+import std/[monotimes, tables, times]
 
-import javascriptcore
-
-from powpow/loop import addTimer, stop, TimerId
+import powpow/loop
 import powpow/net/common
 import powpow/net/tcp
 import powpow/net/tls
 
+import vancode/abi/value
+import vancode/abi/instr
+from vancode/frontend/symbols import paramDef, ttyAny, ttyFloat, ttyString
+import vancode/ffi/client
+
 import ../bridge
-import ../modules
+import ../jsnative/promises as jsPromises
 
 when not defined(windows):
   import std/posix
 
+  proc sockaddrPort(sa: Sockaddr_storage): int =
+    ## Peer port of an IPv4/IPv6 sockaddr (family + port lead both
+    ## layouts, so no full-struct cast is needed). 0 when unreadable.
+    var p: uint16
+    copyMem(addr p, cast[pointer](cast[int](unsafeAddr sa) + 2), 2)
+    int(posix.ntohs(p))
+
 type
   TcpConnEntry = object
-    ctx: JSContextRef
-    rt: Runtime
+    process: ProcessState
     conn: Connection
-    handle: JSObjectRef
+    handle: Value
+    id: int
     remoteAddress: string
     remotePort: int
-    onOpen, onData, onClose, onError: JSObjectRef
-    resolveFn, rejectFn: JSObjectRef
+    onOpen, onData, onClose, onError: Value
     serverKey: pointer
     closing: bool
     closed: bool
     openOk: bool
     tlsWait: bool
+      ## TLS handshake in flight; the poll timer opens the conn
+      ## (resolves `pendingPromise`, fires onOpen) or fails it.
     timerId: TimerId
     since: MonoTime
+    pendingPromise: Value
+      ## Client connect promise awaiting handshake completion
+      ## (empty for plain and server-side conns).
 
   TcpServerEntry = object
-    ctx: JSContextRef
-    rt: Runtime
+    process: ProcessState
     server: TcpServer
-    onOpen, onData, onClose, onError: JSObjectRef
+    onOpen, onData, onClose, onError: Value
     tlsCtx: SslContext
     port: int
     host: string
+    moduleId: uint32
 
   TcpDial = ref object
-    ctx: JSContextRef
-    rt: Runtime
-    onOpen, onData, onClose, onError: JSObjectRef
-    resolveFn, rejectFn: JSObjectRef
+    process: ProcessState
+    onOpen, onData, onClose, onError: Value
     host: string
     port: int
+    connId: int
+    moduleId: uint32
     tls: bool
     serverName: string
     verify: bool
     settled: bool
+    promise: Value
+      ## Connect promise settled with the handle (open) or an Error
+      ## rejection (pre-open failure), like the JSC version.
 
 var tcpConns {.threadvar.}: Table[pointer, TcpConnEntry]
 var tcpServers {.threadvar.}: Table[pointer, TcpServerEntry]
 var tcpTlsClient {.threadvar.}: Table[pointer, SslContext]
 var tcpTlsClientNoVerify {.threadvar.}: Table[pointer, SslContext]
 
-var tcpFireDepth {.threadvar.}: int
+const
+  TlsPollMs = 25
+  TlsHandshakeTimeoutMs = 10_000
 var tcpClosing {.threadvar.}: seq[TcpServer]
+var tcpFireDepth {.threadvar.}: int
+var nextConnId {.threadvar.}: int
+var tcpFactoryCache {.threadvar.}: tuple[process: ProcessState,
+  factory: Value]
 
-proc decPending(rt: Runtime) =
-  dec rt.pending
-  if rt.pending <= 0 and not rt.exitRequested:
-    rt.pending = 0
-    rt.loop.stop()
+proc ensureLoop(p: ProcessState): Loop =
+  if p.loop == nil:
+    p.loop = newLoop()
+  p.loop
 
-proc tlsClientCtx(rt: Runtime; verify: bool): SslContext =
-  ## The run's shared client TLS context, created lazily. nil when OpenSSL
-  ## init fails (callers throw for tls connects). Verified and unverified
-  ## contexts are cached separately.
-  let key = cast[pointer](rt)
+proc tlsClientCtx(p: ProcessState; verify: bool): SslContext =
+  ## The run's shared client TLS context, created lazily. nil when
+  ## OpenSSL init fails. Verified and unverified contexts are cached
+  ## separately (keyed by the run's ProcessState).
+  let key = cast[pointer](p)
   if verify:
     if tcpTlsClient.hasKey(key):
       return tcpTlsClient[key]
@@ -115,87 +124,96 @@ proc tlsClientCtx(rt: Runtime; verify: bool): SslContext =
       result = nil
     tcpTlsClientNoVerify[key] = result
 
-when not defined(windows):
-  proc sockaddrPort(sa: Sockaddr_storage): int =
-    ## Peer port of an IPv4/IPv6 sockaddr (family + port lead both
-    ## layouts, so no full-struct cast is needed). 0 when unreadable.
-    var p: uint16
-    copyMem(addr p, cast[pointer](cast[int](unsafeAddr sa) + 2), 2)
-    int(posix.ntohs(p))
+proc isFunctionValue(v: Value): bool =
+  isCell(v) and kindOfCell(v) == cellFunction
 
-proc fireCb(c: JSContextRef; rt: Runtime; fn: JSObjectRef;
-    args: varargs[JSValueRef]) =
-  ## Calls one user callback; a JS throw becomes the run's uncaught error.
-  if fn == nil:
-    return
-  var ex: JSValueRef = nil
+proc tcpErr(msg: string): ref CatchableError =
+  newException(CatchableError, msg)
+
+proc fireTcpCb(p: ProcessState, fn: Value, args: seq[Value]) =
+  ## User-callback invocation tracking callback depth (tcp.close
+  ## inside a callback defers the listener close a turn).
   inc tcpFireDepth
   try:
-    if args.len == 0:
-      discard JSObjectCallAsFunction(c, fn, nil, 0, nil, addr ex)
-    else:
-      var argv = newSeq[JSValueRef](args.len)
-      for i in 0 ..< args.len:
-        argv[i] = args[i]
-      discard JSObjectCallAsFunction(c, fn, nil, csize_t(args.len),
-        addr argv[0], addr ex)
+    fireJsCallback(p, fn, args)
   finally:
     dec tcpFireDepth
-  if ex != nil:
-    if rt.uncaught.len == 0:
-      rt.uncaught = valueToString(c, ex)
-      rt.exitCode = 1
-
-proc unprotectHandlers(ctx: JSContextRef; fns: varargs[JSObjectRef]) =
-  for f in fns:
-    if f != nil:
-      JSValueUnprotect(ctx, f)
 
 proc cleanupConn(key: pointer) =
-  ## Releases one pending slot and drops the entry with all its protected
-  ## JS refs. Safe to call twice (closed flag) and safe with missing keys
-  ## (late powpow events after teardown).
+  ## Releases one pending slot and drops the entry (idempotent).
   if not tcpConns.hasKey(key):
     return
   var e = tcpConns[key]
-  let c = e.ctx
-  let h = e.handle
-  let fns = [e.onOpen, e.onData, e.onClose, e.onError,
-    e.resolveFn, e.rejectFn]
+  let p = e.process
+  tcpConns.del(key)
   if not e.closed:
     e.closed = true
-    tcpConns[key] = e
-    decPending(e.rt)
-  tcpConns.del(key)
-  if h != nil:
-    JSValueUnprotect(c, h)
-  unprotectHandlers(c, fns[0], fns[1], fns[2], fns[3], fns[4], fns[5])
+    decPendingWork(p)
 
-proc settleResolve(c: JSContextRef; res, rej: JSObjectRef; val: JSValueRef) =
-  ## Resolves a connect() promise with the handle; settle fns are consumed.
-  if res == nil:
-    return
-  var ex: JSValueRef = nil
-  var a = val
-  discard JSObjectCallAsFunction(c, res, nil, 1, addr a, addr ex)
-  JSValueUnprotect(c, res)
-  if rej != nil:
-    JSValueUnprotect(c, rej)
+proc findConnById(id: int): pointer =
+  for k, e in tcpConns.pairs:
+    if e.id == id:
+      return k
+  nil
 
-proc settleReject(c: JSContextRef; res, rej: JSObjectRef; msg: string) =
-  ## Rejects a connect() promise with an Error; settle fns are consumed.
-  if rej == nil:
-    if res != nil:
-      JSValueUnprotect(c, res)
-    return
-  var ex: JSValueRef = nil
-  let msgV = toJS(c, msg)
-  let errObj = JSObjectMakeError(c, 1, unsafeAddr msgV, addr ex)
-  var arg = if errObj != nil: errObj else: msgV
-  discard JSObjectCallAsFunction(c, rej, nil, 1, addr arg, addr ex)
-  if res != nil:
-    JSValueUnprotect(c, res)
-  JSValueUnprotect(c, rej)
+proc tcpFactory(p: ProcessState, moduleId: uint32): Value =
+  ## The wrapper-source `__tcpHandle` factory for this run's module,
+  ## cached per process (rooted on first lookup).
+  if tcpFactoryCache.process == p and
+      not isEmpty(tcpFactoryCache.factory):
+    return tcpFactoryCache.factory
+  let rt = p.rt
+  let modObj = moduleNamespace(rt, uint64(moduleId))
+  let exportsObj = getProp(rt, modObj, "exports")
+  let f = getProp(rt, exportsObj, "__tcpHandle")
+  tcpFactoryCache = (p, f)
+  if not isEmpty(f):
+    rootAsyncValue(p, rt, f)
+  f
+
+proc makeHandle(p: ProcessState, moduleId: uint32, id: int;
+    address: string; port: int): Value =
+  ## Builds a JS conn handle via the wrapper factory. Empty on any
+  ## failure (callers record the uncaught error, like JSC).
+  let rt = p.rt
+  let factory = tcpFactory(p, moduleId)
+  if isEmpty(factory) or p.executor == nil:
+    return emptyValue()
+  let addrV = hostStringValue(rt, address)
+  discard pushRoot(rt, addrV)
+  let (handle, status) = p.executor(factory,
+    @[int32Value(int32(id)), addrV, int32Value(int32(port))],
+    undefinedValue())
+  discard popRoot(rt)
+  if not isRunOk(status) or isEmpty(handle):
+    return emptyValue()
+  handle
+
+proc insertConnHandle(p: ProcessState; conn: Connection;
+    address: string; port: int; serverKey: pointer;
+    onOpen, onData, onClose, onError: Value;
+    moduleId: uint32; connId: int): Value =
+  ## Builds the handle, roots everything and registers the entry.
+  ## The pending slot is owned by the caller (dial slot for clients,
+  ## an extra inc for accepted server conns). Empty on failure.
+  let handle = makeHandle(p, moduleId, connId, address, port)
+  if isEmpty(handle):
+    if not p.hasAsyncThrown and not p.hasTimerThrown:
+      p.hasAsyncThrown = true
+      p.firstAsyncThrown = makeError(p.rt, "Error",
+        "tcp: could not create connection handle")
+    try:
+      conn.close()
+    except CatchableError:
+      discard
+    return emptyValue()
+  rootAsyncValue(p, p.rt, handle)
+  let key = cast[pointer](conn)
+  tcpConns[key] = TcpConnEntry(process: p, conn: conn, handle: handle,
+    id: connId, remoteAddress: address, remotePort: port,
+    onOpen: onOpen, onData: onData, onClose: onClose, onError: onError,
+    serverKey: serverKey, closing: false, closed: false, openOk: true)
+  handle
 
 proc tcpOnData(conn: Connection; data: openArray[byte]) {.gcsafe.} =
   ## powpow dispatch: loop thread is the JS thread (borrowed loop).
@@ -204,81 +222,81 @@ proc tcpOnData(conn: Connection; data: openArray[byte]) {.gcsafe.} =
     if not tcpConns.hasKey(key):
       return
     let e = tcpConns[key]
-    if e.closing or e.onData == nil:
+    if e.closing or not isFunctionValue(e.onData):
       return
     var s = newString(data.len)
     if data.len > 0:
       copyMem(addr s[0], unsafeAddr data[0], data.len)
-    let msg = toJS(e.ctx, s)
-    if msg == nil:
-      return
+    let rt = e.process.rt
+    let msg = hostStringValue(rt, s)
+    discard pushRoot(rt, msg)
     if e.serverKey == nil:
-      fireCb(e.ctx, e.rt, e.onData, msg)
+      fireTcpCb(e.process, e.onData, @[msg])
     else:
-      fireCb(e.ctx, e.rt, e.onData, e.handle, msg)
+      fireTcpCb(e.process, e.onData, @[e.handle, msg])
+    discard popRoot(rt)
 
 proc tcpOnClose(conn: Connection) {.gcsafe.} =
   {.cast(gcsafe).}:
     let key = cast[pointer](conn)
     if not tcpConns.hasKey(key):
       return
-    var ne = tcpConns[key]
+    let ne = tcpConns[key]
     let wasClosing = ne.closing
-    let c = ne.ctx
-    let res = ne.resolveFn
-    let rej = ne.rejectFn
-    ne.resolveFn = nil
-    ne.rejectFn = nil
-    tcpConns[key] = ne
-    cleanupConn(key)
-    if res != nil or rej != nil:
-      settleReject(c, res, rej, "connect: connection closed before open")
+    let p = ne.process
+    if not isEmpty(ne.pendingPromise):
+      # Closed before the TLS handshake opened: reject the connect
+      # promise (settle before releasing the slot, like failDial)
+      # instead of firing onClose.
+      jsPromises.settlePromise(p, p.rt, ne.pendingPromise, true,
+        makeError(p.rt, "Error",
+          "connect: connection closed before open"))
+      cleanupConn(key)
       return
+    cleanupConn(key)
     if wasClosing:
       return
     if ne.serverKey == nil:
-      fireCb(ne.ctx, ne.rt, ne.onClose)
+      fireTcpCb(p, ne.onClose, @[])
     else:
-      fireCb(ne.ctx, ne.rt, ne.onClose, ne.handle)
+      fireTcpCb(p, ne.onClose, @[ne.handle])
 
 proc failDial(d: TcpDial; msg: string) =
   ## Terminal pre-open failure on the async path. The dial took one
-  ## pending slot up front; it is released here and the protected
-  ## handlers settle (promise rejection + optional onError, like std/ws).
+  ## pending slot up front; it is released here, the connect promise
+  ## rejects (JSC: "connect: " prefix), and onError fires when given
+  ## (the rejection carries the failure otherwise).
   if d.settled:
     return
   d.settled = true
-  decPending(d.rt)
-  let c = d.ctx
-  let res = d.resolveFn
-  let rej = d.rejectFn
-  let errFn = d.onError
-  d.resolveFn = nil
-  d.rejectFn = nil
-  d.onError = nil
-  unprotectHandlers(c, d.onOpen, d.onData, d.onClose, res, rej)
-  if res != nil or rej != nil:
-    settleReject(c, res, rej, "connect: " & msg)
-  if errFn != nil:
-    let ev = jsonToJS(c, %*{"message": msg})
-    if ev != nil:
-      fireCb(c, d.rt, errFn, ev)
-    else:
-      unprotectHandlers(c, errFn)
-  elif d.rt.uncaught.len == 0 and res == nil and rej == nil:
-    d.rt.uncaught = "tcp: " & msg
-    d.rt.exitCode = 1
-
-const
-  TlsPollMs = 25
-  TlsHandshakeTimeoutMs = 10_000
+  let p = d.process
+  if not isEmpty(d.promise):
+    # Settle before releasing the pending slot: queueing the resume
+    # microtask first keeps `maybeStopLoop` from stranding it.
+    jsPromises.settlePromise(p, p.rt, d.promise, true,
+      makeError(p.rt, "Error", "connect: " & msg))
+  decPendingWork(p)
+  if isFunctionValue(d.onError):
+    var evT = initOrderedTable[string, HostValue]()
+    evT["message"] = hvString(msg)
+    let ev = fromHostValue(p.rt, hvObject(evT))
+    discard pushRoot(p.rt, ev)
+    fireTcpCb(p, d.onError, @[ev])
+    discard popRoot(p.rt)
+  elif isEmpty(d.promise) and not p.hasTimerThrown and
+      not p.hasAsyncThrown:
+    p.hasAsyncThrown = true
+    p.firstAsyncThrown = makeError(p.rt, "Error", "tcp: " & msg)
 
 proc tlsPollFired(key: pointer) =
-  ## One poll turn for a TLS handshake (client dial or accepted server
-  ## conn). Success opens the connection (resolves the dial promise and
-  ## fires onOpen); terminal failure settles it the same way a refused
-  ## dial does. powpow never reports handshake failure through onClose,
-  ## so without this the slot would leak and the run would hang.
+  ## One poll turn for a TLS handshake (client dial or accepted
+  ## server conn). Success opens the connection (resolves the dial
+  ## promise and fires onOpen); terminal failure settles it the
+  ## same way a refused dial does. powpow never reports handshake
+  ## failure through onClose, so without this the slot would leak
+  ## and the run would hang. A close-before-open lands in
+  ## tcpOnClose instead, which drops the entry this poll then
+  ## no-ops on.
   if not tcpConns.hasKey(key):
     return
   var e = tcpConns[key]
@@ -287,53 +305,57 @@ proc tlsPollFired(key: pointer) =
   e.timerId = TimerId(0)
   tcpConns[key] = e
   if isTlsActive(e.conn):
-    let res = e.resolveFn
-    let rej = e.rejectFn
-    var ne = tcpConns[key]
-    ne.resolveFn = nil
-    ne.rejectFn = nil
-    ne.tlsWait = false
-    ne.openOk = true
-    tcpConns[key] = ne
-    if res != nil or rej != nil:
-      settleResolve(e.ctx, res, rej, e.handle)
+    let promise = e.pendingPromise
+    var ne2 = tcpConns[key]
+    ne2.tlsWait = false
+    ne2.openOk = true
+    ne2.pendingPromise = emptyValue()
+    tcpConns[key] = ne2
+    if not isEmpty(promise):
+      jsPromises.settlePromise(e.process, e.process.rt, promise, false,
+        e.handle)
     if e.serverKey == nil:
-      fireCb(e.ctx, e.rt, e.onOpen)
+      fireTcpCb(e.process, e.onOpen, @[])
     else:
-      fireCb(e.ctx, e.rt, e.onOpen, e.handle)
+      fireTcpCb(e.process, e.onOpen, @[e.handle])
     return
   let ms = int(inMilliseconds(getMonoTime() - e.since))
   if e.conn.state == Closed or ms >= TlsHandshakeTimeoutMs:
     let msg =
       if e.conn.state == Closed: "tls handshake failed"
       else: "tls handshake timed out after " & $TlsHandshakeTimeoutMs & "ms"
-    let c = e.ctx
-    let r = e.rt
-    let res = e.resolveFn
-    let rej = e.rejectFn
+    let p = e.process
+    let promise = e.pendingPromise
     let oe = e.onError
     let sk = e.serverKey
     let h = e.handle
-    var ne = tcpConns[key]
-    ne.resolveFn = nil
-    ne.rejectFn = nil
-    tcpConns[key] = ne
-    if res != nil or rej != nil:
-      settleReject(c, res, rej, "connect: " & msg)
-    if oe != nil:
-      let ev = jsonToJS(c, %*{"message": msg})
-      if ev != nil:
-        if sk == nil:
-          fireCb(c, r, oe, ev)
-        else:
-          fireCb(c, r, oe, h, ev)
+    var ne2 = tcpConns[key]
+    ne2.pendingPromise = emptyValue()
+    tcpConns[key] = ne2
+    if not isEmpty(promise):
+      jsPromises.settlePromise(p, p.rt, promise, true,
+        makeError(p.rt, "Error", "connect: " & msg))
+    if isFunctionValue(oe):
+      var evT = initOrderedTable[string, HostValue]()
+      evT["message"] = hvString(msg)
+      let ev = fromHostValue(p.rt, hvObject(evT))
+      discard pushRoot(p.rt, ev)
+      if sk == nil:
+        fireTcpCb(p, oe, @[ev])
+      else:
+        fireTcpCb(p, oe, @[h, ev])
+      discard popRoot(p.rt)
     cleanupConn(key)
+    try:
+      e.conn.close()
+    except CatchableError:
+      discard
     return
-  let loop = e.rt.ensureLoop()
-  var ne = tcpConns[key]
-  ne.timerId = loop.addTimer(TlsPollMs) do (id: int):
+  var ne2 = tcpConns[key]
+  ne2.timerId = ensureLoop(e.process).addTimer(TlsPollMs) do (id: int):
+    discard id
     tlsPollFired(key)
-  tcpConns[key] = ne
+  tcpConns[key] = ne2
 
 proc armTlsPoll(key: pointer) =
   ## Starts handshake polling for a freshly wrapped TLS connection.
@@ -342,184 +364,51 @@ proc armTlsPoll(key: pointer) =
   var e = tcpConns[key]
   e.tlsWait = true
   e.since = getMonoTime()
-  e.timerId = e.rt.ensureLoop().addTimer(TlsPollMs) do (id: int):
+  e.timerId = ensureLoop(e.process).addTimer(TlsPollMs) do (id: int):
+    discard id
     tlsPollFired(key)
   tcpConns[key] = e
 
-proc readOneFn(ctx: JSContextRef; obj: JSValueRef; key, name: string;
-    exception: ptr JSValueRef; ok: var bool;
-    docBlock = ""): JSObjectRef =
-  ## Reads one optional handler fn; nil for absent/undefined. Protects the
-  ## result. ok=false with a JS throw on anything else.
-  template oerr(msg: string): untyped =
-    throwError(ctx,
-      (if docBlock.len > 0: docBlock & "\n" else: "") & msg, exception)
-  result = nil
-  ok = true
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    oerr(name & ": handlers." & key & " " & err)
-    ok = false
+proc readHandlers(rt: Runtime, handlersObj: Value, name: string;
+    onOpen, onData, onClose, onError: var Value) =
+  ## Reads optional {onOpen?, onData?, onClose?, onError?} handler
+  ## fns from a raw object. Raises CatchableError with bare messages.
+  onOpen = emptyValue()
+  onData = emptyValue()
+  onClose = emptyValue()
+  onError = emptyValue()
+  if isEmpty(handlersObj) or isUndefined(handlersObj) or
+      isNull(handlersObj):
     return
-  if f.kind == nvkUndefined:
-    return
-  if f.kind != nvkFunction:
-    oerr(name & ": handlers." & key & " is not a function, got " &
-      jsTypeName(f.kind))
-    ok = false
-    return
-  result = f.raw
-  JSValueProtect(ctx, result)
+  if not isObjectValue(handlersObj):
+    raise tcpErr("type mismatch parameter: `handlers`. Got `" &
+      valueTypeName(rt, handlersObj) & "`, expected `object`")
+  proc one(key: string): Value =
+    let f = getProp(rt, handlersObj, key)
+    if isEmpty(f) or isUndefined(f):
+      return emptyValue()
+    if not isFunctionValue(f):
+      raise tcpErr(name & ": handlers." & key &
+        " is not a function, got " & valueTypeName(rt, f))
+    f
+  onOpen = one("onOpen")
+  onData = one("onData")
+  onClose = one("onClose")
+  onError = one("onError")
 
-proc readHandlers(ctx: JSContextRef; obj: JSValueRef; name: string;
-    exception: ptr JSValueRef; onOpen, onData, onClose,
-    onError: var JSObjectRef; docBlock = ""): bool =
-  ## Reads optional {onOpen?, onData?, onClose?, onError?} handler fns.
-  ## nil obj means absent. True on success.
-  onOpen = nil
-  onData = nil
-  onClose = nil
-  onError = nil
-  if obj == nil:
-    return true
-  var ok = false
-  onOpen = readOneFn(ctx, obj, "onOpen", name, exception, ok, docBlock)
-  if not ok:
-    return false
-  onData = readOneFn(ctx, obj, "onData", name, exception, ok, docBlock)
-  if not ok:
-    unprotectHandlers(ctx, onOpen)
-    return false
-  onClose = readOneFn(ctx, obj, "onClose", name, exception, ok, docBlock)
-  if not ok:
-    unprotectHandlers(ctx, onOpen, onData)
-    return false
-  onError = readOneFn(ctx, obj, "onError", name, exception, ok, docBlock)
-  if not ok:
-    unprotectHandlers(ctx, onOpen, onData, onClose)
-    return false
-  true
+proc rootHandlers(p: ProcessState, rt: Runtime;
+    fns: varargs[Value]) =
+  for f in fns:
+    if isFunctionValue(f):
+      rootAsyncValue(p, rt, f)
 
-proc findConnByHandle(handle: JSObjectRef): pointer =
-  for k, e in tcpConns.pairs:
-    if e.handle == handle:
-      return k
-  nil
-
-registerFn(ctx, tcpWrite(text: string)):
-  ## conn.write(text): thisObject is the handle created by connect/serve.
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "write: called on an invalid connection", exception)
-    return nil
-  let key = findConnByHandle(thisObject)
-  if key == nil:
-    throwError(ctx, "write: connection is closed", exception)
-    return nil
-  let e = tcpConns[key]
-  if e.closing or e.closed or e.conn == nil or not e.openOk:
-    throwError(ctx, "write: connection is closed", exception)
-    return nil
-  try:
-    discard e.conn.send(text)
-  except CatchableError as err:
-    throwError(ctx, "write: " & err.msg, exception)
-    return nil
-  toJS(ctx, true)
-
-registerFn(ctx, tcpClose()):
-  ## conn.close(): final, idempotent; the pending slot is released now.
-  ## powpow's close() is silent unless it runs inside a data dispatch
-  ## (afterData fires onClose); a close from a timer or plain script code
-  ## would otherwise never run tcpOnClose, leaking the slot and hanging
-  ## the run. So release here; the late powpow close event no-ops on the
-  ## missing entry (as do server-side closes, which pre-drop entries).
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "close: called on an invalid connection", exception)
-    return nil
-  let key = findConnByHandle(thisObject)
-  if key == nil:
-    return toJS(ctx, true)
-  var e = tcpConns[key]
-  e.closing = true
-  let res = e.resolveFn
-  let rej = e.rejectFn
-  e.resolveFn = nil
-  e.rejectFn = nil
-  tcpConns[key] = e
-  let c = e.ctx
-  let conn = e.conn
-  cleanupConn(key)
-  if res != nil or rej != nil:
-    settleReject(c, res, rej, "connect: connection closed before open")
-  try:
-    conn.close()
-  except CatchableError:
-    discard
-  # A locally-closed connection never fires the JS onClose (matches the
-  # wasClosing path in tcpOnClose); the peer's FIN still drives the
-  # remote side's onClose/EOF normally.
-  toJS(ctx, true)
-
-proc makeConnHandle(ctx: JSContextRef; address: string; port: int;
-    exception: ptr JSValueRef): JSObjectRef =
-  ## Fresh `{write, close, remoteAddress, remotePort}` handle; caller
-  ## protects it via the entry.
-  result = newObject(ctx)
-  var ex: JSValueRef = nil
-  setProp(ctx, result, "write", makeFunction(ctx, "write", tcpWrite),
-    addr ex)
-  if ex != nil:
-    throwError(ctx, "tcp: could not create connection handle", exception)
-    return nil
-  setProp(ctx, result, "close", makeFunction(ctx, "close", tcpClose),
-    addr ex)
-  if ex != nil:
-    throwError(ctx, "tcp: could not create connection handle", exception)
-    return nil
-  setProp(ctx, result, "remoteAddress", toJS(ctx, address), addr ex)
-  if ex != nil:
-    throwError(ctx, "tcp: could not create connection handle", exception)
-    return nil
-  setProp(ctx, result, "remotePort", toJS(ctx, port), addr ex)
-  if ex != nil:
-    throwError(ctx, "tcp: could not create connection handle", exception)
-    return nil
-
-proc insertConnHandle(ctx: JSContextRef; rt: Runtime; conn: Connection;
-    address: string; port: int; serverKey: pointer;
-    onOpen, onData, onClose, onError: JSObjectRef): JSObjectRef =
-  ## Builds the handle, protects everything and registers the entry. The
-  ## pending slot is owned by the caller (dial slot for clients, an extra
-  ## inc for accepted server conns — see call sites). nil on failure (the
-  ## connection is closed and uncaught is set).
-  let handle = makeConnHandle(ctx, address, port, nil)
-  if handle == nil:
-    unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-    if rt.uncaught.len == 0:
-      rt.uncaught = "tcp: could not create connection handle"
-      rt.exitCode = 1
-    try:
-      conn.close()
-    except CatchableError:
-      discard
-    return nil
-  JSValueProtect(ctx, handle)
-  let key = cast[pointer](conn)
-  tcpConns[key] = TcpConnEntry(ctx: ctx, rt: rt, conn: conn,
-    handle: handle, remoteAddress: address, remotePort: port,
-    onOpen: onOpen, onData: onData, onClose: onClose, onError: onError,
-    serverKey: serverKey, closing: false, closed: false, openOk: true)
-  handle
-
-proc queueServerClose(rt: Runtime; server: TcpServer) =
-  ## Finishes a tcp.close(port) whose caller sits inside a user callback:
-  ## the server close runs on the next loop turn, after powpow's dispatch
-  ## stack has unwound. Exactly-once via tcpClosing (teardown drains it).
+proc queueServerClose(p: ProcessState; server: TcpServer) =
+  ## Finishes a tcp.close(port) whose caller sits inside a user
+  ## callback: the close runs on the next loop turn.
   tcpClosing.add(server)
   let srv = server
-  let loop = rt.ensureLoop()
-  discard loop.addTimer(1) do (id: int):
+  discard p.ensureLoop().addTimer(1) do (id: int):
+    discard id
     var idx = -1
     for i in 0 ..< tcpClosing.len:
       if tcpClosing[i] == srv:
@@ -532,141 +421,71 @@ proc queueServerClose(rt: Runtime; server: TcpServer) =
       except CatchableError:
         discard
 
-proc closeAllTcp*() =
-  ## Closes every live server and connection. Runs at runtime teardown with
-  ## entries removed first, so late powpow close events no-op instead of
-  ## calling JS on a dying context. Safe with none live.
-  var skeys: seq[pointer] = @[]
-  for k in tcpServers.keys:
-    skeys.add(k)
-  for k in skeys:
-    if not tcpServers.hasKey(k):
-      continue
-    let se = tcpServers[k]
-    unprotectHandlers(se.ctx, se.onOpen, se.onData, se.onClose,
-      se.onError)
-    tcpServers.del(k)
-    try:
-      se.server.close()
-    except CatchableError:
-      discard
-    decPending(se.rt)
-  for srv in tcpClosing:
-    try:
-      srv.close()
-    except CatchableError:
-      discard
-  tcpClosing.setLen(0)
-  var tkeys: seq[pointer] = @[]
-  for k in tcpTlsClient.keys:
-    tkeys.add(k)
-  for k in tkeys:
-    tcpTlsClient.del(k)
-  var nkeys: seq[pointer] = @[]
-  for k in tcpTlsClientNoVerify.keys:
-    nkeys.add(k)
-  for k in nkeys:
-    tcpTlsClientNoVerify.del(k)
-  var ckeys: seq[pointer] = @[]
-  for k in tcpConns.keys:
-    ckeys.add(k)
-  for k in ckeys:
-    if not tcpConns.hasKey(k):
-      continue
-    let e = tcpConns[k]
-    tcpConns.del(k)
-    if not e.closed:
-      decPending(e.rt)
-    if e.handle != nil:
-      JSValueUnprotect(e.ctx, e.handle)
-    unprotectHandlers(e.ctx, e.onOpen, e.onData, e.onClose, e.onError,
-      e.resolveFn, e.rejectFn)
-    if e.conn != nil:
-      try:
-        e.conn.close()
-      except CatchableError:
-        discard
-
-# Teardown hook: runs at runtime teardown when this module is linked in
-# (binary, or tests that register std/tcp). Safe with none live.
-onTeardown.add(closeAllTcp)
-
-## Builds the std/tcp namespace object.
-init proc(module: Module) =
+bridge.init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn serve(port: int64, hostOrHandlers: JSValueRef,
-        handlers ?: JSObjectRef):
+    module.registerFn tcpServe(port: int64, hostOrHandlers: Value,
+        handlers ?: Value):
       ## tcp.serve(port[, host], {onData?, ...handlers, certFile?, keyFile?}) -> {port, host}
-      if inHttpWorker():
-        throwError(ctx,
-          "serve: tcp.serve is not supported in http worker threads",
-          exception)
-        return nil
       if port < 1 or port > 65535:
-        throwError(ctx, "serve: port must be 1..65535", exception)
-        return nil
+        return throwError(ctx, "serve: port must be 1..65535", exception)
       let portNum = int(port)
-      let n = int(argumentCount)
       var host = "127.0.0.1"
-      var handlersObj: JSObjectRef = nil
-      if n == 2:
-        if not objRefCheck(ctx, hostOrHandlers, "serve", "handlers",
-            docBlock, exception):
-          return nil
+      var handlersObj = emptyValue()
+      if isFunctionValue(handlers) or
+          (isEmpty(handlers) or isUndefined(handlers) or
+           isNull(handlers)):
+        # 2-arg form: handlers object is the second argument, unless
+        # the third slot already carries a handlers object.
+        if isObjectValue(handlers):
+          return throwError(ctx,
+            "type mismatch parameter: `host`. Got `object`, " &
+            "expected `string`", exception, "TypeError")
         handlersObj = hostOrHandlers
       else:
-        var herr = ""
-        let h = fromJS(ctx, hostOrHandlers, herr)
-        if herr != "" or h.kind != nvkString:
-          throwTypeMismatch(ctx, "serve", "host",
-            (if herr != "": "unreadable" else: jsTypeName(h.kind)),
-            "string", docBlock, exception)
-          return nil
-        host = h.s
+        if not isStringValue(hostOrHandlers):
+          return throwError(ctx,
+            "type mismatch parameter: `host`. Got `" &
+            valueTypeName(ctx, hostOrHandlers) &
+            "`, expected `string`", exception, "TypeError")
+        host = asString(ctx, hostOrHandlers)
         handlersObj = handlers
-      var onOpen, onData, onClose, onError: JSObjectRef
-      if not readHandlers(ctx, handlersObj, "serve", exception, onOpen,
-          onData, onClose, onError, docBlock):
-        return nil
+      var onOpen, onData, onClose, onError: Value
+      try:
+        readHandlers(ctx, handlersObj, "serve", onOpen, onData, onClose,
+          onError)
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
       var certFile, keyFile = ""
-      if handlersObj != nil:
-        for (key, dst) in [("certFile", addr certFile),
-            ("keyFile", addr keyFile)]:
-          var oerr = ""
-          let f = getField(ctx, handlersObj, key, oerr)
-          if oerr != "":
-            unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-            throwError(ctx, "serve: options." & key & " " & oerr,
-              exception)
-            return nil
-          if f.kind != nvkUndefined:
-            if f.kind != nvkString:
-              unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-              throwError(ctx, "serve: options." & key &
-                " must be a string", exception)
-              return nil
-            dst[] = f.s
+      if isObjectValue(handlersObj):
+        for key in ["certFile", "keyFile"]:
+          let f = getProp(ctx, handlersObj, key)
+          if isEmpty(f) or isUndefined(f):
+            continue
+          if not isStringValue(f):
+            return throwError(ctx,
+              "serve: options." & key & " must be a string", exception)
+          if key == "certFile":
+            certFile = asString(ctx, f)
+          else:
+            keyFile = asString(ctx, f)
       if (certFile.len == 0) != (keyFile.len == 0):
-        unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-        throwError(ctx,
-          "serve: options.certFile and options.keyFile are required together",
-          exception)
-        return nil
+        return throwError(ctx,
+          "serve: options.certFile and options.keyFile are required " &
+          "together", exception)
       var serverTls: SslContext = nil
       if certFile.len > 0:
         try:
           serverTls = newServerTlsContext(certFile, keyFile)
         except CatchableError as e:
-          unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-          throwError(ctx, "serve: " & e.msg, exception)
-          return nil
-      # tcell is pre-declared: the onAccept closure runs after listen,
-      # but it must read the server key through an already-declared capture
-      # (a var under construction cannot see itself).
-      let rt = currentRt()
+          return throwError(ctx, "serve: " & e.msg, exception)
+      let p = module.ctx.process
+      let rt2 = ctx
+      rootHandlers(p, rt2, onOpen, onData, onClose, onError)
+      let moduleId = module.ctx.module.id
       var tcell: TcpServer = nil
-      tcell = newTcpServer(rt.ensureLoop(), tcpOnData,
+      let lp = ensureLoop(p)
+      tcell = newTcpServer(lp, tcpOnData,
         onAccept = proc(conn: Connection) {.closure, gcsafe.} =
           {.cast(gcsafe).}:
             let sk = cast[pointer](tcell)
@@ -685,11 +504,14 @@ init proc(module: Module) =
                   conn.close()
                 except CatchableError:
                   discard
-                if se.onError != nil:
-                  let ev = jsonToJS(se.ctx,
-                    %*{"message": "tls handshake failed: " & e.msg})
-                  if ev != nil:
-                    fireCb(se.ctx, se.rt, se.onError, ev)
+                if isFunctionValue(se.onError):
+                  var evT = initOrderedTable[string, HostValue]()
+                  evT["message"] =
+                    hvString("tls handshake failed: " & e.msg)
+                  let ev = fromHostValue(p.rt, hvObject(evT))
+                  discard pushRoot(p.rt, ev)
+                  fireTcpCb(p, se.onError, @[ev])
+                  discard popRoot(p.rt)
                 return
             var address = ""
             var peerPort = 0
@@ -699,128 +521,95 @@ init proc(module: Module) =
                 peerPort = sockaddrPort(conn.getClientSockAddr())
             except CatchableError:
               discard
-            # Borrowed fns: each accepted conn protects what it references
-            # (balanced by its cleanupConn); the server entry keeps its own
-            # set for closeAllTcp/tcp.close.
-            if se.onOpen != nil:
-              JSValueProtect(se.ctx, se.onOpen)
-            if se.onData != nil:
-              JSValueProtect(se.ctx, se.onData)
-            if se.onClose != nil:
-              JSValueProtect(se.ctx, se.onClose)
-            if se.onError != nil:
-              JSValueProtect(se.ctx, se.onError)
-            let handle = insertConnHandle(se.ctx, se.rt, conn, address,
-              peerPort, sk, se.onOpen, se.onData, se.onClose, se.onError)
-            if handle == nil:
+            inc nextConnId
+            let handle = insertConnHandle(p, conn, address, peerPort,
+              sk, se.onOpen, se.onData, se.onClose, se.onError,
+              se.moduleId, nextConnId)
+            if isEmpty(handle):
               return
-            inc se.rt.pending
+            inc p.pendingWork
             if se.tlsCtx != nil:
-              # Handshake completes asynchronously; the poll opens the
-              # connection (fires onOpen) or drops it on failure.
+              # Handshake completes asynchronously; the poll opens
+              # the connection (fires onOpen) or drops it on failure.
               armTlsPoll(cast[pointer](conn))
             else:
-              fireCb(se.ctx, se.rt, se.onOpen, handle),
+              fireTcpCb(p, se.onOpen, @[handle]),
         onClose = tcpOnClose)
       let tserver = tcell
       let skey = cast[pointer](tserver)
-      tcpServers[skey] = TcpServerEntry(ctx: ctx, rt: rt, server: tserver,
-        onOpen: onOpen, onData: onData, onClose: onClose, onError: onError,
-        tlsCtx: serverTls, port: portNum, host: host)
+      tcpServers[skey] = TcpServerEntry(process: p, server: tserver,
+        onOpen: onOpen, onData: onData, onClose: onClose,
+        onError: onError, tlsCtx: serverTls, port: portNum, host: host,
+        moduleId: moduleId)
       try:
         tserver.listen(host, portNum)
       except CatchableError as e:
         tcpServers.del(skey)
-        unprotectHandlers(ctx, onOpen, onData, onClose, onError)
         try:
           tserver.close()
         except CatchableError:
           discard
-        throwError(ctx, "serve: " & e.msg, exception)
-        return nil
-      inc rt.pending
-      # The server entry holds one slot; each accepted conn holds its own.
-      returnJson(ctx, %*{"port": portNum, "host": host}, "serve", exception)
+        return throwError(ctx, "serve: " & e.msg, exception)
+      inc p.pendingWork
+      var info = initOrderedTable[string, HostValue]()
+      info["port"] = hvInt(int64(portNum))
+      info["host"] = hvString(host)
+      toJS(ctx, hvObject(info))
 
-    module.registerFn connect(host: string, port: int64,
-        optsObj ?: JSObjectRef):
-      ## tcp.connect(host, port[, {tls?, serverName?, rejectUnauthorized?, ...handlers}]) -> Promise<conn>
+    module.registerFn tcpConnect(host: string, port: int64,
+        optsObj ?: Value):
+      ## tcp.connect(host, port[, {tls?, serverName?, rejectUnauthorized?, ...handlers}])
+      ##   -> Promise<conn>
       if port < 1 or port > 65535:
-        throwError(ctx, "connect: port must be 1..65535", exception)
-        return nil
+        return throwError(ctx, "connect: port must be 1..65535",
+          exception)
       let portNum = int(port)
-      var onOpen, onData, onClose, onError: JSObjectRef
-      if not readHandlers(ctx, optsObj, "connect", exception, onOpen,
-          onData, onClose, onError, docBlock):
-        return nil
+      var onOpen, onData, onClose, onError: Value
+      try:
+        readHandlers(ctx, optsObj, "connect", onOpen, onData, onClose,
+          onError)
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
       var useTls = false
       var serverName = host
       var verify = true
-      if optsObj != nil:
-        var oerr = ""
-        let t = getField(ctx, optsObj, "tls", oerr)
-        if oerr != "":
-          unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-          throwError(ctx, "connect: options.tls " & oerr, exception)
-          return nil
-        if t.kind != nvkUndefined:
-          if t.kind != nvkBool:
-            unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-            throwError(ctx, "connect: options.tls must be a boolean",
-              exception)
-            return nil
-          useTls = t.b
-        let sn = getField(ctx, optsObj, "serverName", oerr)
-        if oerr != "":
-          unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-          throwError(ctx, "connect: options.serverName " & oerr, exception)
-          return nil
-        if sn.kind != nvkUndefined:
-          if sn.kind != nvkString:
-            unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-            throwError(ctx,
+      if isObjectValue(optsObj):
+        let t = getProp(ctx, optsObj, "tls")
+        if not isEmpty(t) and not isUndefined(t):
+          if not isBool(t):
+            return throwError(ctx,
+              "connect: options.tls must be a boolean", exception)
+          useTls = asBool(t)
+        let sn = getProp(ctx, optsObj, "serverName")
+        if not isEmpty(sn) and not isUndefined(sn):
+          if not isStringValue(sn):
+            return throwError(ctx,
               "connect: options.serverName must be a string", exception)
-            return nil
-          serverName = sn.s
-        let ru = getField(ctx, optsObj, "rejectUnauthorized", oerr)
-        if oerr != "":
-          unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-          throwError(ctx, "connect: options.rejectUnauthorized " & oerr,
-            exception)
-          return nil
-        if ru.kind != nvkUndefined:
-          if ru.kind != nvkBool:
-            unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-            throwError(ctx,
+          serverName = asString(ctx, sn)
+        let ru = getProp(ctx, optsObj, "rejectUnauthorized")
+        if not isEmpty(ru) and not isUndefined(ru):
+          if not isBool(ru):
+            return throwError(ctx,
               "connect: options.rejectUnauthorized must be a boolean",
               exception)
-            return nil
-          verify = ru.b
+          verify = asBool(ru)
       if useTls and serverName.len == 0:
-        unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-        throwError(ctx, "connect: options.serverName must not be empty",
-          exception)
-        return nil
-      var resolveFn, rejectFn: JSObjectRef
-      var mkEx: JSValueRef = nil
-      let promise = JSObjectMakeDeferredPromise(ctx, addr resolveFn,
-        addr rejectFn, addr mkEx)
-      if promise == nil or mkEx != nil:
-        unprotectHandlers(ctx, onOpen, onData, onClose, onError)
-        throwError(ctx, "connect: could not create promise", exception)
-        return nil
-      JSValueProtect(ctx, resolveFn)
-      JSValueProtect(ctx, rejectFn)
-      let rt = currentRt()
-      let dial = TcpDial(ctx: ctx, rt: rt, onOpen: onOpen,
-        onData: onData, onClose: onClose, onError: onError,
-        resolveFn: resolveFn, rejectFn: rejectFn, host: host,
-        port: portNum, tls: useTls, serverName: serverName,
-        verify: verify, settled: false)
-      inc rt.pending
-      let loop = rt.ensureLoop()
+        return throwError(ctx,
+          "connect: options.serverName must not be empty", exception)
+      let p = module.ctx.process
+      let rt2 = ctx
+      rootHandlers(p, rt2, onOpen, onData, onClose, onError)
+      inc nextConnId
+      let dial = TcpDial(process: p, onOpen: onOpen, onData: onData,
+        onClose: onClose, onError: onError, host: host, port: portNum,
+        connId: nextConnId, moduleId: module.ctx.module.id,
+        tls: useTls, serverName: serverName, verify: verify,
+        settled: false,
+        promise: jsPromises.newPendingPromise(p, rt2))
+      inc p.pendingWork
+      let lp = ensureLoop(p)
       try:
-        loop.connect(host, portNum,
+        lp.connect(host, portNum,
           onConnect = proc(conn: Connection) {.closure, gcsafe.} =
             {.cast(gcsafe).}:
               if dial.settled:
@@ -831,8 +620,11 @@ init proc(module: Module) =
                 return
               dial.settled = true
               if dial.tls:
-                let tlsCtx = tlsClientCtx(dial.rt, dial.verify)
+                let tlsCtx = tlsClientCtx(p, dial.verify)
                 if tlsCtx == nil:
+                  # Pre-open failure: re-arm failDial (its settled
+                  # guard was consumed by arriving here).
+                  dial.settled = false
                   failDial(dial, "tls needs a TLS context" &
                     " (OpenSSL init failed)")
                   try:
@@ -843,68 +635,89 @@ init proc(module: Module) =
                 try:
                   wrapTls(conn, tlsCtx, dial.serverName)
                 except CatchableError as e:
+                  dial.settled = false
                   failDial(dial, e.msg)
                   try:
                     conn.close()
                   except CatchableError:
                     discard
                   return
-              # The remote is definitionally the dial target (powpow only
-              # fills in the peer address on accepted server conns).
-              let address = dial.host
-              let peerPort = dial.port
-              let c = dial.ctx
-              let r = dial.rt
-              let oo = dial.onOpen
-              let od = dial.onData
-              let oc = dial.onClose
-              let oe = dial.onError
-              let res = dial.resolveFn
-              let rej = dial.rejectFn
-              if oo != nil:
-                JSValueProtect(c, oo)
-              if od != nil:
-                JSValueProtect(c, od)
-              if oc != nil:
-                JSValueProtect(c, oc)
-              if oe != nil:
-                JSValueProtect(c, oe)
-              let handle = insertConnHandle(c, r, conn, address, peerPort,
-                nil, oo, od, oc, oe)
-              if handle == nil:
-                decPending(r)
-                settleReject(c, res, rej,
-                  "connect: could not create connection handle")
+              let handle = insertConnHandle(p, conn, dial.host,
+                dial.port, nil, dial.onOpen, dial.onData, dial.onClose,
+                dial.onError, dial.moduleId, dial.connId)
+              if isEmpty(handle):
+                if not isEmpty(dial.promise):
+                  jsPromises.settlePromise(p, p.rt, dial.promise, true,
+                    makeError(p.rt, "Error",
+                      "tcp: could not create connection handle"))
+                decPendingWork(p)
                 return
               if dial.tls:
-                # Handshake completes asynchronously; the poll resolves the
-                # promise (fires onOpen) or rejects it on failure.
-                var ne = tcpConns[cast[pointer](conn)]
-                ne.resolveFn = res
-                ne.rejectFn = rej
-                tcpConns[cast[pointer](conn)] = ne
-                armTlsPoll(cast[pointer](conn))
+                # Handshake completes asynchronously; the poll
+                # resolves the promise (fires onOpen) or rejects
+                # it on failure.
+                let ckey = cast[pointer](conn)
+                var ne = tcpConns[ckey]
+                ne.pendingPromise = dial.promise
+                tcpConns[ckey] = ne
+                if not isEmpty(dial.promise):
+                  rootAsyncValue(p, p.rt, dial.promise)
+                armTlsPoll(ckey)
               else:
-                settleResolve(c, res, rej, handle)
-                fireCb(c, r, oo),
+                if not isEmpty(dial.promise):
+                  jsPromises.settlePromise(p, p.rt, dial.promise, false,
+                    handle)
+                fireTcpCb(p, dial.onOpen, @[]),
           onData = tcpOnData,
           onClose = tcpOnClose,
           onError = proc(err: string) {.closure, gcsafe.} =
             {.cast(gcsafe).}:
               failDial(dial, err))
       except CatchableError as e:
-        decPending(rt)
-        unprotectHandlers(ctx, onOpen, onData, onClose, onError,
-          resolveFn, rejectFn)
-        throwError(ctx, "connect: " & e.msg, exception)
-        return nil
-      promise
+        decPendingWork(p)
+        return throwError(ctx, "connect: " & e.msg, exception)
+      dial.promise
 
-    module.registerFn close(port: int64):
+    module.registerFn tcpWrite(id: int64, text: string):
+      ## conn.write(text)
+      let key = findConnById(int(id))
+      if key == nil:
+        return throwError(ctx, "write: connection is closed", exception)
+      let e = tcpConns[key]
+      if e.closing or e.closed or e.conn == nil or not e.openOk:
+        return throwError(ctx, "write: connection is closed", exception)
+      try:
+        discard e.conn.send(text)
+      except CatchableError as err:
+        return throwError(ctx, "write: " & err.msg, exception)
+      toJS(ctx, true)
+
+    module.registerFn tcpCloseConn(id: int64):
+      ## conn.close(): final, idempotent.
+      let key = findConnById(int(id))
+      if key == nil:
+        return toJS(ctx, true)
+      var e = tcpConns[key]
+      e.closing = true
+      tcpConns[key] = e
+      let conn = e.conn
+      let promise = e.pendingPromise
+      let p = e.process
+      if not isEmpty(promise):
+        jsPromises.settlePromise(p, p.rt, promise, true,
+          makeError(p.rt, "Error",
+            "connect: connection closed before open"))
+      cleanupConn(key)
+      try:
+        conn.close()
+      except CatchableError:
+        discard
+      toJS(ctx, true)
+
+    module.registerFn tcpCloseServer(port: int64):
       ## tcp.close(port) -> bool
       if port < 1 or port > 65535:
-        throwError(ctx, "close: port must be 1..65535", exception)
-        return nil
+        return throwError(ctx, "close: port must be 1..65535", exception)
       let portNum = int(port)
       var skey: pointer = nil
       var found = false
@@ -914,29 +727,43 @@ init proc(module: Module) =
           found = true
           break
       if not found:
-        throwError(ctx, "close: no server on port " & $portNum, exception)
-        return nil
+        return throwError(ctx, "close: no server on port " & $portNum,
+          exception)
       let se = tcpServers[skey]
-      # Server-side conns die with the listener: drop their entries first
-      # so their close events no-op, then close the listener.
+      let p = se.process
       var dead: seq[pointer] = @[]
       for k, e in tcpConns.pairs:
         if e.serverKey == skey:
           dead.add(k)
       for k in dead:
         cleanupConn(k)
-      unprotectHandlers(se.ctx, se.onOpen, se.onData, se.onClose,
-        se.onError)
       tcpServers.del(skey)
-      # The slot is released now; the transport close follows. From inside
-      # a user callback it must wait a turn (see queueServerClose).
-      decPending(se.rt)
+      decPendingWork(p)
       if tcpFireDepth > 0:
-        queueServerClose(se.rt, se.server)
+        queueServerClose(p, se.server)
         return toJS(ctx, true)
       try:
         se.server.close()
       except CatchableError as err:
-        throwError(ctx, "close: " & err.msg, exception)
-        return nil
+        return throwError(ctx, "close: " & err.msg, exception)
       toJS(ctx, true)
+
+  # Handles are JS objects (closures over the conn id) built by the
+  # factory below; server accepts construct them through the same
+  # factory (looked up by the provider at accept time).
+  module.addWrapperLine("""
+function __tcpHandle(id, address, port) {
+  return {
+    remoteAddress: address, remotePort: port,
+    write: function(text) { return __native_tcpWrite(id, text); },
+    close: function() { return __native_tcpCloseConn(id); }
+  };
+}
+exports.__tcpHandle = __tcpHandle;
+exports.serve = function(port, hostOrHandlers, handlers) { return __native_tcpServe(port, hostOrHandlers, handlers); };
+exports.connect = function(host, port, opts) { return __native_tcpConnect(host, port, opts); };
+exports.close = function(port) { return __native_tcpCloseServer(port); };
+""")
+  for internal in ["tcpServe", "tcpConnect", "tcpWrite", "tcpCloseConn",
+      "tcpCloseServer"]:
+    module.addWrapperLine("delete exports." & internal & ";\n")

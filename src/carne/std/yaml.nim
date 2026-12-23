@@ -1,203 +1,93 @@
-# Carne std/yaml: YAML parsing and serialization via openparser.
-#
-#   const yaml = require("std/yaml");
-#   yaml.parse(text)      -> value (objects, arrays, scalars)
-#   yaml.stringify(value) -> string (single YAML document)
-#
-# Single-document in v1: trailing documents after `---` are ignored.
+# Native std/yaml provider for the vancode JS engine.
 
-import std/[math, tables]
-
-import javascriptcore
+import std/tables
 
 import pkg/openparser/yaml
 
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import ../bridge
 
-proc yamlNodeToJS(ctx: JSContextRef; n: YamlNode): JSValueRef =
-  ## YamlNode -> live JS value, no JsonNode middle layer (which cost a
-  ## build walk, a stringify, and a JSC re-parse per call).
+proc yamlToHost(n: YamlNode): HostValue =
   case n.kind
   of yamlNull:
-    result = JSValueMakeNull(ctx)
+    hvNull()
   of yamlBoolean:
-    result = toJS(ctx, n.boolValue)
+    hvBool(n.boolValue)
   of yamlInteger:
-    result = toJS(ctx, n.intValue)
+    hvInt(n.intValue)
   of yamlFloat:
-    result = toJS(ctx, n.floatValue)
+    hvFloat(n.floatValue)
   of yamlString:
-    result = toJS(ctx, n.strValue)
-  of yamlObject:
-    let obj = newObject(ctx)
-    if obj == nil:
-      return nil
-    JSValueProtect(ctx, obj)
-    try:
-      var ex: JSValueRef = nil
-      for k, v in n.objValue.pairs:
-        let j = yamlNodeToJS(ctx, v)
-        if j == nil:
-          return nil
-        setProp(ctx, obj, k, j, addr ex)
-        if ex != nil:
-          return nil
-      result = obj
-    finally:
-      JSValueUnprotect(ctx, obj)
+    hvString(n.strValue)
   of yamlArray:
-    var ex: JSValueRef = nil
-    let arr = JSObjectMakeArray(ctx, 0, nil, addr ex)
-    if ex != nil or arr == nil:
-      return nil
-    JSValueProtect(ctx, arr)
-    try:
-      var idx = 0
-      for item in n.arrValue:
-        let j = yamlNodeToJS(ctx, item)
-        if j == nil:
-          return nil
-        JSObjectSetPropertyAtIndex(ctx, arr, cuint(idx), j, addr ex)
-        if ex != nil:
-          return nil
-        inc idx
-      result = arr
-    finally:
-      JSValueUnprotect(ctx, arr)
+    var xs: seq[HostValue] = @[]
+    for item in n.arrValue:
+      xs.add(yamlToHost(item))
+    hvArray(xs)
+  of yamlObject:
+    var obj = initOrderedTable[string, HostValue]()
+    for k, v in n.objValue.pairs:
+      obj[k] = yamlToHost(v)
+    hvObject(obj)
 
-proc jsToYamlNode(ctx: JSContextRef; v: JSValueRef; depth: int;
-    err: var string): YamlNode =
-  ## Live JS value -> YamlNode in one walk, feeding dump directly.
-  ## Replaces jsToJson (JSC stringify + re-parse) with zero string
-  ## conversions. Scalar mapping mirrors JSON semantics: non-finite
-  ## numbers read as null, functions/symbols/undefined are dropped
-  ## from objects and null in arrays, bigints throw.
-  if v == nil:
-    err = "is null"
-    return nil
-  if depth > maxDumpDepth:
-    err = "is too deeply nested or circular"
-    return nil
-  if jsSkipped(ctx, v):
-    err = "value is not YAML-serializable"
-    return nil
-  case JSValueGetType(ctx, v)
-  of kJSTypeUndefined, kJSTypeSymbol:
-    err = "value is not YAML-serializable"
-    result = nil
-  of kJSTypeNull:
-    result = YamlNode(kind: yamlNull)
-  of kJSTypeBoolean:
-    result = YamlNode(kind: yamlBoolean, boolValue: JSValueToBoolean(ctx, v))
-  of kJSTypeNumber:
-    var ex: JSValueRef = nil
-    let f = JSValueToNumber(ctx, v, addr ex)
-    if ex != nil:
-      err = "is not a number"
-      return nil
+proc skipped(v: HostValue): bool =
+  v.kind in {hvUndefined, hvOther}
+
+proc hostToYaml(v: HostValue, depth: int): YamlNode =
+  if depth > maxHostValueDepth:
+    raise newException(CatchableError,
+      "value is too deeply nested or circular")
+  case v.kind
+  of hvUndefined, hvBytes, hvOther:
+    raise newException(CatchableError, "value is not YAML-serializable")
+  of hvNull:
+    YamlNode(kind: yamlNull)
+  of hvBool:
+    YamlNode(kind: yamlBoolean, boolValue: v.boolVal)
+  of hvInt:
+    YamlNode(kind: yamlInteger, intValue: v.intVal)
+  of hvFloat:
+    let f = v.floatVal
     if f != f or f == Inf or f == -Inf:
-      result = YamlNode(kind: yamlNull)
-    elif f == trunc(f) and abs(f) < 9223372036854775808.0:
-      result = YamlNode(kind: yamlInteger, intValue: int64(f))
+      YamlNode(kind: yamlNull)
     else:
-      result = YamlNode(kind: yamlFloat, floatValue: f)
-  of kJSTypeString:
-    var ex: JSValueRef = nil
-    let s = JSValueToStringCopy(ctx, v, addr ex)
-    if s == nil:
-      err = "is not convertible to string"
-      return nil
-    defer: JSStringRelease(s)
-    result = YamlNode(kind: yamlString, strValue: $s)
-  of kJSTypeBigInt:
-    err = "value is not YAML-serializable"
-    result = nil
-  of kJSTypeObject:
-    if JSValueIsArray(ctx, v):
-      var ex: JSValueRef = nil
-      let lenKey = newJSString("length")
-      defer: JSStringRelease(lenKey)
-      let lenV = JSObjectGetProperty(ctx, v, lenKey, addr ex)
-      if ex != nil or lenV == nil:
-        err = "has an unreadable length"
-        return nil
-      var ex2: JSValueRef = nil
-      let n = int(JSValueToNumber(ctx, lenV, addr ex2))
-      if ex2 != nil or n < 0:
-        err = "has an unreadable length"
-        return nil
-      result = YamlNode(kind: yamlArray, arrValue: @[])
-      for idx in 0 ..< n:
-        var eEx: JSValueRef = nil
-        let item = JSObjectGetPropertyAtIndex(ctx, v, cuint(idx), addr eEx)
-        if eEx != nil or item == nil:
-          err = "has an unreadable index " & $idx
-          return nil
-        # JSON holes: dropped values read back as null.
-        if jsSkipped(ctx, item):
-          result.arrValue.add(YamlNode(kind: yamlNull))
-        else:
-          let nv = jsToYamlNode(ctx, item, depth + 1, err)
-          if err != "":
-            return nil
-          result.arrValue.add(nv)
-    else:
-      let names = JSObjectCopyPropertyNames(ctx, v)
-      if names == nil:
-        err = "has unreadable properties"
-        return nil
-      defer: JSPropertyNameArrayRelease(names)
-      result = YamlNode(kind: yamlObject,
-        objValue: newOrderedTable[string, YamlNode]())
-      let count = int(JSPropertyNameArrayGetCount(names))
-      for idx in 0 ..< count:
-        let jsName =
-          JSPropertyNameArrayGetNameAtIndex(names, csize_t(idx))
-        let key = $jsName
-        var pEx: JSValueRef = nil
-        let prop = JSObjectGetProperty(ctx, v, jsName, addr pEx)
-        if pEx != nil or prop == nil:
-          err = "has an unreadable property \"" & key & "\""
-          return nil
-        # JSON holes: dropped values are skipped.
-        if jsSkipped(ctx, prop):
-          continue
-        let nv = jsToYamlNode(ctx, prop, depth + 1, err)
-        if err != "":
-          return nil
-        result.objValue[key] = nv
+      YamlNode(kind: yamlFloat, floatValue: f)
+  of hvString:
+    YamlNode(kind: yamlString, strValue: v.strVal)
+  of hvArray:
+    let node = YamlNode(kind: yamlArray, arrValue: @[])
+    for item in v.arrVal:
+      if skipped(item):
+        node.arrValue.add(YamlNode(kind: yamlNull))
+      else:
+        node.arrValue.add(hostToYaml(item, depth + 1))
+    node
+  of hvObject:
+    let node = YamlNode(kind: yamlObject,
+      objValue: newOrderedTable[string, YamlNode]())
+    for k, item in v.objVal.pairs:
+      if skipped(item):
+        continue
+      node.objValue[k] = hostToYaml(item, depth + 1)
+    node
 
-## Builds the std/yaml namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn parse(data: JSValueRef):
-      ## yaml.parse(data) -> value (objects, arrays, scalars)
-      ## (data: string or Uint8Array)
-      var text = ""
-      if not readBytesParam(ctx, data, "parse", "data", docBlock,
-          exception, text):
-        return nil
+    module.registerFn parse(data: string):
+      ## yaml.parse(data) -> object
       try:
-        let j = yamlNodeToJS(ctx, parseYAMLNode(text))
-        if j == nil:
-          throwError(ctx, "parse: could not convert result to JS",
-            exception)
-          return nil
-        j
+        toJS(ctx, yamlToHost(parseYAMLNode(data)))
       except CatchableError as e:
-        throwError(ctx, "parse: " & e.msg, exception)
-        nil
+        return throwError(ctx, "parse: " & e.msg, exception)
 
-    module.registerFn stringify(value: JSValueRef):
-      ## yaml.stringify(value) -> string (single YAML document)
-      var err = ""
-      let node = jsToYamlNode(ctx, value, 0, err)
-      if node == nil:
-        throwError(ctx, "stringify: " & err, exception)
-        return nil
+    module.registerFn stringify(value: HostValue):
+      ## yaml.stringify(value) -> string
       try:
-        toJS(ctx, dump(node))
+        toJS(ctx, dump(hostToYaml(value, 0)))
       except CatchableError as e:
-        throwError(ctx, "stringify: " & e.msg, exception)
-        nil
+        return throwError(ctx, "stringify: " & e.msg, exception)
