@@ -17,6 +17,7 @@ import std/[math, random, strutils, tables]
 import pkg/openparser/json as ojson
 
 import vancode/abi/value
+import vancode/abi/types
 import vancode/abi/instr
 from vancode/frontend/symbols import HostProcImpl, paramDef, ttyAny,
   ttyFloat, ttyString
@@ -3704,6 +3705,55 @@ proc makeBoundMethod*(p: ProcessState, rt: Runtime, recv: Value,
   else:
     emptyValue()
 
+proc unboundMethodCall(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Shared unbound prototype-method entry: dispatch to the builtin
+  ## impl with the call's `this` prepended as receiver. An impl
+  ## decline (incompatible receiver, e.g. detached call) becomes a
+  ## catchable TypeError, matching JS builtin method semantics.
+  if ctx == nil or outValue == nil:
+    return hostCallUnhandled
+  let boxed = cast[HostMethodBox](ctx)
+  if boxed == nil or boxed.p == nil:
+    return hostCallUnhandled
+  let impl = builtinImpl(boxed.implName)
+  if impl == nil:
+    return hostCallUnhandled
+  var argv: seq[Value] = @[thisValue]
+  for i in 0 ..< int(argc):
+    argv.add(args[i])
+  discard pushRoot(rt, thisValue)
+  let code = impl(boxed.p, rt,
+    cast[ptr UncheckedArray[Value]](addr argv[0]), int32(argv.len),
+    outValue)
+  discard popRoot(rt)
+  if code == 0:
+    return throwJsError(rt, outValue, "TypeError",
+      boxed.jsName & " called on an incompatible receiver")
+  code
+
+proc makeUnboundMethod*(p: ProcessState, rt: Runtime, jsName: string,
+    implName: string): Value =
+  ## Shared unbound prototype-method cell for `implName` (created
+  ## once per run, rooted on the ProcessState): immediate method
+  ## calls supply the receiver as `this`; detached calls with an
+  ## incompatible `this` throw a TypeError from the trampoline.
+  if p == nil or rt == nil:
+    return emptyValue()
+  if p.unboundMethodCache.hasKey(implName):
+    return p.unboundMethodCache[implName]
+  let boxed = HostMethodBox(p: p, implName: implName, jsName: jsName)
+  p.unboundMethodBoxes.add(boxed)
+  result = newHostFunctionValue(rt, cast[pointer](boxed),
+    cast[pointer](unboundMethodCall))
+  if isEmpty(result):
+    return emptyValue()
+  p.unboundMethodCache[implName] = result
+  rootAsyncValue(p, rt, result)
+  fnPropSet(p, rt, result, "name", newStringValueZ(rt, jsName.cstring))
+  fnPropSet(p, rt, result, "length", int32Value(0))
+
 proc makeCallMethod*(p: ProcessState, rt: Runtime, fn: Value,
     applyMode: bool): Value =
   ## Mint a Function.prototype call/apply wrapper closure via the
@@ -3727,6 +3777,215 @@ proc makeCallMethod*(p: ProcessState, rt: Runtime, fn: Value,
     res
   else:
     emptyValue()
+
+proc regexpPropValue*(rt: Runtime, v: Value,
+    keyName: string): tuple[found: bool, val: Value] =
+  ## RegExp own-property read (source/flags/lastIndex and friends).
+  let bits = regexFlags(v)
+  case keyName
+  of "source": (true, regexPattern(v))
+  of "flags": (true, hostStringValue(rt, regExpFlagsString(bits)))
+  of "global": (true, boolValue((bits and int(rxFlagGlobal)) != 0))
+  of "ignoreCase":
+    (true, boolValue((bits and int(rxFlagIgnoreCase)) != 0))
+  of "multiline": (true, boolValue((bits and int(rxFlagMultiline)) != 0))
+  of "dotAll": (true, boolValue((bits and int(rxFlagDotAll)) != 0))
+  of "sticky": (true, boolValue((bits and int(rxFlagSticky)) != 0))
+  of "unicode": (true, boolValue((bits and int(rxFlagUnicode)) != 0))
+  of "hasIndices":
+    (true, boolValue((bits and int(rxFlagHasIndices)) != 0))
+  of "lastIndex":
+    let n = regexLastIndex(v)
+    (true, if n >= int64(low(int32)) and n <= int64(high(int32)):
+      int32Value(int32(n)) else: doubleValue(float64(n)))
+  else:
+    (false, emptyValue())
+
+proc dataviewPropValue*(v: Value,
+    keyName: string): tuple[found: bool, val: Value] =
+  ## DataView own-property read (buffer/byteOffset/byteLength).
+  case keyName
+  of "buffer": (true, dataviewBuffer(v))
+  of "byteOffset": (true, int32Value(int32(dataviewByteOffset(v))))
+  of "byteLength": (true, int32Value(int32(dataviewByteLength(v))))
+  else: (false, emptyValue())
+
+proc methodKeyOf(p: ProcessState, rt: Runtime,
+    v: Value): tuple[key: KeyId, name: string] =
+  ## Cached (KeyId, decoded name) for a method key cell: dynamic-key
+  ## dispatch re-interns the same key cell on every call. Bounded
+  ## (cleared wholesale at the cap); per-ProcessState, so KeyIds
+  ## never outlive their runtime.
+  if p != nil and isStringCellValue(v):
+    let bits = bitsOf(v)
+    if p.methodKeyCache.hasKey(bits):
+      return p.methodKeyCache[bits]
+    let name = asString(rt, v)
+    let key = if name.len == 0:
+      internKeyZ(rt, "".cstring)
+    else:
+      internKey(rt, cast[ptr UncheckedArray[char]](addr name[0]),
+        name.len)
+    if p.methodKeyCache.len >= 8192:
+      p.methodKeyCache.clear()
+    p.methodKeyCache[bits] = (key, name)
+    return (key, name)
+  let name = jsDisplayString(rt, v)
+  let key = if name.len == 0:
+    internKeyZ(rt, "".cstring)
+  else:
+    internKey(rt, cast[ptr UncheckedArray[char]](addr name[0]), name.len)
+  (key, name)
+
+proc jsGetMethodImpl*(p: ProcessState, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint =
+  if argc < 2 or args == nil:
+    return 0
+  let (key, keyName) = methodKeyOf(p, rt, args[1])
+  if isNumber(args[0]) or isBool(args[0]):
+    # Primitive prototype fallback (Number/Boolean members):
+    # bound builtin methods, undefined for anything else.
+    let implName = if isNumber(args[0]):
+        protoImplFor(args[0], keyName)
+      elif keyName == "toString": "toStr"
+      else: ""
+    if implName.len > 0:
+      let bound = makeUnboundMethod(p, rt, keyName, implName)
+      if not isEmpty(bound):
+        outValue[] = bound
+        return 1
+    outValue[] = undefinedValue()
+    return 1
+  if not isCell(args[0]):
+    return 0
+  if kindOfCell(args[0]) == cellObject:
+    let found = objectLookup(rt, args[0], key)
+    outValue[] = if found.found: found.value else: undefinedValue()
+    return 1
+  if kindOfCell(args[0]) == cellFunction:
+    if keyName == "prototype":
+      outValue[] = if p != nil:
+        fnPrototype(p, rt, args[0], true) else: undefinedValue()
+      return 1
+    if p != nil:
+      let (found, v) = fnPropGet(p, args[0], keyName)
+      if found:
+        outValue[] = v
+        return 1
+      if keyName in ["call", "apply"]:
+        let bound = makeCallMethod(p, rt, args[0],
+          keyName == "apply")
+        if not isEmpty(bound):
+          outValue[] = bound
+          return 1
+    outValue[] = undefinedValue()
+    return 1
+  if kindOfCell(args[0]) == cellArray:
+    if keyName == "length":
+      outValue[] = int32Value(int32(arrayLength(args[0])))
+      return 1
+    let idx = parseIndexKey(keyName)
+    if idx >= 0 and idx < arrayLength(args[0]):
+      let v = arrayGet(args[0], idx)
+      outValue[] = if isEmpty(v) or isDeleted(v): undefinedValue() else: v
+      return 1
+    let pArr = p
+    if pArr != nil:
+      let (foundExp, expVal) = arrPropGet(pArr, args[0], keyName)
+      if foundExp:
+        outValue[] = expVal
+        return 1
+    let implName = protoImplFor(args[0], keyName)
+    if implName.len > 0:
+      let bound = makeUnboundMethod(p, rt, keyName, implName)
+      if not isEmpty(bound):
+        outValue[] = bound
+        return 1
+    outValue[] = undefinedValue()
+    return 1
+  if kindOfCell(args[0]) == cellString:
+    if keyName == "length":
+      outValue[] = int32Value(int32(stringLength(args[0])))
+      return 1
+    let idx = parseIndexKey(keyName)
+    if idx >= 0 and idx < stringLength(args[0]):
+      outValue[] = stringCharAt(rt, args[0], int64(idx))
+      return 1
+    let implName = protoImplFor(args[0], keyName)
+    if implName.len > 0:
+      let bound = makeUnboundMethod(p, rt, keyName, implName)
+      if not isEmpty(bound):
+        outValue[] = bound
+        return 1
+    outValue[] = undefinedValue()
+    return 1
+  if kindOfCell(args[0]) == cellUint8Array:
+    if keyName == "length":
+      outValue[] = int32Value(int32(bytesLength(args[0])))
+      return 1
+    if keyName == "byteLength":
+      outValue[] = int32Value(int32(bytesLength(args[0])))
+      return 1
+    if keyName == "byteOffset":
+      outValue[] = int32Value(int32(bytesByteOffset(args[0])))
+      return 1
+    if keyName == "buffer":
+      outValue[] = bytesBuffer(args[0])
+      return 1
+    let idx = parseIndexKey(keyName)
+    if idx >= 0 and idx < bytesLength(args[0]):
+      outValue[] = int32Value(int32(bytesGet(args[0], idx)))
+      return 1
+    let implName = protoImplFor(args[0], keyName)
+    if implName.len > 0:
+      let bound = makeUnboundMethod(p, rt, keyName, implName)
+      if not isEmpty(bound):
+        outValue[] = bound
+        return 1
+    outValue[] = undefinedValue()
+    return 1
+  if kindOfCell(args[0]) == cellArrayBuffer:
+    if keyName == "byteLength":
+      outValue[] = int32Value(int32(arrayBufferLength(args[0])))
+      return 1
+    outValue[] = undefinedValue()
+    return 1
+  if kindOfCell(args[0]) == cellDataView:
+    let (foundDv, dvVal) = dataviewPropValue(args[0], keyName)
+    if foundDv:
+      outValue[] = dvVal
+      return 1
+    let implName = protoImplFor(args[0], keyName)
+    if implName.len > 0:
+      let bound = makeUnboundMethod(p, rt, keyName, implName)
+      if not isEmpty(bound):
+        outValue[] = bound
+        return 1
+    outValue[] = undefinedValue()
+    return 1
+  if kindOfCell(args[0]) == cellRegExp:
+    let (foundRx, rxVal) = regexpPropValue(rt, args[0], keyName)
+    if foundRx:
+      outValue[] = rxVal
+      return 1
+    let implName = protoImplFor(args[0], keyName)
+    if implName.len > 0:
+      let bound = makeUnboundMethod(p, rt, keyName, implName)
+      if not isEmpty(bound):
+        outValue[] = bound
+        return 1
+    outValue[] = undefinedValue()
+    return 1
+  return 0
+
+proc makeJsGetMethodProc*(p: ProcessState): HostProcImpl =
+  ## Registered `jsGetMethod` host proc (int32-id calls from compiled
+  ## code); the adapter hook case remains as the name-dispatch
+  ## fallback and shares this impl.
+  result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    jsGetMethodImpl(p, cast[Runtime](rtPtr), args, argc, outValue)
 
 proc makeCallProtoProc*(p: ProcessState): HostProcImpl =
   ## `__native_callProto(implName, recv, argsArray)` (system module

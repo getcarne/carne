@@ -452,6 +452,9 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
   for (name, impl) in libsystem.makeSysGlobalProcs(loader.process):
     discard loader.script.addProc(module, name, sysParamsFor(name),
       ttyAny, impl)
+  discard loader.script.addProc(module, "jsGetMethod",
+    @[paramDef("recv", ttyAny), paramDef("key", ttyAny)], ttyAny,
+    libsystem.makeJsGetMethodProc(loader.process))
   if module.name != "carne-system":
     # Builtin statics as direct host procs (the parser desugars
     # `Math.floor(x)`, `Object.keys(x)`, etc. to these names; the

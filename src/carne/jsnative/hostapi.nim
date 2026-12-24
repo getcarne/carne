@@ -99,6 +99,13 @@ type
     minA*: int
     maxA*: int
 
+  HostMethodBox* = ref object
+    ## Context for a shared unbound prototype-method cell: the
+    ## builtin impl name to dispatch to with the call's `this`.
+    p*: ProcessState
+    implName*: string
+    jsName*: string
+
   ProcessState* = ref object
     ## Per-run process state shared by the JS adapter (`process.*`) and
     ## native std providers (`std/env`, `std/os`).
@@ -112,6 +119,14 @@ type
       ## recorded at registration for direct-cell patching.
     providerCellBoxes*: seq[HostCellBox]
       ## Roots direct-cell boxes for the run.
+    methodKeyCache*: Table[uint64, tuple[key: KeyId, name: string]]
+      ## Dynamic method-key cache (string-cell bits to interned key
+      ## plus decoded name) for jsGetMethod dispatch.
+    unboundMethodCache*: Table[string, Value]
+      ## Shared unbound prototype-method cells per builtin impl name.
+    unboundMethodBoxes*: seq[HostMethodBox]
+      ## Roots unbound-method boxes for the run (cells hold raw ctx
+      ## pointers to them; the cache alone would not keep them alive).
     sysPatched*: bool
       ## Guards the one-time builtin-singleton direct-cell patch.
     argv*: seq[string]

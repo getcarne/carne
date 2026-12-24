@@ -379,7 +379,7 @@ block extendVanCodeForJs:
           "strTrimLeft", "strTrimEnd", "strTrimRight", "strStartsWith",
           "strEndsWith", "strRepeat", "strPadStart", "strPadEnd", "strReplace",
           "strMatch", "strSearch", "numToFixed",
-          "jsGetMethod", "jsInstanceof", "objKeys", "len",
+          "jsInstanceof", "objKeys", "len",
           "processArgv", "processExit", "processEnv"]:
         var argNodes: seq[Node] = @[]
         for i in 1 ..< node.len:
