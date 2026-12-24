@@ -183,6 +183,7 @@ proc jsResolveHostIntrinsic(hookCtx: pointer, rt: Runtime, callee: Value,
     of "__native_sysMathCeil": return hiCeilDouble
     of "__native_sysMathAbs": return hiAbsDouble
     of "__native_sysMathSqrt": return hiSqrtDouble
+    of "__native_sysMathTrunc": return hiTruncDouble
     else: return hiNone
   if not isStringCellValue(callee):
     return hiNone
@@ -199,6 +200,7 @@ proc jsResolveHostIntrinsic(hookCtx: pointer, rt: Runtime, callee: Value,
   of "sysMathCeil", "__native_sysMathCeil": result = hiCeilDouble
   of "sysMathAbs", "__native_sysMathAbs": result = hiAbsDouble
   of "sysMathSqrt", "__native_sysMathSqrt": result = hiSqrtDouble
+  of "sysMathTrunc", "__native_sysMathTrunc": result = hiTruncDouble
   else: result = hiNone
 
 proc setRegExpLastIndexFrom(v: Value, src: Value) =
