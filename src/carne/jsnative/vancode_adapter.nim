@@ -474,6 +474,18 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
   of opEq:
     outValue[] = boolValue(jsStrictEqValue(slot(instr.a), slot(instr.b)))
     return 1
+  of opCall:
+    # The core interpreter reaches the extension hook for opCall only
+    # when the callee has no script code block and no host entry:
+    # undefined from a missing method, numbers, null, and other
+    # non-callable values. JS semantics are a catchable TypeError,
+    # not a hard runtime error (hostCallThrow routes through the
+    # VM's normal exception handling in every tier).
+    let callee = slot(instr.a)
+    if isCell(callee) and kindOfCell(callee) == cellFunction:
+      return 0
+    return throwJsError(runtime, outValue, "TypeError",
+      "value is not a function")
   of opGetLength:
     let base = slot(instr.a)
     if isCell(base) and kindOfCell(base) == cellFunction:

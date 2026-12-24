@@ -106,6 +106,18 @@ test "vancode js adapter: optimizing tier recursion and OSR":
   check runJsVanCode("function nested(n) { let total = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) for (let k = 0; k < n; k++) total++; return total; } nested(20);").output == "8000"
   check runJsVanCode("function collatzLen(n) { let x = n, len = 0; while (x > 1) { x = x - Math.floor(x / 2) * 2 === 0 ? x / 2 : x * 3 + 1; len++; } return len; } collatzLen(27);").output == "111"
 
+test "vancode js adapter: calling a non-function throws a catchable TypeError":
+  check runJsVanCode("var o = {}; try { o.missing(); 'no'; } catch (e) { e.name; }").output == "TypeError"
+  check runJsVanCode("var f = 1; try { f(); 'no'; } catch (e) { e.name; }").output == "TypeError"
+  check runJsVanCode("var o = null; try { o.m(); 'no'; } catch (e) { e.name; }").output == "TypeError"
+  check runJsVanCode("var o = {}; var s = 0; for (let i = 0; i < 50000; i++) { try { o.missing(i); } catch (e) { s += 1; } } s;").output == "50000"
+  check runJsVanCode("var o = { ok: function(x) { return x + 1; } }; var s = 0; for (let i = 0; i < 50000; i++) s += o.ok(i); s;").output == "1250025000"
+
+test "vancode js adapter: modulo preserves negative zero":
+  check runJsVanCode("1 / (-4 % 2);").output == "-Infinity"
+  check runJsVanCode("1 / (4 % 2);").output == "Infinity"
+  check runJsVanCode("var s = 0; for (let i = 1; i < 50000; i++) { s += 1 / ((0 - i * 2) % 2); } s;").output == "-Infinity"
+
 test "vancode js adapter: optimizing tier deoptimizes at exact pc":
   let code = """
 function add1(x){ return x + 1; }
