@@ -534,3 +534,158 @@ test "vancode js adapter: in operator, reserved keys, optional calls":
   check runJsVanCode("let o = {a: {b: 5}}; o?.a?.b;").output == "5"
   check runJsVanCode("let e = TypeError(\"boom\"); e.message + \":\" + e.name;").output == "boom:TypeError"
   check runJsVanCode("let x = 0; try { throw new TypeError(\"boom\"); } catch (e) { x = e.message; } x;").output == "boom"
+
+test "vancode js adapter: object getters and setters":
+  # Caching accessor pair + derived getter (concarne request shape).
+  check runJsVanCode("""
+    var cached = null; var calls = 0;
+    var o = {
+      get x() { calls++; if (cached === null) cached = 41; return cached; },
+      set x(v) { cached = v; },
+      get dbl() { return this.x * 2; }
+    };
+    var r = o.x + "," + o.x + "," + calls + "," + o.dbl;
+    o.x = 10;
+    r + ":" + o.x + ":" + o.dbl;
+  """).output == "41,41,2,82:10:20"
+  # Hot loop across tiers: every read/write invokes the accessor.
+  check runJsVanCode("""
+    var store = 0;
+    var o = { get x() { return store; }, set x(v) { store = v; } };
+    var s = 0;
+    for (var i = 0; i < 20000; i++) { o.x = i; s += o.x; }
+    s;
+  """).output == "199990000"
+  # Setter-only reads undefined; getter reads the stored value.
+  check runJsVanCode("""
+    var o = { set x(v) { this._v = v; }, get y() { return this._v; } };
+    o.x = 7; o.y + ":" + o.x;
+  """).output == "7:undefined"
+  # Bracket access invokes accessors too.
+  check runJsVanCode("""
+    var o = { get x() { return 5; }, set x(v) { this._s = v; } };
+    o["x"] = 9; o["x"] + ":" + o._s;
+  """).output == "5:9"
+  # Computed-key accessor.
+  check runJsVanCode("""
+    var k = "zz";
+    var o = { get [k]() { return 11; } };
+    o.zz;
+  """).output == "11"
+  # Prototype getter receives the instance as `this`.
+  check runJsVanCode("""
+    var base = { get who() { return this.name; } };
+    var o = Object.create(base);
+    o.name = "bob";
+    o.who;
+  """).output == "bob"
+  # Delete clears the accessor; reassignment is plain enumerable data.
+  check runJsVanCode("""
+    var o = { get x() { return 1; } };
+    delete o.x;
+    o.x = 5;
+    o.x + ":" + Object.keys(o).join(",");
+  """).output == "5:x"
+  # Getter/setter arity is validated at parse time.
+  var threw = false
+  try:
+    discard runJsVanCode("var o = { get x(a) { return a; } };")
+  except CatchableError:
+    threw = true
+  check threw
+  threw = false
+  try:
+    discard runJsVanCode("var o = { set x() { } };")
+  except CatchableError:
+    threw = true
+  check threw
+
+test "vancode js adapter: defineProperty and descriptors":
+  check runJsVanCode("""
+    var o = {a: 1};
+    Object.defineProperty(o, "b", {value: 2, enumerable: false});
+    Object.defineProperty(o, "c", {get: function () { return 3; }});
+    Object.keys(o).join(",") + ":" + o.b + ":" + o.c;
+  """).output == "a:2:3"
+  check runJsVanCode("""
+    var o = {};
+    Object.defineProperty(o, "x", {get: function () { return 5; }, enumerable: true});
+    var d = Object.getOwnPropertyDescriptor(o, "x");
+    d.get() + ":" + d.enumerable + ":" + d.set + ":" +
+      (Object.getOwnPropertyDescriptor(o, "nope") === undefined);
+  """).output == "5:true:undefined:true"
+  check runJsVanCode("""
+    var o = {}; var msg = "";
+    try {
+      Object.defineProperty(o, "x", {get: function () { return 1; }, value: 2});
+    } catch (e) { msg = e.name; }
+    msg;
+  """).output == "TypeError"
+  # Data property flipped to an accessor after the loop is hot:
+  # reads must invoke the getter, not a stale inline-cache slot.
+  check runJsVanCode("""
+    var o = {x: 1};
+    var s = 0;
+    for (var i = 0; i < 20000; i++) s += o.x;
+    Object.defineProperty(o, "x", {get: function () { return 100; }});
+    s + ":" + o.x + ":" + o.x;
+  """).output == "20000:100:100"
+  # Object.assign reads through source getters.
+  check runJsVanCode("""
+    var src = { get x() { return 7; } };
+    var dst = {};
+    Object.assign(dst, src);
+    dst.x;
+  """).output == "7"
+  # Object.create(null) and descriptor form.
+  check runJsVanCode("""
+    var o = Object.create(null); o.a = 1;
+    o.a + ":" + Object.keys(o).join(",");
+  """).output == "1:a"
+  check runJsVanCode("""
+    var d = Object.create(null, {
+      x: {value: 5, enumerable: true},
+      y: {get: function () { return 9; }}
+    });
+    d.x + ":" + d.y + ":" + Object.keys(d).join(",");
+  """).output == "5:9:x"
+
+test "vancode js adapter: Date subset":
+  check runJsVanCode("""
+    var d = new Date(0);
+    d.toUTCString() + "|" + d.getTime() + "|" + (d instanceof Date) +
+      "|" + (d.valueOf() === 0);
+  """).output == "Thu, 01 Jan 1970 00:00:00 GMT|0|true|true"
+  check runJsVanCode("new Date(86400000).toUTCString();").output ==
+    "Fri, 02 Jan 1970 00:00:00 GMT"
+  check runJsVanCode("new Date(1700000000000).toUTCString();").output ==
+    "Tue, 14 Nov 2023 22:13:20 GMT"
+  check runJsVanCode("(Date.now() > 0) + \":\" + typeof Date + \":\" + typeof Date();").output ==
+    "true:function:string"
+  check runJsVanCode("new Date(\"nope\").toUTCString() + \":\" + new Date(\"nope\").getTime();").output ==
+    "Invalid Date:NaN"
+
+test "vancode js adapter: URI globals, function length, arguments extras":
+  check runJsVanCode("""
+    encodeURIComponent("x y&z=") + "|" + decodeURIComponent("x%20y%26z%3D") +
+      "|" + encodeURI("a/b?c=d e");
+  """).output == "x%20y%26z%3D|x y&z=|a/b?c=d%20e"
+  check runJsVanCode("""
+    var m = "";
+    try { decodeURIComponent("%zz"); } catch (e) { m = e.name; }
+    m;
+  """).output == "URIError"
+  check runJsVanCode("""
+    function f(a, b) {}
+    f.length + ":" + (function (a) { return arguments[1]; })(1, 2) +
+      ":" + f["length"];
+  """).output == "2:2:2"
+  # Nested function referencing itself by name as a value.
+  check runJsVanCode("""
+    function outer() {
+      var n = 0;
+      function step() { n++; if (n < 3) step(); return n; }
+      return step();
+    }
+    outer();
+  """).output == "3"

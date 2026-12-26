@@ -12,7 +12,7 @@
 # behind a registration table); console/process singletons are
 # Slice 3. See plans/libsystem-jsbuiltins-plan.md.
 
-import std/[math, random, strutils, tables]
+import std/[math, random, strutils, tables, times]
 
 import pkg/openparser/json as ojson
 
@@ -59,7 +59,7 @@ proc implsysObjKeys*(ctx: Runtime, exception: ptr Value, o: Value): Value =
   arr
 
 proc implsysObjValues*(ctx: Runtime, exception: ptr Value, o: Value): Value =
-  let entries = propertyEntries(ctx, o)
+  let entries = propertyEntries(ctx, o, true)
   let arr = newArrayValue(ctx, entries.len)
   discard pushRoot(ctx, arr)
   for entry in entries:
@@ -68,7 +68,7 @@ proc implsysObjValues*(ctx: Runtime, exception: ptr Value, o: Value): Value =
   arr
 
 proc implsysObjEntries*(ctx: Runtime, exception: ptr Value, o: Value): Value =
-  let entries = propertyEntries(ctx, o)
+  let entries = propertyEntries(ctx, o, true)
   let arr = newArrayValue(ctx, entries.len)
   discard pushRoot(ctx, arr)
   for entry in entries:
@@ -94,8 +94,22 @@ proc implsysObjAssign*(ctx: Runtime, exception: ptr Value, target: Value, srcs: 
       let src = arrayGet(srcs, i)
       if isEmpty(src) or isNullOrUndefined(src):
         continue
-      for entry in propertyEntries(ctx, src):
+      for entry in propertyEntries(ctx, src, true):
         discard pushRoot(ctx, entry[1])
+        # [[Set]] semantics: a target accessor setter intercepts.
+        let tacc = objectLookupAccessor(ctx, target,
+          internKeyZ(ctx, entry[0].cstring))
+        if tacc.code == 2:
+          if isUndefined(tacc.set) or isEmpty(tacc.set):
+            discard popRoot(ctx)
+            continue
+          let (res, st) = callFunction(ctx, tacc.set, [entry[1]], target)
+          discard popRoot(ctx)
+          if st == runUncaughtThrow:
+            let e = new(HostThrow)
+            e.value = res
+            raise e
+          continue
         setPropValue(ctx, target, entry[0], entry[1])
         discard popRoot(ctx)
   target
@@ -200,6 +214,496 @@ proc implsysObjIs*(ctx: Runtime, exception: ptr Value, a: Value, b: Value): Valu
       return boolValue((1.0 / da) == (1.0 / db))
     return boolValue(da == db)
   boolValue(jsStrictEqValue(a, b))
+
+proc descHasField(ctx: Runtime, d: Value, name: string): bool =
+  ## Whether descriptor object `d` carries an own field `name`.
+  objectOffsetOfKey(ctx, d, internKeyZ(ctx, name.cstring)) >= 0
+
+proc implSysObjDefineProperty*(ctx: Runtime, exception: ptr Value,
+    o: Value, k: Value, d: Value): Value =
+  ## Object.defineProperty: accessor and data descriptors over the
+  ## core accessor slots. Deviations (documented): `writable` and
+  ## `configurable` are accepted but not enforced (data writes always
+  ## land; redefinition is always allowed), targets must be plain
+  ## objects (function-cell targets throw), and a descriptor field
+  ## inherited from the descriptor's prototype is not seen.
+  if not isObjectValue(o):
+    return throwError(ctx,
+      "Object.defineProperty called on non-object", exception,
+      "TypeError")
+  if not isObjectValue(d):
+    return throwError(ctx,
+      "Property descriptor must be an object", exception, "TypeError")
+  let key = jsDisplayString(ctx, k)
+  let kk = internKeyZ(ctx, key.cstring)
+  let hasGet = descHasField(ctx, d, "get")
+  let hasSet = descHasField(ctx, d, "set")
+  let hasValue = descHasField(ctx, d, "value")
+  let hasWritable = descHasField(ctx, d, "writable")
+  let hasEnum = descHasField(ctx, d, "enumerable")
+  if (hasGet or hasSet) and (hasValue or hasWritable):
+    return throwError(ctx,
+      "Invalid property descriptor. Cannot both specify accessors " &
+      "and a value or writable attribute", exception, "TypeError")
+  let ownBefore = objectAccessorOwn(ctx, o, kk)
+  let existed = ownBefore.code != 0
+  if hasGet or hasSet:
+    var getter = if hasGet: getProp(ctx, d, "get")
+      else: undefinedValue()
+    var setter = if hasSet: getProp(ctx, d, "set")
+      else: undefinedValue()
+    if hasGet and not isUndefined(getter) and
+        not (isCell(getter) and kindOfCell(getter) == cellFunction):
+      return throwError(ctx, "Getter must be a function", exception,
+        "TypeError")
+    if hasSet and not isUndefined(setter) and
+        not (isCell(setter) and kindOfCell(setter) == cellFunction):
+      return throwError(ctx, "Setter must be a function", exception,
+        "TypeError")
+    if ownBefore.code == 2:
+      # Redefinition: an absent field keeps the previous side; a
+      # present-but-undefined field clears it (core semantics).
+      if not hasGet:
+        getter = ownBefore.get
+      if not hasSet:
+        setter = ownBefore.set
+    discard objectDefineAccessor(ctx, o, kk, getter, setter)
+  else:
+    if (hasValue or hasWritable) and ownBefore.code == 2:
+      discard objectClearAccessor(ctx, o, kk)
+    if hasValue:
+      discard objectAddProperty(ctx, o, kk, getProp(ctx, d, "value"))
+    elif not existed:
+      discard objectAddProperty(ctx, o, kk, undefinedValue())
+  if hasEnum:
+    discard objectSetSlotHidden(ctx, o, kk,
+      not isTruthyValue(getProp(ctx, d, "enumerable")))
+  elif not existed:
+    discard objectSetSlotHidden(ctx, o, kk, true)
+  o
+
+proc implSysObjGetOwnPropertyDescriptor*(ctx: Runtime,
+    exception: ptr Value, o: Value, k: Value): Value =
+  ## Object.getOwnPropertyDescriptor: a fresh descriptor object for
+  ## own properties (accessor or data), undefined when absent.
+  ## `configurable` always reads false and data `writable` true (the
+  ## enforced-attributes deviation of defineProperty above).
+  if not isObjectValue(o):
+    if isEmpty(o) or isNullOrUndefined(o):
+      return throwError(ctx,
+        "Object.getOwnPropertyDescriptor called on null or undefined",
+        exception, "TypeError")
+    return undefinedValue()
+  let key = jsDisplayString(ctx, k)
+  let kk = internKeyZ(ctx, key.cstring)
+  let own = objectAccessorOwn(ctx, o, kk)
+  if own.code == 0:
+    return undefinedValue()
+  let desc = newObjectValue(ctx)
+  discard pushRoot(ctx, desc)
+  let off = objectOffsetOfKey(ctx, o, kk)
+  let hidden = off >= 0 and
+    (shapeSlotKind(ctx, objectShapeId(o), off) and 2) != 0
+  if own.code == 2:
+    setProp(ctx, desc, "get", own.get)
+    setProp(ctx, desc, "set", own.set)
+  else:
+    let found = objectLookupOwn(ctx, o, kk)
+    setProp(ctx, desc, "value",
+      if found.found: found.value else: undefinedValue())
+    setProp(ctx, desc, "writable", boolValue(true))
+  setProp(ctx, desc, "enumerable", boolValue(not hidden))
+  setProp(ctx, desc, "configurable", boolValue(false))
+  discard popRoot(ctx)
+  desc
+
+proc uriUnreserved(cp: uint32, component: bool): bool =
+  ## JS `encodeURI[Component]` never-escaped set (ASCII only).
+  if cp >= 0x80'u32:
+    return false
+  let c = char(cp)
+  if c in {'A'..'Z', 'a'..'z', '0'..'9'}:
+    return true
+  if component:
+    c in {'-', '_', '.', '!', '~', '*', '\'', '(', ')'}
+  else:
+    c in {'-', '_', '.', '!', '~', '*', '\'', '(', ')',
+      ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '#'}
+
+proc implSysUriEncode*(ctx: Runtime, exception: ptr Value, v: Value,
+    component: bool): Value =
+  ## `encodeURI`/`encodeURIComponent`: UTF-8 percent-encoding over
+  ## UTF-16 units; lone surrogates throw URIError (JS semantics).
+  let s = jsToStringValue(ctx, v)
+  if not isStringCellValue(s):
+    return throwError(ctx, "URI malformed", exception, "URIError")
+  let flat = flattenString(ctx, s)
+  let n = stringLength(flat)
+  let hexd = "0123456789ABCDEF"
+  var outStr = ""
+  var i = 0
+  while i < n:
+    let u = uint32(stringUnitAt(flat, i))
+    inc i
+    var cp = u
+    if u >= 0xD800'u32 and u <= 0xDBFF'u32:
+      if i >= n:
+        return throwError(ctx, "URI malformed", exception, "URIError")
+      let u2 = uint32(stringUnitAt(flat, i))
+      if u2 < 0xDC00'u32 or u2 > 0xDFFF'u32:
+        return throwError(ctx, "URI malformed", exception, "URIError")
+      cp = 0x10000'u32 + (((u - 0xD800'u32) shl 10) + (u2 - 0xDC00'u32))
+      inc i
+    elif u >= 0xDC00'u32 and u <= 0xDFFF'u32:
+      return throwError(ctx, "URI malformed", exception, "URIError")
+    if uriUnreserved(cp, component):
+      outStr.add(char(cp))
+    else:
+      var buf: array[4, uint8]
+      var blen = 0
+      if cp < 0x80'u32:
+        buf[0] = uint8(cp)
+        blen = 1
+      elif cp < 0x800'u32:
+        buf[0] = uint8(0xC0'u32 or (cp shr 6))
+        buf[1] = uint8(0x80'u32 or (cp and 0x3F'u32))
+        blen = 2
+      elif cp < 0x10000'u32:
+        buf[0] = uint8(0xE0'u32 or (cp shr 12))
+        buf[1] = uint8(0x80'u32 or ((cp shr 6) and 0x3F'u32))
+        buf[2] = uint8(0x80'u32 or (cp and 0x3F'u32))
+        blen = 3
+      else:
+        buf[0] = uint8(0xF0'u32 or (cp shr 18))
+        buf[1] = uint8(0x80'u32 or ((cp shr 12) and 0x3F'u32))
+        buf[2] = uint8(0x80'u32 or ((cp shr 6) and 0x3F'u32))
+        buf[3] = uint8(0x80'u32 or (cp and 0x3F'u32))
+        blen = 4
+      for k in 0 ..< blen:
+        outStr.add('%')
+        outStr.add(hexd[int(buf[k] shr 4)])
+        outStr.add(hexd[int(buf[k] and 15'u8)])
+  hostStringValue(ctx, outStr)
+
+proc uriHexVal(u: int32): int =
+  if u >= '0'.ord and u <= '9'.ord:
+    u - '0'.ord
+  elif u >= 'a'.ord and u <= 'f'.ord:
+    u - 'a'.ord + 10
+  elif u >= 'A'.ord and u <= 'F'.ord:
+    u - 'A'.ord + 10
+  else:
+    -1
+
+proc implSysUriDecode*(ctx: Runtime, exception: ptr Value, v: Value,
+    component: bool): Value =
+  ## `decodeURI`/`decodeURIComponent`: strict UTF-8 percent-decoding
+  ## (malformed escapes and invalid sequences throw URIError);
+  ## `decodeURI` leaves escapes for reserved characters untouched.
+  let s = jsToStringValue(ctx, v)
+  if not isStringCellValue(s):
+    return throwError(ctx, "URI malformed", exception, "URIError")
+  let flat = flattenString(ctx, s)
+  let n = stringLength(flat)
+  var units: seq[uint16] = @[]
+  proc malformed(): Value =
+    throwError(ctx, "URI malformed", exception, "URIError")
+  var i = 0
+  while i < n:
+    let u = stringUnitAt(flat, i)
+    if u != int32('%'):
+      units.add(uint16(u))
+      inc i
+      continue
+    # Gather the consecutive %XX byte run, then decode one UTF-8
+    # character from its head (the rest is re-examined next round).
+    var bytes: seq[uint8] = @[]
+    var j = i
+    while j < n and stringUnitAt(flat, j) == int32('%'):
+      if j + 2 >= n:
+        return malformed()
+      let h1 = uriHexVal(stringUnitAt(flat, j + 1))
+      let h2 = uriHexVal(stringUnitAt(flat, j + 2))
+      if h1 < 0 or h2 < 0:
+        return malformed()
+      bytes.add(uint8((h1 shl 4) or h2))
+      j += 3
+    let b0 = bytes[0]
+    var cp: uint32
+    var need: int
+    if b0 < 0x80'u8:
+      cp = uint32(b0)
+      need = 1
+    elif b0 >= 0xC2'u8 and b0 <= 0xDF'u8:
+      cp = uint32(b0 and 0x1F'u8)
+      need = 2
+    elif b0 >= 0xE0'u8 and b0 <= 0xEF'u8:
+      cp = uint32(b0 and 0x0F'u8)
+      need = 3
+    elif b0 >= 0xF0'u8 and b0 <= 0xF4'u8:
+      cp = uint32(b0 and 0x07'u8)
+      need = 4
+    else:
+      return malformed()
+    if bytes.len < need:
+      return malformed()
+    for k in 1 ..< need:
+      if bytes[k] < 0x80'u8 or bytes[k] > 0xBF'u8:
+        return malformed()
+      cp = (cp shl 6) or uint32(bytes[k] and 0x3F'u8)
+    if (need == 2 and cp < 0x80'u32) or
+        (need == 3 and cp < 0x800'u32) or
+        (need == 4 and cp < 0x10000'u32) or cp > 0x10FFFF'u32 or
+        (cp >= 0xD800'u32 and cp <= 0xDFFF'u32):
+      return malformed()
+    if not component and need == 1 and cp < 0x80'u32 and
+        char(cp) in {';', '/', '?', ':', '@', '&', '=', '+', '$',
+          ',', '#'}:
+      for k in 0 ..< 3:
+        units.add(uint16(stringUnitAt(flat, i + k)))
+    elif cp < 0x10000'u32:
+      units.add(uint16(cp))
+    else:
+      let c2 = cp - 0x10000'u32
+      units.add(uint16(0xD800'u32 + (c2 shr 10)))
+      units.add(uint16(0xDC00'u32 + (c2 and 0x3FF'u32)))
+    i += need * 3
+  if units.len == 0:
+    hostStringValue(ctx, "")
+  else:
+    newStringUtf16(ctx,
+      cast[ptr UncheckedArray[uint16]](addr units[0]), units.len)
+
+# --- Date (minimal subset) ---------------------------------------------
+# No Date cell kind in the core: instances are plain objects whose
+# shape prototype is Date.prototype and which carry a hidden
+# timestamp slot. Supported: `Date()` (current-time string),
+# `new Date()` / `new Date(ms)`, `Date.now()`, and the prototype
+# methods `getTime`/`valueOf`/`toUTCString`/`toString` (the last is
+# the UTC format, a deviation from JS locale strings). String
+# construction/parsing is not implemented: non-numeric arguments
+# produce an invalid date (NaN), matching JS for unparseable input.
+
+proc epochMsNowF(): float64 =
+  getTime().toUnixFloat * 1000.0
+
+proc dateTsKey(rt: Runtime): KeyId =
+  ## Hidden own-property key holding the epoch-ms timestamp. The
+  ## leading \x01 keeps it out of ordinary JS identifier reach; the
+  ## slot is hidden-bit marked so enumeration skips it.
+  let s = "\x01carneDateMs"
+  internKey(rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
+proc dateTsOf*(rt: Runtime, obj: Value): tuple[found: bool, ms: float64] =
+  ## Timestamp carried by a Date-branded object.
+  if not isObjectValue(obj):
+    return (false, NaN)
+  let found = objectLookupOwn(rt, obj, dateTsKey(rt))
+  if found.found and isNumber(found.value):
+    (true, toNumberValue(found.value))
+  else:
+    (false, NaN)
+
+proc isDateValue*(rt: Runtime, obj: Value): bool =
+  ## Whether `obj` carries a Date timestamp (the `instanceof Date`
+  ## brand check; forgery via the hidden key is a known deviation).
+  dateTsOf(rt, obj).found
+
+proc setDateTs(rt: Runtime, obj: Value, ms: float64) =
+  let key = dateTsKey(rt)
+  discard objectAddProperty(rt, obj, key, doubleValue(ms))
+  discard objectSetSlotHidden(rt, obj, key, true)
+
+proc dateArgMs(args: ptr UncheckedArray[Value], argc: int32): float64 =
+  ## Construction argument -> epoch ms (see subset note above).
+  if argc < 1 or args == nil:
+    return epochMsNowF()
+  let v = args[0]
+  if not isNumber(v):
+    return NaN
+  let d = toNumberValue(v)
+  if d != d or d == Inf or d == -Inf:
+    return NaN
+  let t = trunc(d)
+  if t > 8640000000000000.0: 8640000000000000.0
+  elif t < -8640000000000000.0: -8640000000000000.0
+  else: t
+
+proc dateUtcString(ms: float64): string =
+  ## `Thu, 01 Jan 1970 00:00:00 GMT` formatting (UTC fields).
+  if ms != ms:
+    return "Invalid Date"
+  let t = int64(trunc(ms))
+  proc floorDiv(a, b: int64): int64 {.inline.} =
+    let q = a div b
+    if (a mod b != 0) and ((a < 0) != (b < 0)): q - 1 else: q
+  let days = floorDiv(t, 86400000'i64)
+  var rem = t - days * 86400000'i64
+  let hh = rem div 3600000'i64
+  rem -= hh * 3600000'i64
+  let mm = rem div 60000'i64
+  rem -= mm * 60000'i64
+  let ss = rem div 1000'i64
+  # Civil-from-days (Howard Hinnant's algorithm).
+  let z = days + 719468'i64
+  let era = floorDiv(z, 146097'i64)
+  let doe = z - era * 146097'i64
+  let yoe = (doe - doe div 1460 + doe div 36524 - doe div 146096) div 365
+  var y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe div 4 - yoe div 100)
+  let mp = (5 * doy + 2) div 153
+  let d = doy - (153 * mp + 2) div 5 + 1
+  let m = if mp < 10: mp + 3 else: mp - 9
+  if m <= 2:
+    inc y
+  const wdNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+  const moNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  let wd = int(((days mod 7) + 7 + 4) mod 7)
+  proc pad2(v: int64): string =
+    if v < 10: "0" & $v else: $v
+  let yearStr =
+    if y >= 0 and y <= 9999:
+      var ys = $y
+      while ys.len < 4:
+        ys = "0" & ys
+      ys
+    else:
+      $y
+  wdNames[wd] & ", " & pad2(d) & " " & moNames[int(m) - 1] & " " &
+    yearStr & " " & pad2(hh) & ":" & pad2(mm) & ":" & pad2(ss) & " GMT"
+
+proc dateCall(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Date` constructor cell (`ctx` = ProcessState): under
+  ## `__jsNew` the `this` instance carries Date.prototype as its
+  ## shape prototype; stamp it and return it. A plain call
+  ## returns the current date string (JS semantics).
+  let ms = dateArgMs(args, argc)
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  var isNew = false
+  if p != nil and isObjectValue(thisValue) and not isEmpty(p.dateProto):
+    let parent = shapePrototype(rt, objectShapeId(thisValue))
+    isNew = bitsOf(parent) == bitsOf(p.dateProto)
+  if isNew:
+    discard pushRoot(rt, thisValue)
+    setDateTs(rt, thisValue, ms)
+    discard popRoot(rt)
+    outValue[] = thisValue
+  else:
+    outValue[] = hostStringValue(rt, dateUtcString(ms))
+  hostCallHandled
+
+proc dateNowCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  outValue[] = doubleValue(epochMsNowF())
+  hostCallHandled
+
+proc dateMethodResult(rt: Runtime, thisValue: Value,
+    outValue: ptr Value, wantString: bool): cint =
+  let (found, ms) = dateTsOf(rt, thisValue)
+  if not found:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "this is not a Date object")
+    return hostCallThrow
+  outValue[] = if wantString:
+    hostStringValue(rt, dateUtcString(ms))
+  else:
+    doubleValue(ms)
+  hostCallHandled
+
+proc dateGetTimeCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  dateMethodResult(rt, thisValue, outValue, false)
+
+proc dateValueOfCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  dateMethodResult(rt, thisValue, outValue, false)
+
+proc dateUTCStringCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  dateMethodResult(rt, thisValue, outValue, true)
+
+proc dateToStringCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  # Deviation: JS Date#toString is a locale format; the subset
+  # reuses the UTC format (the only format guest code here needs).
+  dateMethodResult(rt, thisValue, outValue, true)
+
+proc buildDateSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Build (once per run) and cache the `Date` constructor cell:
+  ## a host function cell whose fnPrototype carries the method
+  ## cells, plus the `now` static in the fn-prop side table.
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.dateCtor):
+    return p.dateCtor
+  let ctor = newHostFunctionValue(rt, cast[pointer](p),
+    cast[pointer](dateCall))
+  if isEmpty(ctor):
+    return emptyValue()
+  discard pushRoot(rt, ctor)
+  let proto = fnPrototype(p, rt, ctor, true)
+  if isObjectValue(proto):
+    for (mname, mfn) in [
+        ("getTime", dateGetTimeCell),
+        ("valueOf", dateValueOfCell),
+        ("toUTCString", dateUTCStringCell),
+        ("toString", dateToStringCell)]:
+      let cell = newHostFunctionValue(rt, cast[pointer](p),
+        cast[pointer](mfn))
+      if not isEmpty(cell):
+        setProp(rt, proto, mname, cell)
+        fnPropSet(p, rt, cell, "name", newStringValueZ(rt, mname.cstring))
+        fnPropSet(p, rt, cell, "length", int32Value(0))
+  let nowCell = newHostFunctionValue(rt, cast[pointer](p),
+    cast[pointer](dateNowCell))
+  if not isEmpty(nowCell):
+    fnPropSet(p, rt, ctor, "now", nowCell)
+    fnPropSet(p, rt, nowCell, "name", newStringValueZ(rt, "now".cstring))
+    fnPropSet(p, rt, nowCell, "length", int32Value(0))
+  fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, "Date".cstring))
+  fnPropSet(p, rt, ctor, "length", int32Value(7))
+  discard popRoot(rt)
+  rootAsyncValue(p, rt, ctor)
+  p.dateCtor = ctor
+  p.dateProto = proto
+  ctor
+
+proc implSysObjCreate*(ctx: Runtime, exception: ptr Value,
+    proto: Value, props: Value): Value =
+  ## Object.create(proto[, descriptors]): a fresh object with the
+  ## given shape prototype (null/undefined = none). A second
+  ## argument defines properties descriptor-by-descriptor (our
+  ## defineProperty semantics). Non-object prototypes throw.
+  var protoVal = emptyValue()
+  if not isEmpty(proto) and not isNullOrUndefined(proto):
+    if not isObjectValue(proto):
+      return throwError(ctx,
+        "Object prototype may only be an Object or null", exception,
+        "TypeError")
+    protoVal = proto
+  let obj = newObjectWithPrototype(ctx, protoVal)
+  if isEmpty(obj):
+    return throwError(ctx, "Object.create failed", exception, "Error")
+  discard pushRoot(ctx, obj)
+  if isObjectValue(props):
+    for entry in propertyEntries(ctx, props):
+      let keyVal = hostStringValue(ctx, entry[0])
+      discard pushRoot(ctx, keyVal)
+      discard pushRoot(ctx, entry[1])
+      discard implSysObjDefineProperty(ctx, exception, obj, keyVal,
+        entry[1])
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+  discard popRoot(ctx)
+  obj
 
 proc implsysArrayFrom*(ctx: Runtime, exception: ptr Value, x: Value): Value =
   if isEmpty(x) or isNullOrUndefined(x):
@@ -427,6 +931,18 @@ bridge.init proc(module: bridge.Module) =
       ## Object.fromEntries(entries) -> object
       implsysObjFromEntries(ctx, exception, a)
 
+    module.registerFn sysObjDefineProperty(o: Value, k: Value, d: Value):
+      ## Object.defineProperty(obj, key, descriptor) -> obj
+      implsysObjDefineProperty(ctx, exception, o, k, d)
+
+    module.registerFn sysObjGetOwnPropertyDescriptor(o: Value, k: Value):
+      ## Object.getOwnPropertyDescriptor(obj, key) -> descriptor | undefined
+      implsysObjGetOwnPropertyDescriptor(ctx, exception, o, k)
+
+    module.registerFn sysObjCreate(proto: Value, props: Value):
+      ## Object.create(proto[, descriptors]) -> object
+      implsysObjCreate(ctx, exception, proto, props)
+
     module.registerFn sysNumIsInteger(v: Value):
       ## Number.isInteger(value) -> boolean
       implsysNumIsInteger(ctx, exception, v)
@@ -512,7 +1028,10 @@ const __sysObjectObj = {
   hasOwn: function(o, k) { return __native_sysObjHasOwn(o, k); },
   is: function(a, b) { return __native_sysObjIs(a, b); },
   prototype: __sysObjectProtoObj,
-  fromEntries: function(a) { return __native_sysObjFromEntries(a); }
+  fromEntries: function(a) { return __native_sysObjFromEntries(a); },
+  defineProperty: function(o, k, d) { return __native_sysObjDefineProperty(o, k, d); },
+  getOwnPropertyDescriptor: function(o, k) { return __native_sysObjGetOwnPropertyDescriptor(o, k); },
+  create: function(o, p) { return __native_sysObjCreate(o, p); }
 };
 const __sysArrayObj = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newArray(arguments); };
 __sysArrayObj.isArray = function(v) { return __native_sysArrayIsArray(v); };
@@ -608,7 +1127,9 @@ exports.Process = __sysProcessObj;
       "sysMathAtan2", "sysMathRandom", "sysMathMax", "sysMathMin",
       "sysJsonParse", "sysJsonStringify", "sysObjKeys",
       "sysObjValues", "sysObjEntries", "sysObjAssign", "sysObjHasOwn",
-      "sysObjFromEntries", "sysArrayIsArray", "sysArrayFrom", "sysObjIs", "sysStrFromCharCode", "sysStrFromCodePoint", "sysNumIsInteger", "sysNumIsSafeInteger", "sysNumIsFinite", "sysNumIsNaN", "sysMathAtan"]:
+      "sysObjFromEntries", "sysObjDefineProperty",
+      "sysObjGetOwnPropertyDescriptor", "sysObjCreate",
+      "sysArrayIsArray", "sysArrayFrom", "sysObjIs", "sysStrFromCharCode", "sysStrFromCodePoint", "sysNumIsInteger", "sysNumIsSafeInteger", "sysNumIsFinite", "sysNumIsNaN", "sysMathAtan"]:
     module.addWrapperLine("delete exports." & internal & ";\n")
 
 # --- Per-module globals (accessors + conversions) ---------------------
@@ -870,6 +1391,34 @@ proc cellObjIs(ctx: pointer, rt: Runtime, thisValue: Value,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
       implSysObjIs(c, ex, a, b))
 
+proc cellObjDefineProperty(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let o = valueArg(args, argc, 0)
+  let k = valueArg(args, argc, 1)
+  let d = valueArg(args, argc, 2)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjDefineProperty(c, ex, o, k, d))
+
+proc cellObjGetOwnPropertyDescriptor(ctx: pointer, rt: Runtime,
+    thisValue: Value, args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let o = valueArg(args, argc, 0)
+  let k = valueArg(args, argc, 1)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjGetOwnPropertyDescriptor(c, ex, o, k))
+
+proc cellObjCreate(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let proto = valueArg(args, argc, 0)
+  let props = valueArg(args, argc, 1)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjCreate(c, ex, proto, props))
+
 proc cellArrayIsArray(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
@@ -971,6 +1520,11 @@ proc patchMathCells*(p: ProcessState, rt: Runtime, mathObj: Value) =
   install("round", mathRoundCell)
   install("trunc", mathTruncCell)
 
+proc populateBuiltinPrototype*(p: ProcessState, rt: Runtime, obj: Value,
+    kind: string)
+  ## Forward declaration: defined after the classlib import below
+  ## (it needs the Js*Members tables and `makeUnboundMethod`).
+
 proc patchSysCells*(p: ProcessState, rt: Runtime, obj: Value, kind: string) =
   ## Replace the JS wrapper functions on a builtin singleton with
   ## direct host cells (one-time, called by the loader's sysObject
@@ -1008,13 +1562,20 @@ proc patchSysCells*(p: ProcessState, rt: Runtime, obj: Value, kind: string) =
     install("hasOwn", cellObjHasOwn, 2)
     install("fromEntries", cellObjFromEntries, 1)
     install("is", cellObjIs, 2)
+    install("defineProperty", cellObjDefineProperty, 3)
+    install("getOwnPropertyDescriptor",
+      cellObjGetOwnPropertyDescriptor, 2)
+    install("create", cellObjCreate, 1)
   of "Array":
     install("isArray", cellArrayIsArray, 1)
     install("from", cellArrayFrom, 1)
+    populateBuiltinPrototype(p, rt, obj, "Array")
   of "String":
     install("fromCharCode", cellStrFromCharCode, 1)
     install("fromCodePoint", cellStrFromCodePoint, 1)
+    populateBuiltinPrototype(p, rt, obj, "String")
   of "Number":
+    populateBuiltinPrototype(p, rt, obj, "Number")
     install("isInteger", cellNumIsInteger, 1)
     install("isSafeInteger", cellNumIsSafeInteger, 1)
     install("isFinite", cellNumIsFinite, 1)
@@ -1085,6 +1646,17 @@ proc makeSysObjectProcs*(p: ProcessState):
       callImpl(rt, outValue,
         proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
           f(ctx, ex, a, b))
+  proc v3(f: proc (ctx: Runtime, ex: ptr Value, a, b, c: Value): Value {.closure.}):
+      HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      let a = valueArg(args, argc, 0)
+      let b = valueArg(args, argc, 1)
+      let c = valueArg(args, argc, 2)
+      callImpl(rt, outValue,
+        proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+          f(ctx, ex, a, b, c))
   result = @[
     ("__native_sysObjKeys", 1, v1(implSysObjKeys)),
     ("__native_sysObjValues", 1, v1(implSysObjValues)),
@@ -1092,6 +1664,10 @@ proc makeSysObjectProcs*(p: ProcessState):
     ("__native_sysObjHasOwn", 2, v2(implSysObjHasOwn)),
     ("__native_sysObjFromEntries", 1, v1(implSysObjFromEntries)),
     ("__native_sysObjIs", 2, v2(implSysObjIs)),
+    ("__native_sysObjDefineProperty", 3, v3(implSysObjDefineProperty)),
+    ("__native_sysObjGetOwnPropertyDescriptor", 2,
+      v2(implSysObjGetOwnPropertyDescriptor)),
+    ("__native_sysObjCreate", 2, v2(implSysObjCreate)),
     ("__native_sysObjAssign", 2,
       proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
           outValue: ptr Value): cint {.closure.} =
@@ -1325,6 +1901,37 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
   result.add(("__sysIsFinite", isFiniteImpl))
   result.add(("__sysParseFloat", parseFloatImpl))
   result.add(("__sysParseInt", parseIntImpl))
+
+  proc uriEncodeProc(component: bool): HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      let v = valueArg(args, argc, 0)
+      callImpl(rt, outValue,
+        proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+          implSysUriEncode(ctx, ex, v, component))
+
+  proc uriDecodeProc(component: bool): HostProcImpl =
+    result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
+        argc: int32, outValue: ptr Value): cint {.closure.} =
+      let rt = cast[Runtime](rtPtr)
+      let v = valueArg(args, argc, 0)
+      callImpl(rt, outValue,
+        proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+          implSysUriDecode(ctx, ex, v, component))
+
+  result.add(("__sysEncodeURIComponent", uriEncodeProc(true)))
+  result.add(("__sysEncodeURI", uriEncodeProc(false)))
+  result.add(("__sysDecodeURIComponent", uriDecodeProc(true)))
+  result.add(("__sysDecodeURI", uriDecodeProc(false)))
+
+  proc dateAccessor(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    outValue[] = buildDateSingleton(p, rt)
+    hostCallHandled
+
+  result.add(("__sysDate", dateAccessor))
 
   proc undefinedProc(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =
@@ -1697,6 +2304,52 @@ proc rxErrLine(msg: string): string =
     i = j + 1
   "invalid regular expression"
 
+proc jsEscapeClassBrackets(pat: string): string =
+  ## JS character classes have no nested/POSIX forms: an unescaped
+  ## `[` inside a class is a literal. The openparser compiler reads
+  ## it as a PCRE nested-class opener instead, which rejects (or
+  ## misreads) real-world JS patterns like the escape-regex class
+  ## `[.*+?^${}()|[\]\\]`. Escape unescaped in-class brackets so the
+  ## compiled meaning is the JS one; matching behavior is identical
+  ## (`\[` in a class is a literal `[` either way).
+  result = ""
+  var inClass = false
+  var firstInClass = false
+    ## `]` immediately after `[` or `[^` is a literal, not the close.
+  var i = 0
+  while i < pat.len:
+    let c = pat[i]
+    if c == '\\':
+      result.add(c)
+      inc i
+      if i < pat.len:
+        result.add(pat[i])
+        inc i
+      firstInClass = false
+      continue
+    if not inClass:
+      if c == '[':
+        inClass = true
+        firstInClass = true
+      result.add(c)
+      inc i
+      continue
+    if c == ']' and not firstInClass:
+      inClass = false
+      result.add(c)
+      inc i
+      continue
+    if c == '[':
+      result.add('\\')
+      result.add(c)
+      firstInClass = false
+      inc i
+      continue
+    if c != '^' or not firstInClass:
+      firstInClass = false
+    result.add(c)
+    inc i
+
 var rxProgramCache = initTable[string, Program]()
 
 proc rxProgram(pat: string, flags: RxFlags): tuple[ok: bool,
@@ -1704,7 +2357,7 @@ proc rxProgram(pat: string, flags: RxFlags): tuple[ok: bool,
   let key = $int(rxFlagsBits(flags)) & "\0" & pat
   if rxProgramCache.hasKey(key):
     return (true, rxProgramCache[key], "")
-  let res = tryCompile(pat, rxOpts(flags))
+  let res = tryCompile(jsEscapeClassBrackets(pat), rxOpts(flags))
   if not res.ok:
     return (false, res.prog, rxErrLine(res.error.msg))
   rxProgramCache[key] = res.prog
@@ -2421,7 +3074,7 @@ proc objRestImpl(p: ProcessState, rt: Runtime,
         excluded.add(jsDisplayString(rt, k))
   let obj = newObjectValue(rt)
   discard pushRoot(rt, obj)
-  for entry in propertyEntries(rt, src):
+  for entry in propertyEntries(rt, src, true):
     if entry[0] notin excluded:
       discard pushRoot(rt, entry[1])
       setPropValue(rt, obj, entry[0], entry[1])
@@ -2445,7 +3098,7 @@ proc objSpreadImpl(p: ProcessState, rt: Runtime,
   if isEmpty(src) or isNullOrUndefined(src):
     outValue[] = acc
     return 1
-  for entry in propertyEntries(rt, src):
+  for entry in propertyEntries(rt, src, true):
     discard pushRoot(rt, entry[1])
     setPropValue(rt, acc, entry[0], entry[1])
     discard popRoot(rt)
@@ -2468,6 +3121,10 @@ proc deletePropImpl(p: ProcessState, rt: Runtime,
     let k = internKeyZ(rt, key.cstring)
     let off = objectOffsetOfKey(rt, target, k)
     if off >= 0:
+      # Deleting clears the accessor/hidden slot-kind bits too, so a
+      # later assignment recreates a plain enumerable data property.
+      discard objectClearAccessor(rt, target, k)
+      discard objectSetSlotHidden(rt, target, k, false)
       objectSet(target, off, undefinedValue())
     outValue[] = boolValue(true)
     return 1
@@ -2555,6 +3212,51 @@ proc jsSliceImpl(p: ProcessState, rt: Runtime,
     return 1
   outValue[] = undefinedValue()
   return 1
+
+proc arrProtoSliceImpl(p: ProcessState, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint =
+  ## `Array.prototype.slice` proper (the cell installed on the Array
+  ## prototype): JS generic slice always returns a real Array, even
+  ## for typed-array/string receivers, unlike the direct-method
+  ## `jsSlice` which preserves the receiver kind. Delegates to
+  ## jsSliceImpl then converts bytes/string results to arrays.
+  var tmp = emptyValue()
+  let code = jsSliceImpl(p, rt, args, argc, addr tmp)
+  if code == 0:
+    return 0
+  if code == hostCallThrow:
+    outValue[] = tmp
+    return code
+  if isBytesValue(tmp):
+    let arr = newArrayValue(rt, bytesLength(tmp))
+    discard pushRoot(rt, arr)
+    discard pushRoot(rt, tmp)
+    for i in 0 ..< bytesLength(tmp):
+      arrayPush(arr, int32Value(int32(bytesGet(tmp, i))))
+    discard popRoot(rt)
+    discard popRoot(rt)
+    outValue[] = arr
+    return 1
+  if isStringCellValue(tmp):
+    let units = stringUnitsOf(rt, tmp)
+    let arr = newArrayValue(rt, units.len)
+    discard pushRoot(rt, arr)
+    discard pushRoot(rt, tmp)
+    for u in units:
+      let one: seq[int32] = @[u]
+      arrayPush(arr, stringFromUnits(rt, one))
+    discard popRoot(rt)
+    discard popRoot(rt)
+    outValue[] = arr
+    return 1
+  if isUndefined(tmp) and argc >= 1 and args != nil and
+      (isNumber(args[0]) or isBool(args[0])):
+    # Generic slice on a primitive wrapper: length 0.
+    outValue[] = newArrayValue(rt, 0)
+    return 1
+  outValue[] = tmp
+  code
 
 proc jsConcatImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
@@ -3530,7 +4232,7 @@ import ./classlib
 
 # Fixed (name, impl) pairs for the builtin table; built once at
 # startup (module-level let), iterated by `buildBuiltinTable` below.
-let builtinPairs: array[69, tuple[name: string, impl: BuiltinImpl]] = [
+let builtinPairs: array[70, tuple[name: string, impl: BuiltinImpl]] = [
   ("arrPush", arrPushImpl),
   ("arrPop", arrPopImpl),
   ("arrJoin", arrJoinImpl),
@@ -3563,6 +4265,7 @@ let builtinPairs: array[69, tuple[name: string, impl: BuiltinImpl]] = [
   ("deleteProp", deletePropImpl),
   ("objKeys", objKeysImpl),
   ("jsSlice", jsSliceImpl),
+  ("arrProtoSlice", arrProtoSliceImpl),
   ("jsConcat", jsConcatImpl),
   ("jsIndexOf", jsIndexOfImpl),
   ("jsLastIndexOf", jsLastIndexOfImpl),
@@ -3753,6 +4456,41 @@ proc makeUnboundMethod*(p: ProcessState, rt: Runtime, jsName: string,
   rootAsyncValue(p, rt, result)
   fnPropSet(p, rt, result, "name", newStringValueZ(rt, jsName.cstring))
   fnPropSet(p, rt, result, "length", int32Value(0))
+
+proc populateBuiltinPrototype*(p: ProcessState, rt: Runtime, obj: Value,
+    kind: string) =
+  ## Install shared unbound method cells as own properties of a
+  ## builtin singleton's prototype object (`Array.prototype.slice`
+  ## and friends read as values, e.g.
+  ## `Array.prototype.slice.call(arguments)`): core property reads
+  ## on the prototype object cannot reach the method-dispatch
+  ## table, so the cells must be own properties to be readable.
+  if p == nil or rt == nil or not isCell(obj) or
+      kindOfCell(obj) != cellFunction:
+    return
+  let proto = fnPrototype(p, rt, obj, true)
+  if isEmpty(proto) or not isObjectValue(proto):
+    return
+  let members = case kind
+    of "Array": JsArrayMembers
+    of "String": JsStringMembers
+    of "Number": JsNumberMembers
+    else: seq[JsMember](@[])
+  if members.len == 0:
+    return
+  discard pushRoot(rt, proto)
+  for m in members:
+    # Array.prototype.slice is the generic slice (always a real
+    # Array); the direct-method impl preserves receiver kind.
+    let implName = if kind == "Array" and m.jsName == "slice":
+      "arrProtoSlice"
+    else:
+      m.impl
+    let cell = makeUnboundMethod(p, rt, m.jsName, implName)
+    if not isEmpty(cell):
+      setProp(rt, proto, m.jsName, cell)
+  discard popRoot(rt)
+
 
 proc makeCallMethod*(p: ProcessState, rt: Runtime, fn: Value,
     applyMode: bool): Value =

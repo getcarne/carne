@@ -289,9 +289,12 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
         return 1
       if isStringCellValue(args[1]):
         let ctorName = jsDisplayString(rt, args[1])
-        if ctorName in ["Date", "String", "Number",
+        if ctorName == "Date":
+          outValue[] = boolValue(libsystem.isDateValue(rt, args[0]))
+          return 1
+        if ctorName in ["String", "Number",
             "Boolean", "Function"]:
-          # No boxed/Date values exist in the subset.
+          # No boxed values exist in the subset.
           outValue[] = boolValue(false)
           return 1
         if ctorName == "Uint8Array":
@@ -423,17 +426,21 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     outValue[] = contextThis(execCtxPtr)
     return 1
   of jsOpArguments:
-    # `arguments`: length is the call's actual argc; elements come
-    # from frame slots (extras beyond the parameter count were not
-    # copied into this frame by the call path and read undefined).
+    # `arguments`: length is the call's actual argc. Declared params
+    # come from frame slots [0, paramCount); extras beyond that are
+    # stashed past the canonical frame (heap.fillCallArgs) so they
+    # survive locals/temps reuse in every tier.
     let argc = contextArgc(execCtxPtr)
+    let pc = contextParamCount(execCtxPtr)
+    let fs = contextFrameSize(execCtxPtr)
     let fc = frameCount(execCtxPtr)
     let arr = newArrayValue(runtime, argc)
     discard pushRoot(runtime, arr)
     for i in 0 ..< argc:
       var v = undefinedValue()
-      if i < fc:
-        let sv = slots[i]
+      let srcIdx = if i < pc: i else: fs + (i - pc)
+      if srcIdx >= 0 and srcIdx < fc:
+        let sv = slots[srcIdx]
         if not isEmpty(sv):
           v = sv
       arrayPush(arr, v)
@@ -495,6 +502,12 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
         if found:
           outValue[] = v
           return 1
+      # Script functions carry their declared parameter count in
+      # the code block (no side-table prop is minted for them).
+      let pc = functionParamCount(runtime, base)
+      if pc >= 0:
+        outValue[] = int32Value(int32(pc))
+        return 1
     return 0
   of opGetIndex:
     let base = slot(instr.a)
@@ -506,6 +519,20 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       else:
         internKey(runtime, cast[ptr UncheckedArray[char]](addr keyName[0]),
           keyName.len)
+      let acc = objectLookupAccessor(runtime, base, key)
+      if acc.code == 2:
+        # Bracket reads invoke getters like dot reads (core path).
+        if isUndefined(acc.get) or isEmpty(acc.get):
+          outValue[] = undefinedValue()
+          return 1
+        let (res, status) = callFunction(runtime, acc.get, @[], base)
+        if status == runUncaughtThrow:
+          outValue[] = res
+          return hostCallThrow
+        if isRunOk(status):
+          outValue[] = res
+          return 1
+        return 0
       let found = objectLookup(runtime, base, key)
       if found.found and not isEmpty(found.value) and
           not isDeleted(found.value) and not isUndefined(found.value):
@@ -531,6 +558,11 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           if not isEmpty(bound):
             outValue[] = bound
             return 1
+      if keyName == "length":
+        let pc = functionParamCount(runtime, base)
+        if pc >= 0:
+          outValue[] = int32Value(int32(pc))
+          return 1
       outValue[] = undefinedValue()
       return 1
     if isArrayValue(base) or isStringCellValue(base) or isBytesValue(base):
@@ -671,6 +703,11 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           if not isEmpty(bound):
             outValue[] = bound
             return 1
+      if keyName == "length":
+        let pc = functionParamCount(runtime, base)
+        if pc >= 0:
+          outValue[] = int32Value(int32(pc))
+          return 1
       outValue[] = undefinedValue()
       return 1
     if isArrayValue(base) or isStringCellValue(base) or isBytesValue(base):
@@ -784,6 +821,20 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       else:
         internKey(runtime, cast[ptr UncheckedArray[char]](addr keyName[0]),
           keyName.len)
+      let acc = objectLookupAccessor(runtime, base, key)
+      if acc.code == 2:
+        # Bracket writes invoke setters like dot writes (core path);
+        # a missing setter silently drops the write (sloppy mode).
+        if isUndefined(acc.set) or isEmpty(acc.set):
+          return 1
+        let (res, status) = callFunction(runtime, acc.set,
+          [slot(instr.dst)], base)
+        if status == runUncaughtThrow:
+          outValue[] = res
+          return hostCallThrow
+        if isRunOk(status):
+          return 1
+        return 0
       discard objectAddProperty(runtime, base, key, slot(instr.dst))
       return 1
     if isArrayValue(base):
@@ -835,6 +886,15 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
         return 1
       return 1
     if isArrayBufferValue(base):
+      return 1
+    if isCell(base) and kindOfCell(base) == cellFunction:
+      # Bracket writes on function cells mirror the dot-write side
+      # table path below (`exports["x"] = ...`).
+      let p = processStateOf(hookCtx)
+      if p == nil:
+        return 0
+      fnPropSet(p, runtime, base, jsDisplayString(runtime, index),
+        slot(instr.dst))
       return 1
     return 0
   of opSetProperty:

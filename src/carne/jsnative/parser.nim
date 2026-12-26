@@ -107,8 +107,9 @@
 #   are now callable)
 # Explicitly rejected with a clear error (JSC fallback: drop `--vancode`):
 # `import/export`, generators/`yield`,
-# getters/setters, generator methods,
-# tagged templates. Regex literals are supported (openparser/regex
+# generator methods,
+# tagged templates. Object-literal getters/setters are supported
+# (accessor cells in the core, invoked on property access). Regex literals are supported (openparser/regex
 # engine behind a code-unit adapter in libsystem) and lex by the
 # previous-token heuristic, so a `/` after `}` or `)` is division
 # while a `/` starting an operand is a literal.
@@ -871,6 +872,32 @@ proc objMergeSpread(acc: var Node, pending: var seq[Node], se: Node) =
     acc = ast.newTree(nkObjectStorage)
   acc = patOpNode("objSpread", acc, se)
 
+proc objMergeAcc(p: var Parser, acc: var Node, pending: var seq[Node],
+    entry: Node) =
+  ## Fold one computed-key accessor entry via a define-accessor step,
+  ## mirroring `objMergeDyn`: `((t = acc), defineAcc(t, k, get, set),
+  ## t)`. `entry` is an `nkObjAccessor` whose key child is an
+  ## `nkBracket` wrapping the key expression.
+  objMergeFlush(pending, acc)
+  var base = acc
+  if base == nil:
+    base = ast.newTree(nkObjectStorage)
+  let t = p.freshTmp("obj")
+  let tId = ast.newIdent(t.ident)
+  let bindStep = ast.newTree(nkInfix, ast.newIdent("="), tId, base)
+  let keyExpr = entry[0]
+  let defStep = ast.newTree(nkObjDefineAccessor, ast.newIdent(t.ident),
+    if keyExpr.kind == nkBracket and keyExpr.len >= 1:
+      keyExpr[0]
+    else:
+      keyExpr,
+    entry[1], entry[2])
+  var step = ast.newTree(nkTuple)
+  step.add(bindStep)
+  step.add(defStep)
+  step.add(ast.newIdent(t.ident))
+  acc = step
+
 proc objMergeDyn(p: var Parser, acc: var Node, pending: var seq[Node],
     k, v: Node) =
   ## Fold one dynamic part (`{[k]: v}` key or computed method) via a
@@ -1219,6 +1246,7 @@ proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
       of "__sysArrayBuffer": "ArrayBuffer"
       of "__sysRegExp": "RegExp"
       of "__sysDataView": "DataView"
+      of "__sysDate": "Date"
       else: ""
     if ctorName.len > 0:
       return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
@@ -2116,6 +2144,34 @@ proc infixPrec(op: string): int =
   of "**": 13
   else: -1
 
+proc objAccessorAhead(p: var Parser): bool =
+  ## Whether the tokens ahead form an object-literal accessor key:
+  ## an identifier/string/int/reserved key or a computed `[expr]`
+  ## key immediately followed by `(`. Used after a `get`/`set` key
+  ## candidate so plain `{get: 1}` and method `{get() {}}` keep
+  ## their ordinary meanings.
+  let pk = p.peek()
+  if pk.kind == tkPunct and pk.s == "[":
+    var depth = 0
+    var j = 0
+    while j < 64:
+      let t = p.peekAt(j)
+      if t.kind == tkEof:
+        return false
+      if t.kind == tkPunct and t.s == "[":
+        inc depth
+      elif t.kind == tkPunct and t.s == "]":
+        dec depth
+        if depth == 0:
+          let n = p.peekAt(j + 1)
+          return n.kind == tkPunct and n.s == "("
+      inc j
+    return false
+  if pk.kind in {tkIdent, tkString, tkInt} or isWordTok(pk):
+    let n = p.peekAt(1)
+    return n.kind == tkPunct and n.s == "("
+  false
+
 proc parsePrimary(p: var Parser): Node =
   # arrow in value position (hoisted gensym proc; the name is the
   # first-class value)
@@ -2213,7 +2269,7 @@ proc parsePrimary(p: var Parser): Node =
       return ast.newFloatLit(Inf)
     if t.s in ["Math", "JSON", "Object", "Array", "String", "Number",
         "Boolean", "console", "process", "print", "globalThis", "Uint8Array",
-        "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView",
+        "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView", "Date",
         "setTimeout", "setInterval", "clearTimeout", "clearInterval"]:
       # Libsystem singletons (real objects from the system module);
       # user bindings with these names are shadowed at use sites,
@@ -2235,6 +2291,7 @@ proc parsePrimary(p: var Parser): Node =
         of "ArrayBuffer": "__sysArrayBuffer"
         of "RegExp": "__sysRegExp"
         of "DataView": "__sysDataView"
+        of "Date": "__sysDate"
         of "setTimeout": "__sysSetTimeout"
         of "setInterval": "__sysSetInterval"
         of "clearTimeout": "__sysClearTimeout"
@@ -2301,6 +2358,14 @@ proc parsePrimary(p: var Parser): Node =
         else: "__sysArrayBuffer"
       let ctorCall = ast.newTree(nkCall, ast.newIdent(acc, nt.ln, nt.col))
       result = ast.newTree(nkCall, ctorCall)
+      for a in args: result.add(a)
+      return result
+    if nt.s == "Date":
+      # `new Date(...)`: the singleton is a host constructor cell;
+      # __jsNew builds the instance (prototype = Date.prototype)
+      # and the cell stamps the timestamp into it as `this`.
+      result = ast.newTree(nkJsNew,
+        ast.newTree(nkCall, ast.newIdent("__sysDate", nt.ln, nt.col)))
       for a in args: result.add(a)
       return result
     if nt.s in classlib.JsErrorCtors:
@@ -2437,7 +2502,11 @@ proc parsePrimary(p: var Parser): Node =
       # Methods `m() {}` (and `"m"()`, `[k]()`, `async m()`) hoist a
       # named proc stored as the value — readable and `typeof`-able,
       # but calling it needs indirect calls (loud error at the call
-      # site). Getters/setters and generators stay rejected.
+      # site). Getters/setters (`get x() {}`, `set x(v) {}` and the
+      # string/numeric/computed forms) lower to `nkObjAccessor`
+      # entries (static keys, kept in the pending run) or
+      # `nkObjDefineAccessor` steps (computed keys, folded through
+      # `objMergeAcc`); generator methods stay rejected.
       discard p.next()
       var pending: seq[Node] = @[]
       var acc: Node = nil
@@ -2464,10 +2533,11 @@ proc parsePrimary(p: var Parser): Node =
               p.peekAt(1).s == "(":
             asyncM = true
             kt = p.next()
+          var accKind = ""
           if not asyncM and kt.kind == tkIdent and
-              kt.s in ["get", "set"] and p.peek().kind == tkIdent:
-            raise err(kt, "object getters and setters are " &
-              "not yet supported in the vancode engine (run without --vancode to use JavaScriptCore)")
+              kt.s in ["get", "set"] and p.objAccessorAhead():
+            accKind = kt.s
+            kt = p.next()
           # method shorthand: `m() {}`, `"m"() {}`, `0() {}`, `[k]() {}`.
           # A `(` after the key name can only be a method (properties
           # need `:`), so there is no ambiguity with plain keys.
@@ -2511,8 +2581,28 @@ proc parsePrimary(p: var Parser): Node =
               ast.newIdent(gtmp.ident, kt.ln, kt.col), isAsync = asyncM)
             p.hoists = savedHoists
             p.hoists.add(procNode)
+            if accKind.len > 0 and procNode.len >= 3:
+              # nkProc(name, genericParams, formal, body); formal
+              # children after the return-type ident are the params.
+              let nParams = procNode[2].len - 1
+              if accKind == "get" and nParams != 0:
+                raise err(kt, "getter must not have parameters")
+              if accKind == "set" and nParams != 1:
+                raise err(kt, "setter must have exactly one parameter")
             let mVal = ast.newIdent(gtmp.ident, kt.ln, kt.col)
-            if mDynKey != nil:
+            if accKind.len > 0:
+              let accNode = ast.newTree(nkObjAccessor,
+                if mDynKey != nil:
+                  ast.newTree(nkBracket, mDynKey)
+                else:
+                  mKey,
+                if accKind == "get": mVal else: ast.newEmpty(),
+                if accKind == "set": mVal else: ast.newEmpty())
+              if mDynKey != nil:
+                objMergeAcc(p, acc, pending, accNode)
+              else:
+                pending.add(accNode)
+            elif mDynKey != nil:
               objMergeDyn(p, acc, pending, mDynKey, mVal)
             else:
               pending.add(ast.newTree(nkColon, mKey, mVal))
@@ -2968,7 +3058,8 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     else:
       discard
   if callee.kind == nkIdent and callee.ident in ["parseInt",
-      "parseFloat", "isNaN", "isFinite"]:
+      "parseFloat", "isNaN", "isFinite", "encodeURI",
+      "encodeURIComponent", "decodeURI", "decodeURIComponent"]:
     # Global conversion functions live in libsystem now (declared
     # per module like the timer procs).
     result = ast.newTree(nkCall, ast.newIdent("__sys" &
@@ -5002,7 +5093,7 @@ proc wrapTopLevelAsync(p: var Parser, nodes: seq[Node]): seq[Node] =
     if last.kind in {nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString,
         nkIdent, nkVarTy, nkPrefix, nkPostfix, nkInfix, nkDot,
         nkBracket, nkIndex, nkCall, nkIf, nkAssign, nkDynOp, nkPatOp,
-        nkTuple, nkArray, nkObjectStorage, nkAwait, nkJsNew,
+        nkTuple, nkArray, nkObjectStorage, nkObjDefineAccessor, nkAwait, nkJsNew,
         nkJsCallInd, nkJsCallIndOwn} and
         not (last.kind == nkIf and last.len < 3):
       body.children[^1] = ast.newTree(nkReturn, last)

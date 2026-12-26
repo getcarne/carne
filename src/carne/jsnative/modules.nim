@@ -439,7 +439,7 @@ proc sysParamsFor(name: string): seq[TempParamDef] =
       "__sysString", "__sysNumber", "__sysBoolean", "__sysConsole",
       "__sysProcess", "__sysGlobalThis", "__sysPrint", "__sysUint8Array",
       "__sysUint8ClampedArray", "__sysArrayBuffer", "__sysRegExp",
-      "__sysDataView", "__sysSetTimeout", "__sysSetInterval",
+      "__sysDataView", "__sysDate", "__sysSetTimeout", "__sysSetInterval",
       "__sysClearTimeout", "__sysClearInterval", "__sysUndefined":
     @[]
   else:

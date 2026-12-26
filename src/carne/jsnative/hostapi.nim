@@ -129,6 +129,11 @@ type
       ## pointers to them; the cache alone would not keep them alive).
     sysPatched*: bool
       ## Guards the one-time builtin-singleton direct-cell patch.
+    dateCtor*: Value
+      ## Lazily built `Date` singleton constructor cell (host cell);
+      ## empty until first `__sysDate()` access.
+    dateProto*: Value
+      ## The Date singleton's prototype object (instance brand).
     argv*: seq[string]
     exitCode*: int
     exitRequested*: bool
@@ -873,25 +878,47 @@ proc keyString*(rt: Runtime, key: KeyId): string =
   for i in 0 ..< n:
     result[i] = keyByteAt(rt, key, i)
 
-proc ownObjectEntries*(rt: Runtime, obj: Value): seq[(string, Value)] =
+proc ownObjectEntries*(rt: Runtime, obj: Value,
+    invokeAccessors: bool = false): seq[(string, Value)] =
+  ## Own enumerable property pairs in shape order. Hidden slots
+  ## (shape kind bit 1, the JS non-enumerable attribute) are
+  ## skipped. Accessor slots: with `invokeAccessors` the getter runs
+  ## (values/entries/assign/spread/JSON semantics; a throwing or
+  ## unrunnable getter yields undefined here, a documented
+  ## deviation: enumeration helpers have no throw channel), without
+  ## it the raw descriptor cell rides along as a placeholder that
+  ## key-only callers must not read as a value.
   result = @[]
   if not (isCell(obj) and kindOfCell(obj) == cellObject):
     return
   let shapeId = objectShapeId(obj)
   let n = min(shapeKeyCount(rt, shapeId), objectSlotCount(obj))
   for i in 0 ..< n:
-    let v = objectGet(obj, i)
+    let kind = shapeSlotKind(rt, shapeId, i)
+    if (kind and 2) != 0:
+      continue
+    var v = objectGet(obj, i)
+    if invokeAccessors and ((kind and 1) != 0 or
+        (isCell(v) and kindOfCell(v) == cellAccessor)):
+      let desc = objectAccessorOwn(rt, obj, shapeKeyAt(rt, shapeId, i))
+      if desc.code == 2 and not isUndefined(desc.get) and
+          not isEmpty(desc.get):
+        let (res, st) = callFunction(rt, desc.get, @[], obj)
+        v = if isRunOk(st): res else: undefinedValue()
+      else:
+        v = undefinedValue()
     if isEmpty(v) or isDeleted(v) or isUndefined(v):
       continue
     result.add((keyString(rt, shapeKeyAt(rt, shapeId, i)), v))
 
-proc propertyEntries*(rt: Runtime, src: Value): seq[(string, Value)] =
+proc propertyEntries*(rt: Runtime, src: Value,
+    invokeAccessors: bool = false): seq[(string, Value)] =
   result = @[]
   if not isCell(src):
     return
   case kindOfCell(src)
   of cellObject:
-    result = ownObjectEntries(rt, src)
+    result = ownObjectEntries(rt, src, invokeAccessors)
   of cellArray:
     for i in 0 ..< arrayLength(src):
       let v = arrayGet(src, i)
@@ -997,7 +1024,7 @@ proc valueToJsonNode*(rt: Runtime, v: Value, stack: var seq[uint64],
       raise newException(CatchableError, "Converting circular structure to JSON")
     stack.add(id)
     result = newJObject()
-    for entry in ownObjectEntries(rt, v):
+    for entry in ownObjectEntries(rt, v, true):
       let node = valueToJsonNode(rt, entry[1], stack, depth + 1)
       if node != nil:
         result[entry[0]] = node

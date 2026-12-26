@@ -265,6 +265,9 @@ proc staticHostCall*(cls, jsName: string): tuple[hostName: string,
     of "hasOwn": result = ("__native_sysObjHasOwn", 0, 2)
     of "fromEntries": result = ("__native_sysObjFromEntries", 0, 1)
     of "is": result = ("__native_sysObjIs", 0, 2)
+    of "defineProperty": result = ("__native_sysObjDefineProperty", 0, 3)
+    of "getOwnPropertyDescriptor": result = ("__native_sysObjGetOwnPropertyDescriptor", 0, 2)
+    of "create": result = ("__native_sysObjCreate", 0, 2)
     else: result = ("", 0, 0)
   of "Array":
     case jsName
@@ -346,6 +349,12 @@ const
     (jsName: "hasOwn", impl: "objHasOwn", params: @["o", "k"], retTy: ttyBool, arity: 2, kind: skCall,
       constVal: 0.0, ret: retBool),
     (jsName: "fromEntries", impl: "objFromEntries", params: @["a"], retTy: ttyAny, arity: 1,
+      kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "defineProperty", impl: "objDefineProperty", params: @["o", "k", "d"], retTy: ttyAny, arity: 3,
+      kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "getOwnPropertyDescriptor", impl: "objGetOwnPropertyDescriptor", params: @["o", "k"], retTy: ttyAny, arity: 2,
+      kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "create", impl: "objCreate", params: @["o", "p"], retTy: ttyAny, arity: 2,
       kind: skCall, constVal: 0.0, ret: retUnknown),
   ]
 
