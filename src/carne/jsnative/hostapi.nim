@@ -134,6 +134,8 @@ type
       ## empty until first `__sysDate()` access.
     dateProto*: Value
       ## The Date singleton's prototype object (instance brand).
+    closureBoxes*: seq[ClosureBox]
+      ## Roots ClosureBox values behind raw hostCtx pointers.
     argv*: seq[string]
     exitCode*: int
     exitRequested*: bool
@@ -219,6 +221,11 @@ type
       ## array cells have no property storage, so props like a
       ## match array's `index`/`input` live here.
     arrPropsReady*: bool
+
+  ClosureBox* = ref object
+    ## Rooted box keeping a host-proc closure alive behind a raw
+    ## hostCtx pointer (sleep global cell; see modules.nim).
+    impl*: HostProcImpl
 
   NativeStdContext* = object
     script*: Script
@@ -988,7 +995,10 @@ proc setPropValue*(rt: Runtime, obj: Value, key: string, val: Value) =
   discard objectAddProperty(rt, obj, k, val)
 
 proc valueToJsonNode*(rt: Runtime, v: Value, stack: var seq[uint64],
-    depth: int): JsonNode =
+    depth: int, throwOut: ptr Value = nil): JsonNode =
+  ## JSON conversion; a throwing getter writes the thrown value to
+  ## `throwOut` (when given) and stops (nil node), so callers with
+  ## an exception channel surface the real throw like JS.
   if depth > 512:
     raise newException(CatchableError, "maximum nesting depth exceeded")
   if isEmpty(v) or isUndefined(v):
@@ -1015,7 +1025,11 @@ proc valueToJsonNode*(rt: Runtime, v: Value, stack: var seq[uint64],
     stack.add(id)
     result = newJArray()
     for i in 0 ..< arrayLength(v):
-      let node = valueToJsonNode(rt, arrayGet(v, i), stack, depth + 1)
+      let node = valueToJsonNode(rt, arrayGet(v, i), stack, depth + 1,
+        throwOut)
+      if throwOut != nil and not isEmpty(throwOut[]):
+        discard stack.pop()
+        return nil
       if node == nil:
         result.add(newJNull())
       else:
@@ -1037,8 +1051,15 @@ proc valueToJsonNode*(rt: Runtime, v: Value, stack: var seq[uint64],
       raise newException(CatchableError, "Converting circular structure to JSON")
     stack.add(id)
     result = newJObject()
-    for entry in ownObjectEntries(rt, v, true):
-      let node = valueToJsonNode(rt, entry[1], stack, depth + 1)
+    for entry in ownObjectEntries(rt, v, true, throwOut):
+      if throwOut != nil and not isEmpty(throwOut[]):
+        discard stack.pop()
+        return nil
+      let node = valueToJsonNode(rt, entry[1], stack, depth + 1,
+        throwOut)
+      if throwOut != nil and not isEmpty(throwOut[]):
+        discard stack.pop()
+        return nil
       if node != nil:
         result[entry[0]] = node
     discard stack.pop()

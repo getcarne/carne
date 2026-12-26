@@ -298,6 +298,15 @@ proc makeSleepProc(loader: NativeLoader): HostProcImpl =
     outValue[] = obj
     hostCallHandled
 
+proc cellSleep(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `sleep(ms)` global cell: boxed loader closure behind `ctx`.
+  let boxed = cast[ClosureBox](ctx)
+  if boxed == nil or boxed.impl == nil:
+    return hostCallUnhandled
+  boxed.impl(cast[pointer](rt), args, argc, outValue)
+
 proc declarePromiseGlobals(loader: NativeLoader, module: Module) =
   ## Register the promise host procs on a module: `__promiseNew`
   ## (parser-lowered `new Promise`), `__promiseCtorObj` (the
@@ -485,7 +494,7 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
     for gname in ["Math", "JSON", "Object", "Array", "String", "Number",
         "Boolean", "console", "process", "globalThis", "Uint8Array",
         "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView", "Date",
-        "Promise", "print"]:
+        "Promise", "print", "sleep"]:
       let sym = loader.script.declareGlobal(module, gname, ttyAny)
       if sym != nil:
         singSyms.add((gname, sym.varSlot))
@@ -525,6 +534,16 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
           let consoleObj = loader.process.sysObject(grt, "Console")
           if isObjectValue(consoleObj):
             cell = getProp(grt, consoleObj, "log")
+        of "sleep":
+          let boxed = ClosureBox(impl: loader.makeSleepProc())
+          loader.process.closureBoxes.add(boxed)
+          cell = newHostFunctionValue(grt, cast[pointer](boxed),
+            cast[pointer](cellSleep))
+          if not isEmpty(cell):
+            fnPropSet(loader.process, grt, cell, "name",
+              newStringValueZ(grt, "sleep".cstring))
+            fnPropSet(loader.process, grt, cell, "length",
+              int32Value(1))
         else:
           let expName = case gname
             of "console": "Console"

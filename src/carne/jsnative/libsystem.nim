@@ -37,8 +37,10 @@ proc implsysJsonParse*(ctx: Runtime, exception: ptr Value, s: string): Value =
 proc implsysJsonStringify*(ctx: Runtime, exception: ptr Value, v: Value): Value =
   var stack: seq[uint64] = @[]
   try:
-    let node = valueToJsonNode(ctx, v, stack, 0)
-    if node == nil:
+    let node = valueToJsonNode(ctx, v, stack, 0, exception)
+    if not isEmpty(exception[]):
+      undefinedValue()
+    elif node == nil:
       undefinedValue()
     else:
       hostStringValue(ctx, ojson.toJson(node))

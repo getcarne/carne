@@ -3004,13 +3004,6 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     if args.len == 0:
       return ast.newStringLit("")
     return toStrCall(args[0])
-  if callee.kind == nkIdent and callee.ident == "sleep":
-    # `sleep(ms)` global (promises the timer wheel): host proc sees
-    # exact arity (delay). User shadows are hijacked at direct call
-    # sites, like the timer globals above.
-    result = ast.newTree(nkCall, ast.newIdent("__sleep"))
-    result.add(if args.len > 0: args[0] else: ast.newNil())
-    return result
   if callee.kind == nkIdent and callee.ident in classlib.JsErrorCtors:
     # Error-family factory call: exactly one argument (host proc
     # arity must match for the codegen host-call path).
