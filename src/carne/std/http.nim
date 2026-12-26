@@ -7,7 +7,12 @@
 #   - Client calls (fetch/get/post/...) return real Promises settled
 #     from the powpow request callbacks; network failures reject,
 #     synchronous setup failures throw (JSC parity).
-#   - serve opts.workers > 1 is rejected (no worker threads here).
+#   - serve opts.workers > 1 spawns that many full runtimes
+#     (main included) sharing one listen socket; each spawned
+#     worker re-runs the whole program with process.isWorker set,
+#     so driver code gates on it. close() on the main runtime
+#     closes only its own listener; workers serve until process
+#     exit (std/http workers are process-lifetime by design).
 #   - Lazy req objects are eager snapshots (fields stay valid after
 #     the handler returns, unlike JSC's recycled defaults).
 #     `req.multipart` mirrors JSC: powpow auto-streams uploads to
@@ -22,6 +27,8 @@ import std/httpcore except HttpMethod
 
 import powpow/loop
 import powpow/types
+import powpow/net/tcp
+import powpow/net/common
 import powpow/proto/http
 import powpow/proto/httpclient
 import powpow/proto/httpserver
@@ -748,7 +755,8 @@ proc parseServeOpts(opts: HostValue; name: string): HttpServerOptions =
     result.maxBodySize = int64(mb)
 
 proc serveOptWorkers(opts: HostValue; name: string): int =
-  ## Reads opts.workers (1..64, default 1) for validation only.
+  ## Reads opts.workers (1..64, default 1): total serving runtimes
+  ## including the main one.
   let f = optField(opts, "workers")
   if f.kind == hvUndefined:
     return 1
@@ -908,6 +916,7 @@ bridge.init proc(module: bridge.Module) =
       var host = "127.0.0.1"
       var sopts = defaultHttpServerOptions()
       var haveOpts = false
+      var workerCount = 1
       var handlerV = emptyValue()
       proc typeMismatch(rt: Runtime, exception: ptr Value;
           field, got, want, docBlock: string): Value =
@@ -926,10 +935,7 @@ bridge.init proc(module: bridge.Module) =
             valueTypeName(ctx, third), "object", docBlock)
         try:
           sopts = parseServeOpts(toHostValue(ctx, third), "serve")
-          if serveOptWorkers(toHostValue(ctx, third), "serve") != 1:
-            return throwError(ctx,
-              "serve: opts.workers is not supported in the vancode " &
-              "engine yet", exception)
+          workerCount = serveOptWorkers(toHostValue(ctx, third), "serve")
         except CatchableError as e:
           return throwError(ctx, e.msg, exception)
         haveOpts = true
@@ -940,10 +946,8 @@ bridge.init proc(module: bridge.Module) =
         elif isObjectValue(second):
           try:
             sopts = parseServeOpts(toHostValue(ctx, second), "serve")
-            if serveOptWorkers(toHostValue(ctx, second), "serve") != 1:
-              return throwError(ctx,
-                "serve: opts.workers is not supported in the vancode " &
-                "engine yet", exception)
+            workerCount = serveOptWorkers(toHostValue(ctx, second),
+              "serve")
           except CatchableError as e:
             return throwError(ctx, e.msg, exception)
           haveOpts = true
@@ -958,6 +962,15 @@ bridge.init proc(module: bridge.Module) =
           valueTypeName(ctx, second), "function", docBlock)
       let p = module.ctx.process
       let rt2 = ctx
+      # Multi-worker serving: the main runtime adopts one shared
+      # listen socket and spawns workerCount-1 threads that each
+      # re-run the whole program on a fresh runtime (their serve
+      # adopts the same fd). Workers never spawn further workers.
+      let spawnWorkers = workerCount > 1 and not jsWorkerMode.active
+      if spawnWorkers and httpWorkerSpawner == nil:
+        return throwError(ctx,
+          "serve: opts.workers > 1 is not available in this embedding",
+          exception)
       rootAsyncValue(p, rt2, handlerV)
       let lp = ensureLoop(p)
       var server = newHttpServer(lp, populate = false)
@@ -965,7 +978,14 @@ bridge.init proc(module: bridge.Module) =
         server.applyOptions(sopts)
       server.handler = httpOnRequest
       try:
-        server.listen(host, portNum)
+        if jsWorkerMode.active:
+          server.adoptListenFd(SocketHandle(jsWorkerMode.listenFd))
+        elif spawnWorkers:
+          let fd = createListenSocket(host, portNum)
+          server.adoptListenFd(fd)
+          httpWorkerSpawner(p, cint(fd), workerCount - 1)
+        else:
+          server.listen(host, portNum)
       except CatchableError as e:
         try:
           server.close()

@@ -1028,6 +1028,33 @@ proc drainTimers(loader: NativeLoader): tuple[status: int32,
     return (runUncaughtThrow, p.firstAsyncThrown)
   (runDone, emptyValue())
 
+type
+  HttpWorkerSpawn = object
+    ## Raw cross-thread launch bundle for one std/http worker:
+    ## plain allocations only (no GC references crossing threads);
+    ## the worker converts the cstrings to local strings at boot
+    ## and never frees them (process-lifetime leaks by design).
+    fd: cint
+    code: cstring
+    sourceURL: cstring
+    baseDir: cstring
+    stdHome: cstring
+    argvData: cstring ## NUL-joined argv entries, empty-string terminated
+    compat: bool
+    formatValue: ValueFormatter
+    formatThrown: ValueFormatter
+    ext: ExtensionProc
+    host: HostCallProc
+    resolve: HostResolveProc
+    intrinsic: pointer
+    asyncMint: AsyncMintProc
+    asyncSettle: AsyncSettleProc
+    asyncSuspended: SuspendedProc
+    resolve2: HostResolveProc2
+
+proc spawnHttpWorkers(p: ProcessState; fd: cint; count: int) {.gcsafe.}
+  ## Forward declaration (implementation after `runJsModuleProgram`).
+
 proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
     allowExprResult: bool, compat: bool, stdHome: string,
     formatValue: ValueFormatter, formatThrown: ValueFormatter,
@@ -1042,8 +1069,28 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
   ## `require` support. Parse/compile errors raise; uncaught JS throws are
   ## reported in `uncaught` (formatted before the runtime is torn down).
   result.status = runError
+  httpWorkerSpawner = spawnHttpWorkers
   let script = newScript()
   let process = ProcessState(argv: argv, script: script)
+  # Launch descriptor for std/http workers (serve(workers > 1)
+  # re-runs this exact program on fresh runtimes in new threads).
+  process.isWorkerProcess = jsWorkerMode.active
+  process.workerCode = code
+  process.workerSourceURL = sourceURL
+  process.workerBaseDir = baseDir
+  process.workerStdHome = stdHome
+  process.workerArgv = argv
+  process.workerCompat = compat
+  process.workerFormatValue = formatValue
+  process.workerFormatThrown = formatThrown
+  process.workerExt = ext
+  process.workerHost = host
+  process.workerResolve = resolve
+  process.workerIntrinsic = intrinsic
+  process.workerAsyncMint = asyncMint
+  process.workerAsyncSettle = asyncSettle
+  process.workerAsyncSuspended = asyncSuspended
+  process.workerResolve2 = resolve2
   let loader = newNativeLoader(script, ext, host, resolve, intrinsic,
     compat, stdHome, process, asyncMint, asyncSettle, asyncSuspended,
     resolve2 = resolve2)
@@ -1115,3 +1162,88 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
     result.loopCreated = process.loop != nil
     jsPromises.destroySuspendedTasks(process)
     closeRuntimeSession(session)
+
+# --- std/http worker spawning -------------------------------------------
+#
+# serve(workers > 1) on the main runtime spawns `count` threads; each
+# re-runs the whole program (launch descriptor stashed on its
+# ProcessState by runJsModuleProgram) on a fresh runtime with
+# jsWorkerMode set, so its serve() adopts the shared listen fd
+# instead of binding. The descriptor procs are the stateless
+# module-level hooks the caller passed in; strings cross threads as
+# raw cstring copies (ARC thread-local heaps must not share refs).
+
+proc copyCStringRaw(s: string): cstring =
+  result = cast[cstring](alloc0(s.len + 1))
+  if s.len > 0:
+    copyMem(result, unsafeAddr s[0], s.len)
+
+proc joinArgvRaw(argv: seq[string]): cstring =
+  var total = 1
+  for a in argv:
+    total += a.len + 1
+  result = cast[cstring](alloc0(total))
+  var off = 0
+  for a in argv:
+    if a.len > 0:
+      copyMem(cast[pointer](cast[int](result) + off), unsafeAddr a[0],
+        a.len)
+    off += a.len + 1
+
+proc splitArgvRaw(data: cstring): seq[string] =
+  result = @[]
+  if data == nil:
+    return
+  var p = cast[int](data)
+  while cast[ptr char](p)[] != '\0':
+    let s = $cast[cstring](p)
+    result.add(s)
+    p += s.len + 1
+
+proc httpWorkerThreadMain(spawn: ptr HttpWorkerSpawn) {.thread.} =
+  {.cast(gcsafe).}:
+    jsWorkerMode.active = true
+    jsWorkerMode.listenFd = spawn.fd
+    try:
+      discard runJsModuleProgram($spawn.code, $spawn.sourceURL,
+        $spawn.baseDir, false, spawn.compat, $spawn.stdHome,
+        spawn.formatValue, spawn.formatThrown, spawn.ext, spawn.host,
+        spawn.resolve, spawn.intrinsic, splitArgvRaw(spawn.argvData),
+        spawn.asyncMint, spawn.asyncSettle, spawn.asyncSuspended,
+        spawn.resolve2)
+    except Exception as e:
+      stderr.writeLine("http worker failed: " & e.msg)
+    jsWorkerMode.active = false
+
+proc spawnHttpWorkers(p: ProcessState; fd: cint; count: int) {.gcsafe.} =
+  {.cast(gcsafe).}:
+    # Thread objects live in one fixed raw array for the process
+    # lifetime: Nim stores the thread param inside the Thread
+    # object and the OS thread reads it from that address, so the
+    # storage must never move or be freed (seq realloc/destroy
+    # corrupts the param the worker wakes up with).
+    let threads = cast[ptr UncheckedArray[Thread[ptr HttpWorkerSpawn]]](
+      alloc0(max(count, 1) * sizeof(Thread[ptr HttpWorkerSpawn])))
+    for i in 0 ..< count:
+      let spawn = cast[ptr HttpWorkerSpawn](
+        alloc0(sizeof(HttpWorkerSpawn)))
+      spawn.fd = fd
+      spawn.code = copyCStringRaw(p.workerCode)
+      spawn.sourceURL = copyCStringRaw(p.workerSourceURL)
+      spawn.baseDir = copyCStringRaw(p.workerBaseDir)
+      spawn.stdHome = copyCStringRaw(p.workerStdHome)
+      spawn.argvData = joinArgvRaw(p.workerArgv)
+      spawn.compat = p.workerCompat
+      spawn.formatValue = p.workerFormatValue
+      spawn.formatThrown = p.workerFormatThrown
+      spawn.ext = p.workerExt
+      spawn.host = p.workerHost
+      spawn.resolve = p.workerResolve
+      spawn.intrinsic = p.workerIntrinsic
+      spawn.asyncMint = p.workerAsyncMint
+      spawn.asyncSettle = p.workerAsyncSettle
+      spawn.asyncSuspended = p.workerAsyncSuspended
+      spawn.resolve2 = p.workerResolve2
+      createThread(threads[int(i)], httpWorkerThreadMain, spawn)
+      # Threads and spawns intentionally leaked: workers serve for
+      # the process lifetime and die with it.

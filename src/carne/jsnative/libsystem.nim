@@ -2155,7 +2155,7 @@ const __sysProcessObj = {
   argv: __native_sysProcessArgv(),
   env: __native_sysProcessEnv(),
   exit: function(code) { return __native_sysProcessExit(code); },
-  isWorker: false
+  isWorker: __native_sysProcessIsWorker()
 };
 function __makeBoundMethod(recv, implName) {
   return function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) {
@@ -5132,9 +5132,18 @@ proc makeSysProcessProcs*(p: ProcessState): seq[tuple[name: string,
       "process.exit(" & $code & ")")
     hostCallThrow
 
+  proc isWorkerProc(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    discard rtPtr
+    discard args
+    discard argc
+    outValue[] = boolValue(p != nil and p.isWorkerProcess)
+    hostCallHandled
+
   result.add(("__native_sysProcessArgv", argvProc))
   result.add(("__native_sysProcessEnv", envProc))
   result.add(("__native_sysProcessExit", exitProc))
+  result.add(("__native_sysProcessIsWorker", isWorkerProc))
 
 # --- Typed array impls and constructors -------------------------------
 

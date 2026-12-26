@@ -145,6 +145,31 @@ type
       ## repeated short strings share one rooted cell per run.
       ## Capped (see std/http) so distinct-value floods cannot grow
       ## it without bound.
+    isWorkerProcess*: bool
+      ## True when this run is a spawned std/http worker (see
+      ## `jsWorkerMode`): the full program re-runs per worker and
+      ## driver code gates on `process.isWorker`.
+    workerCode*: string
+    workerSourceURL*: string
+    workerBaseDir*: string
+    workerStdHome*: string
+    workerArgv*: seq[string]
+    workerCompat*: bool
+      ## Launch descriptor for std/http workers: everything needed
+      ## to re-run this program on a fresh runtime in a worker
+      ## thread (stashed by `runJsModuleProgram` from its params;
+      ## the proc fields are the stateless module-level hooks the
+      ## caller passed in).
+    workerFormatValue*: proc(rt: Runtime, v: Value): string
+    workerFormatThrown*: proc(rt: Runtime, v: Value): string
+    workerExt*: ExtensionProc
+    workerHost*: HostCallProc
+    workerResolve*: HostResolveProc
+    workerIntrinsic*: pointer
+    workerAsyncMint*: AsyncMintProc
+    workerAsyncSettle*: AsyncSettleProc
+    workerAsyncSuspended*: SuspendedProc
+    workerResolve2*: HostResolveProc2
     dateCtor*: Value
       ## Lazily built `Date` singleton constructor cell (host cell);
       ## empty until first `__sysDate()` access.
@@ -272,6 +297,20 @@ type
     ## generated adapter (or `callJsFunctionOrThrow` callers)
     ## converts it to a JS throw with the carried value.
     value*: Value
+
+var jsWorkerMode* {.threadvar.}: tuple[active: bool, listenFd: cint]
+  ## Set only on spawned std/http worker threads before they re-run
+  ## the program: `runJsModuleProgram` stamps it onto the new
+  ## `ProcessState.isWorkerProcess`, and std/http's serve adopts
+  ## `listenFd` (the shared listen socket) instead of binding.
+
+var httpWorkerSpawner* {.global.}:
+  proc(p: ProcessState, fd: cint, count: int) {.closure, gcsafe.}
+  ## Installed by modules.nim at run start; std/http calls it from
+  ## serve(workers > 1) to spawn `count` worker threads re-running
+  ## the program described by the ProcessState launch descriptor.
+  ## Nil in embeddings that never ran a program (serve then rejects
+  ## workers > 1).
 
 proc isStringValue*(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellString
