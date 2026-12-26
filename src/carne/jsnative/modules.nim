@@ -435,6 +435,11 @@ proc sysParamsFor(name: string): seq[TempParamDef] =
     @[paramDef("v", ttyAny), paramDef("radix", ttyAny)]
   of "__sysRegExpLit":
     @[paramDef("pat", ttyAny), paramDef("flags", ttyAny)]
+  of "jsPrivGet":
+    @[paramDef("o", ttyAny), paramDef("m", ttyAny), paramDef("k", ttyAny)]
+  of "jsPrivSet":
+    @[paramDef("o", ttyAny), paramDef("m", ttyAny), paramDef("k", ttyAny),
+      paramDef("v", ttyAny)]
   of "__sysMath", "__sysJson", "__sysObject", "__sysArray",
       "__sysString", "__sysNumber", "__sysBoolean", "__sysConsole",
       "__sysProcess", "__sysGlobalThis", "__sysPrint", "__sysUint8Array",
@@ -458,14 +463,22 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
   # registrations above remain for internal/system-module use).
   let grt = loader.session.rt
   if grt != nil:
+    # The runtime module may not exist yet on require paths (it is
+    # created by compileAndLoadModule later); create/grow it after
+    # declaring so the cell writes below stick (later growth
+    # preserves values).
+    var convSyms: seq[tuple[name: string, slot: int32]] = @[]
     for gname in ["parseInt", "parseFloat", "isNaN", "isFinite",
         "encodeURI", "encodeURIComponent", "decodeURI",
         "decodeURIComponent"]:
       let sym = loader.script.declareGlobal(module, gname, ttyAny)
+      if sym != nil:
+        convSyms.add((gname, sym.varSlot))
+    discard createModule(grt, uint64(module.id), module.globalCount)
+    for (gname, slot) in convSyms:
       let cell = libsystem.conversionCell(loader.process, grt, gname)
-      if sym != nil and not isEmpty(cell):
-        discard moduleSetGlobal(grt, uint64(module.id),
-          int(sym.varSlot), cell)
+      if not isEmpty(cell):
+        discard moduleSetGlobal(grt, uint64(module.id), int(slot), cell)
   discard loader.script.addProc(module, "jsGetMethod",
     @[paramDef("recv", ttyAny), paramDef("key", ttyAny)], ttyAny,
     libsystem.makeJsGetMethodProc(loader.process))
