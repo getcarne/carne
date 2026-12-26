@@ -2297,8 +2297,7 @@ proc parsePrimary(p: var Parser): Node =
       return ast.newFloatLit(Inf)
     if t.s in ["Math", "JSON", "Object", "Array", "String", "Number",
         "Boolean", "console", "process", "print", "globalThis", "Uint8Array",
-        "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView", "Date",
-        "setTimeout", "setInterval", "clearTimeout", "clearInterval"]:
+        "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView", "Date"]:
       # Libsystem singletons (real objects from the system module);
       # user bindings with these names are shadowed at use sites,
       # like the timer/Promise globals above. `print` resolves to
@@ -2320,10 +2319,6 @@ proc parsePrimary(p: var Parser): Node =
         of "RegExp": "__sysRegExp"
         of "DataView": "__sysDataView"
         of "Date": "__sysDate"
-        of "setTimeout": "__sysSetTimeout"
-        of "setInterval": "__sysSetInterval"
-        of "clearTimeout": "__sysClearTimeout"
-        of "clearInterval": "__sysClearInterval"
         else: "__sysBoolean"
       return ast.newTree(nkCall, ast.newIdent(acc, t.ln, t.col))
     result = ast.newIdent(t.s, t.ln, t.col)
@@ -3087,52 +3082,17 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
       result = ast.newTree(nkCall, ast.newIdent("__sysBooleanConv"))
       result.add(if args.len > 0: args[0] else: ast.newNil())
       return result
-    of "__sysSetTimeout", "__sysSetInterval":
-      # Direct timer calls keep the packed host-proc fast path; the
-      # accessor wrapper serves value positions (typeof, aliasing).
-      result = ast.newTree(nkCall, ast.newIdent(
-        if callee[0].ident == "__sysSetTimeout": "__timerSetTimeout"
-        else: "__timerSetInterval"))
-      result.add(if args.len > 0: args[0] else: ast.newNil())
-      result.add(if args.len > 1: args[1] else: ast.newNil())
-      var rest: seq[Node] = @[]
-      for i in 2 ..< args.len: rest.add(args[i])
-      result.add(arrLit(rest))
-      return result
-    of "__sysClearTimeout", "__sysClearInterval":
-      result = ast.newTree(nkCall, ast.newIdent("__timerClear"))
-      result.add(if args.len > 0: args[0] else: ast.newNil())
-      return result
     else:
       discard
   if callee.kind == nkIdent and callee.ident == "String":
     if args.len == 0:
       return ast.newStringLit("")
     return toStrCall(args[0])
-  if callee.kind == nkIdent and callee.ident in ["setTimeout",
-      "setInterval"]:
-    # Timer globals: pack rest args so the registered host proc sees
-    # exact arity (fn, delay, argsArray). Like `console.*` above, a
-    # user shadow named setTimeout is hijacked at direct call sites.
-    result = ast.newTree(nkCall, ast.newIdent(
-      if callee.ident == "setTimeout": "__timerSetTimeout"
-      else: "__timerSetInterval"))
-    result.add(if args.len > 0: args[0] else: ast.newNil())
-    result.add(if args.len > 1: args[1] else: ast.newNil())
-    var rest: seq[Node] = @[]
-    for i in 2 ..< args.len: rest.add(args[i])
-    result.add(arrLit(rest))
-    return result
   if callee.kind == nkIdent and callee.ident == "sleep":
     # `sleep(ms)` global (promises the timer wheel): host proc sees
     # exact arity (delay). User shadows are hijacked at direct call
     # sites, like the timer globals above.
     result = ast.newTree(nkCall, ast.newIdent("__sleep"))
-    result.add(if args.len > 0: args[0] else: ast.newNil())
-    return result
-  if callee.kind == nkIdent and callee.ident in ["clearTimeout",
-      "clearInterval"]:
-    result = ast.newTree(nkCall, ast.newIdent("__timerClear"))
     result.add(if args.len > 0: args[0] else: ast.newNil())
     return result
   if callee.kind == nkIdent and callee.ident in classlib.JsErrorCtors:
@@ -4457,9 +4417,9 @@ proc parseClassMethodBody(p: var Parser, params: seq[string]): Node =
 
 proc parseClassMember(p: var Parser): Node =
   ## One class body member: constructor, (static) method/accessor, or
-  ## (static, optional private) field. Generators, computed names,
-  ## private methods/accessors and static blocks are rejected with
-  ## clear errors. Accessors lower via `nkClassAccessor`.
+  ## (static, optional private) field. Generators, computed names
+  ## and static blocks are rejected with clear errors. Accessors
+  ## (including private ones) lower via `nkClassAccessor`.
   var isStatic = false
   if p.peek().kind == tkIdent and p.peek().s == "static":
     let nx = p.peekAt(1)
@@ -4499,9 +4459,8 @@ proc parseClassMember(p: var Parser): Node =
       keyOk = p.peekAt(1).kind == tkPunct and p.peekAt(1).s == "("
     if keyOk:
       if privAhead:
-        raise err(nt, "private accessors are not yet supported in " &
-          "the vancode engine (private fields only; run without " &
-          "--vancode to use JavaScriptCore)")
+        discard p.next() # '#'
+        isPriv = true
       discard p.next() # the key token; `(` stays for the method branch
       accKind = nt.s
       nameTok = keyTok
@@ -4529,7 +4488,7 @@ proc parseClassMember(p: var Parser): Node =
         raise err(nameTok, "setter must have exactly one parameter")
       return ast.newTree(nkClassAccessor,
         ast.newIdent(nameTok.s, nameTok.ln, nameTok.col),
-        ast.newBoolLit(isStatic), ast.newBoolLit(false),
+        ast.newBoolLit(isStatic), ast.newBoolLit(isPriv),
         ast.newBoolLit(accKind == "get"), formal, body)
     if not isStatic and nameTok.s == "constructor":
       return ast.newTree(nkClassCtor, formal, body)

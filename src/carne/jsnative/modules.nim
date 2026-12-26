@@ -474,11 +474,26 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
       let sym = loader.script.declareGlobal(module, gname, ttyAny)
       if sym != nil:
         convSyms.add((gname, sym.varSlot))
+    var timerSyms: seq[tuple[name: string, slot: int32]] = @[]
+    for (gname, expName) in [("setTimeout", "SetTimeout"),
+        ("setInterval", "SetInterval"), ("clearTimeout", "ClearTimeout"),
+        ("clearInterval", "ClearInterval")]:
+      let sym = loader.script.declareGlobal(module, gname, ttyAny)
+      if sym != nil:
+        timerSyms.add((expName, sym.varSlot))
     discard createModule(grt, uint64(module.id), module.globalCount)
     for (gname, slot) in convSyms:
       let cell = libsystem.conversionCell(loader.process, grt, gname)
       if not isEmpty(cell):
         discard moduleSetGlobal(grt, uint64(module.id), int(slot), cell)
+    # Timer globals hold the system module's wrapper functions
+    # (which pack rest args themselves and call __timer* host
+    # procs); skipped while the system module itself loads.
+    if loader.process.sysObject != nil:
+      for (expName, slot) in timerSyms:
+        let cell = loader.process.sysObject(grt, expName)
+        if not isEmpty(cell):
+          discard moduleSetGlobal(grt, uint64(module.id), int(slot), cell)
   discard loader.script.addProc(module, "jsGetMethod",
     @[paramDef("recv", ttyAny), paramDef("key", ttyAny)], ttyAny,
     libsystem.makeJsGetMethodProc(loader.process))

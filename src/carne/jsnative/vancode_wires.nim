@@ -528,9 +528,14 @@ block extendVanCodeForJs:
       else:
         ast.newIdent(m[0].ident)
 
-    proc jsAccessorEntry(a: Node, procName: string): Node =
-      ## `nkObjAccessor` entry for one class accessor member proc.
-      ast.newTree(nkObjAccessor, ast.newIdent(a[0].ident),
+    proc jsAccessorEntry(a: Node, procName: string, cid: int64): Node =
+      ## `nkObjAccessor` entry for one class accessor member proc
+      ## (private accessors live under the mangled privates key).
+      ast.newTree(nkObjAccessor,
+        if a[2].boolVal:
+          ast.newStringLit("__priv" & $cid & "_" & a[0].ident)
+        else:
+          ast.newIdent(a[0].ident),
         if a[3].boolVal: ast.newIdent(procName) else: ast.newEmpty(),
         if a[3].boolVal: ast.newEmpty() else: ast.newIdent(procName))
 
@@ -716,7 +721,7 @@ block extendVanCodeForJs:
             m[0].ident) & "_w")))
       for a in instanceAccessors:
         methodsObj.add(jsAccessorEntry(a,
-          jsAccessorProcName(line, col, false, a) & "_w"))
+          jsAccessorProcName(line, col, false, a) & "_w", cid))
       var staticsObj = ast.newTree(nkObjectStorage)
       for m in staticMethods:
         staticsObj.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
@@ -724,7 +729,7 @@ block extendVanCodeForJs:
             m[0].ident) & "_w")))
       for a in staticAccessors:
         staticsObj.add(jsAccessorEntry(a,
-          jsAccessorProcName(line, col, true, a) & "_w"))
+          jsAccessorProcName(line, col, true, a) & "_w", cid))
 
       let meta = ast.newTree(nkObjectStorage)
       meta.add(ast.newTree(nkColon, ast.newIdent("name"),
@@ -743,14 +748,18 @@ block extendVanCodeForJs:
         let fname = f[0].ident
         var initN = f[3]
         if initN.kind == nkEmpty: initN = ast.newNil()
-        meta.add(ast.newTree(nkColon, ast.newIdent(fname), initN))
+        meta.add(ast.newTree(nkColon,
+          if f[2].boolVal:
+            ast.newStringLit("__priv" & $cid & "_" & fname)
+          else:
+            ast.newIdent(fname), initN))
       for m in staticMethods:
         meta.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
           ast.newIdent(jsMemberProcName(line, col, true,
             m[0].ident) & "_w")))
       for a in staticAccessors:
         meta.add(jsAccessorEntry(a,
-          jsAccessorProcName(line, col, true, a) & "_w"))
+          jsAccessorProcName(line, col, true, a) & "_w", cid))
 
       # `new` target, compiled before the meta object so the runtime
       # class object captures the maker proc value. Allocates, runs

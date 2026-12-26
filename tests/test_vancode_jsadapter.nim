@@ -887,3 +887,61 @@ test "vancode js adapter: classes":
     var c = new Child();
     c.fromBase + ":" + (c instanceof Base);
   """).output == "base:true"
+
+test "vancode js adapter: timers as real-name globals":
+  check runJsVanCode("typeof setTimeout + \":\" + typeof clearInterval;").output ==
+    "function:function"
+  check runJsVanCode("""
+    var st = setTimeout;
+    st(function () {}, 100000);
+    "ok";
+  """).output == "ok"
+  check runJsVanCode("""
+    function shadowTest() {
+      let setTimeout = function (fn, ms) { return "shadow"; };
+      return setTimeout(1, 2);
+    }
+    shadowTest();
+  """).output == "shadow"
+
+test "vancode js adapter: private accessors":
+  check runJsVanCode("""
+    class Box {
+      #v = 1;
+      get #secret() { return this.#v; }
+      set #secret(x) { this.#v = x * 10; }
+      read() { return this.#secret; }
+      write(x) { this.#secret = x; }
+    }
+    var b = new Box();
+    var r = b.read();
+    b.write(4);
+    r + ":" + b.read();
+  """).output == "1:40"
+  check runJsVanCode("""
+    class Box {
+      static #n = 5;
+      static bump() { this.#n++; return this.#n; }
+    }
+    Box.bump() + ":" + Box.bump();
+  """).output == "6:7"
+  check runJsVanCode("""
+    class Ro {
+      get #only() { return 3; }
+      read() { return this.#only; }
+      write() { this.#only = 1; }
+    }
+    var ro = new Ro();
+    var msg = "";
+    try { ro.write(); } catch (e) { msg = e.name; }
+    ro.read() + ":" + msg;
+  """).output == "3:TypeError"
+  check runJsVanCode("""
+    class Wo {
+      set #only(v) { this._v = v; }
+      read() { return this.#only; }
+      write(v) { this.#only = v; return this._v; }
+    }
+    var wo = new Wo();
+    wo.write(8) + ":" + wo.read();
+  """).output == "8:undefined"

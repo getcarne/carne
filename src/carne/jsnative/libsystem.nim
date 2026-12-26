@@ -1500,6 +1500,35 @@ proc privMangledKey(rt: Runtime, meta: Value, nameVal: Value): KeyId =
     jsDisplayString(rt, nameVal)
   internKeyZ(rt, mangled.cstring)
 
+proc privBrandOk(rt: Runtime, recv: Value, meta: Value): bool =
+  ## Brand check for private access: the receiver is the declaring
+  ## class meta itself (static context) or an instance whose
+  ## `__class` chain contains it.
+  bitsOf(recv) == bitsOf(meta) or classChainHas(rt, recv, meta)
+
+proc privInvokeAccessor(ctx: Runtime, exception: ptr Value, recv: Value,
+    getter: Value, setter: Value, v: Value, isGet: bool): Value =
+  ## Invoke a private accessor side with the receiver as `this`.
+  ## Throws land in `exception` (callImpl surfaces them); a
+  ## successful set yields the assigned value.
+  let fn = if isGet: getter else: setter
+  if isUndefined(fn) or isEmpty(fn):
+    if isGet:
+      return undefinedValue()
+    return throwError(ctx, "private accessor has no setter",
+      exception, "TypeError")
+  var argv: seq[Value] = @[]
+  if not isGet:
+    argv.add(v)
+  let (res, st) = callFunction(ctx, fn, argv, recv)
+  if st == runUncaughtThrow:
+    exception[] = res
+    return undefinedValue()
+  if isGet:
+    if isRunOk(st): res else: undefinedValue()
+  else:
+    v
+
 proc implSysPrivGet*(ctx: Runtime, exception: ptr Value,
     recv: Value, meta: Value, nameVal: Value): Value =
   ## `this.#x` read with brand check (same-class instances may
@@ -1508,24 +1537,34 @@ proc implSysPrivGet*(ctx: Runtime, exception: ptr Value,
     return throwError(ctx,
       "cannot read private member of null or undefined", exception,
       "TypeError")
-  if not classChainHas(ctx, recv, meta):
+  if not privBrandOk(ctx, recv, meta):
     return throwError(ctx,
       "cannot read private member from an object whose class did " &
       "not declare it", exception, "TypeError")
   let key = privMangledKey(ctx, meta, nameVal)
   let found = objectLookupOwn(ctx, recv, key)
   if found.found:
+    if isCell(found.value) and kindOfCell(found.value) == cellAccessor:
+      let desc = objectAccessorOwn(ctx, recv, key)
+      return privInvokeAccessor(ctx, exception, recv, desc.get,
+        desc.set, undefinedValue(), true)
     return found.value
-  # Private methods live on the class-chain methods objects under
-  # the same mangled key (brand check already passed above).
+  # Private methods/accessors live on the class-chain
+  # methods/statics objects under the same mangled key (brand check
+  # already passed above).
   var curMeta = meta
   var guard = 0
   while isClassMeta(ctx, curMeta) and guard < 10000:
-    let methods = getProp(ctx, curMeta, "methods")
-    if isObjectValue(methods):
-      let hit = objectLookupOwn(ctx, methods, key)
-      if hit.found:
-        return hit.value
+    for holderName in ["methods", "statics"]:
+      let holder = getProp(ctx, curMeta, holderName)
+      if isObjectValue(holder):
+        let desc = objectAccessorOwn(ctx, holder, key)
+        if desc.code == 2:
+          return privInvokeAccessor(ctx, exception, recv, desc.get,
+            desc.set, undefinedValue(), true)
+        let hit = objectLookupOwn(ctx, holder, key)
+        if hit.found:
+          return hit.value
     let nxt = objectLookupOwn(ctx, curMeta,
       internKeyZ(ctx, "base".cstring))
     if not nxt.found:
@@ -1541,11 +1580,29 @@ proc implSysPrivSet*(ctx: Runtime, exception: ptr Value,
     return throwError(ctx,
       "cannot write private member of null or undefined", exception,
       "TypeError")
-  if not classChainHas(ctx, recv, meta):
+  if not privBrandOk(ctx, recv, meta):
     return throwError(ctx,
       "cannot write private member from an object whose class did " &
       "not declare it", exception, "TypeError")
   let key = privMangledKey(ctx, meta, nameVal)
+  # A private accessor on the class chain intercepts the write
+  # (it wins over data storage, which JS forbids coexisting anyway).
+  var curMeta = meta
+  var guard = 0
+  while isClassMeta(ctx, curMeta) and guard < 10000:
+    for holderName in ["methods", "statics"]:
+      let holder = getProp(ctx, curMeta, holderName)
+      if isObjectValue(holder):
+        let desc = objectAccessorOwn(ctx, holder, key)
+        if desc.code == 2:
+          return privInvokeAccessor(ctx, exception, recv, desc.get,
+            desc.set, v, false)
+    let nxt = objectLookupOwn(ctx, curMeta,
+      internKeyZ(ctx, "base".cstring))
+    if not nxt.found:
+      break
+    curMeta = nxt.value
+    inc guard
   discard objectAddProperty(ctx, recv, key, v)
   discard objectSetSlotHidden(ctx, recv, key, true)
   v
