@@ -37,6 +37,8 @@ block extendVanCodeForJs:
       # [nameIdent, staticBool, formalParams, body]
     nkClassField
       # [nameIdent, staticBool, privateBool, init|empty]
+    nkClassAccessor
+      # [nameIdent, staticBool, privateBool, isGetBool, formalParams, body]
     nkJsNew
       # [calleeIdent, args...]
     nkJsSuperCtor
@@ -387,6 +389,466 @@ block extendVanCodeForJs:
         return (true, gen.jsHostCall(node[0].ident, argNodes))
       (false, -1)
 
+    var jsClassRegistry = initTable[string, tuple[line: int64, col: int64]]()
+      ## Class name (module-id prefixed) -> declaration position, for
+      ## super resolution (ctor/method proc names derive from it).
+
+    proc jsClassKey(gen: VanCodeCodeGen, name: string): string =
+      (if gen.module != nil: $gen.module.id & "/" else: "") & name
+
+    proc jsClassOf(gen: VanCodeCodeGen, name: string):
+        tuple[line: int64, col: int64, ok: bool] =
+      let key = jsClassKey(gen, name)
+      if key in jsClassRegistry:
+        let (l, c) = jsClassRegistry[key]
+        (l, c, true)
+      else:
+        (0, 0, false)
+
+    proc jsMkIdent(name: string): Node =
+      ## Fresh ident node (generated trees are never shared between
+      ## uses: codegen mutates nodes during lowering).
+      ast.newIdent(name)
+
+    proc jsMkLet(name: string, val: Node): Node =
+      ast.newTree(nkLet, ast.newTree(nkBlock,
+        ast.newTree(nkIdentDefs, ast.newIdent(name), ast.newEmpty(), val)))
+
+    proc jsMkCall(name: string, args: varargs[Node]): Node =
+      result = ast.newTree(nkCall, ast.newIdent(name))
+      for a in args: result.add(a)
+
+    proc jsClassBase(line, col: int64): string =
+      ## Shared `__cls<L>_<C>` prefix for one class declaration.
+      "__cls" & $line & "_" & $col
+
+    proc jsCid(line, col: int64): int64 =
+      ## Runtime brand id packed from the class-name source position
+      ## (unique per declaration, no parser state).
+      line * 1_000_000 + col
+
+    proc jsMemberProcName(line, col: int64, isStatic: bool, name: string,
+        accKind: string = ""): string =
+      jsClassBase(line, col) & "_" &
+        (if isStatic: "s" else: "m") & accKind & "_" & name
+
+    proc jsBindRefs(body: Node, clsName, baseName: string,
+        inCtor, inStatic: bool, sawSuper: var bool) =
+      ## Bind the context-free `super`/private placeholders the parser
+      ## emitted: fill bases from this class, validate positions by
+      ## which member body is being walked. Nested class bodies are
+      ## skipped (their own lowering handles them when their statement
+      ## compiles). Leaves are guarded explicitly: generic `.children`
+      ## access raises on leaf kinds.
+      case body.kind
+      of nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString, nkRegex,
+          nkIdent, nkVarTy, nkDocComment:
+        return
+      of nkClassDef:
+        return
+      of nkJsSuperCtor:
+        if body.len == 0 or body[0].kind != nkEmpty:
+          return # already bound (nested lowering ran first)
+        if not inCtor:
+          unsupported(body, "`super()` is only valid in a constructor " &
+            "in the vancode engine (run without --vancode to use " &
+            "JavaScriptCore)")
+        if baseName.len == 0:
+          unsupported(body, "'super' is only valid in a derived class " &
+            "in the vancode engine (run without --vancode to use " &
+            "JavaScriptCore)")
+        body[0] = ast.newIdent(baseName)
+        sawSuper = true
+      of nkJsSuperMethod:
+        if body.len < 2 or body[0].kind != nkEmpty or
+            body[1].kind != nkIdent:
+          return # already bound or malformed (leave for codegen)
+        if inStatic:
+          unsupported(body, "`super.` in static members is not " &
+            "supported in the vancode engine (run without --vancode " &
+            "to use JavaScriptCore)")
+        if baseName.len == 0:
+          unsupported(body, "'super' is only valid in a derived class " &
+            "in the vancode engine (run without --vancode to use " &
+            "JavaScriptCore)")
+        body[0] = ast.newIdent(baseName)
+      of nkCall:
+        if body.len == 4 and body[0].kind == nkIdent and
+            body[0].ident == "jsPrivGet" and body[2].kind == nkEmpty:
+          # `.#x` placeholder: bind the class; the host brand-checks the
+          # receiver at runtime (same-class instances may access each
+          # other's privates, like JS).
+          body[2] = ast.newIdent(clsName)
+        elif body.len == 5 and body[0].kind == nkIdent and
+            body[0].ident == "jsPrivSet" and body[2].kind == nkEmpty:
+          # `.#x = v` placeholder (parser rewrote the read): same
+          # binding; falls through to the child walk below so a nested
+          # read on the right-hand side gets its own binding too.
+          body[2] = ast.newIdent(clsName)
+          for i in 3 ..< body.len:
+            jsBindRefs(body[i], clsName, baseName, inCtor, inStatic,
+              sawSuper)
+        else:
+          for i in 0 ..< body.len:
+            jsBindRefs(body[i], clsName, baseName, inCtor, inStatic,
+              sawSuper)
+      else:
+        for i in 0 ..< body.len:
+          jsBindRefs(body[i], clsName, baseName, inCtor, inStatic,
+            sawSuper)
+
+    proc jsClassMemberProc(gen: VanCodeCodeGen, params: Node, body: Node,
+        procName: string, scriptLevel: bool) =
+      ## Lower one class member to a proc: hidden `__this` first
+      ## parameter, then the member's own params, and a `const this`
+      ## binding at the top of the body (arrows inherit it through
+      ## the env check in the `this` guard).
+      var formal = ast.newTree(nkFormalParams, ast.newIdent("any"))
+      formal.add(ast.newTree(nkIdentDefs, ast.newIdent("__this"),
+        ast.newIdent("any"), ast.newEmpty()))
+      for i in 1 ..< params.len:
+        formal.add(params[i])
+      var blk = ast.newTree(nkBlock)
+      blk.add(ast.newTree(nkConst, ast.newTree(nkBlock,
+        ast.newTree(nkIdentDefs, ast.newIdent("this"), ast.newEmpty(),
+          ast.newIdent("__this")))))
+      for s in body:
+        blk.add(s)
+      let procNode = ast.newTree(nkProc, ast.newIdent(procName),
+        ast.newEmpty(), formal, blk)
+      gen.preRegisterProc(procNode, scriptLevel)
+      gen.compileStmt(procNode, scriptLevel)
+
+    proc jsMethodEntryKey(m: Node, cid: int64): Node =
+      ## Object-literal key node for a method: private methods live
+      ## under the host-mangled `__priv<cid>_<name>` key (the same
+      ## key `jsPrivGet` computes), everything else by plain name.
+      if m.len > 4 and m[4].boolVal:
+        ast.newStringLit("__priv" & $cid & "_" & m[0].ident)
+      else:
+        ast.newIdent(m[0].ident)
+
+    proc jsAccessorEntry(a: Node, procName: string): Node =
+      ## `nkObjAccessor` entry for one class accessor member proc.
+      ast.newTree(nkObjAccessor, ast.newIdent(a[0].ident),
+        if a[3].boolVal: ast.newIdent(procName) else: ast.newEmpty(),
+        if a[3].boolVal: ast.newEmpty() else: ast.newIdent(procName))
+
+    proc jsAccessorProcName(line, col: int64, isStatic: bool, a: Node): string =
+      jsMemberProcName(line, col, isStatic, a[0].ident,
+        if a[3].boolVal: "g" else: "set")
+
+    proc jsClassMemberWrapper(gen: VanCodeCodeGen, params: Node,
+        memberName, wrapperName: string, scriptLevel: bool) =
+      ## `wrapperName(params...) { return memberName(this, params...); }`
+      ## Stored in methods/statics objects: dynamic dispatch passes
+      ## the receiver as `thisValue`, not as an argument, so the
+      ## this-first member procs need this delegating shim (super
+      ## calls and the ctor use the member procs directly).
+      var formal = ast.newTree(nkFormalParams, ast.newIdent("any"))
+      for i in 1 ..< params.len:
+        formal.add(params[i])
+      var call = ast.newTree(nkCall, ast.newIdent(memberName))
+      call.add(ast.newIdent("this"))
+      for i in 1 ..< params.len:
+        call.add(ast.newIdent(params[i][0].ident))
+      let blk = ast.newTree(nkBlock, ast.newTree(nkReturn, call))
+      let procNode = ast.newTree(nkProc, ast.newIdent(wrapperName),
+        ast.newEmpty(), formal, blk)
+      gen.preRegisterProc(procNode, scriptLevel)
+      gen.compileStmt(procNode, scriptLevel)
+
+    proc genClassDef(gen: VanCodeCodeGen, node: Node, scriptLevel: bool) =
+      ## Lower `class Name [extends Base] { ... }` to bytecode:
+      ##   __cls<cid>_ctor        constructor (fields + body, `this`)
+      ##   __cls<cid>_m_<name>    instance methods (`_mg_`/`_mset_` getters/setters)
+      ##   __cls<cid>_s_<name>    static methods (`_sg_`/`_sset_`)
+      ##   __cls<cid>_new         allocation + ctor + return handling
+      ##   let Name = { ... }     the runtime class object (meta)
+      let nameNode = node[0]
+      let baseNode = node[1]
+      let line = node[2].intVal
+      let col = node[3].intVal
+      let clsName = nameNode.ident
+      let baseName = if baseNode.kind == nkIdent: baseNode.ident else: ""
+      let cid = jsCid(line, col)
+      let base = jsClassBase(line, col)
+      var ctorMember: Node = nil
+      var instanceFields: seq[Node] = @[]
+      var staticFields: seq[Node] = @[]
+      var instanceMethods: seq[Node] = @[]
+      var staticMethods: seq[Node] = @[]
+      var instanceAccessors: seq[Node] = @[]
+      var staticAccessors: seq[Node] = @[]
+      for i in 4 ..< node.len:
+        case node[i].kind
+        of nkClassCtor: ctorMember = node[i]
+        of nkClassField:
+          if node[i][1].boolVal: staticFields.add(node[i])
+          else: instanceFields.add(node[i])
+        of nkClassMethod:
+          if node[i][1].boolVal: staticMethods.add(node[i])
+          else: instanceMethods.add(node[i])
+        of nkClassAccessor:
+          if node[i][1].boolVal: staticAccessors.add(node[i])
+          else: instanceAccessors.add(node[i])
+        else: discard
+
+      # Record the declaration position for super resolution, and
+      # pre-declare the class binding (`nil` for now): member bodies
+      # reference it (`new SameClass()`, statics) and compile before
+      # the meta object exists. Assigned the real meta below.
+      jsClassRegistry[jsClassKey(gen, clsName)] = (line, col)
+      gen.compileStmt(jsMkLet(clsName, ast.newNil()), scriptLevel)
+
+      let ctorName = base & "_ctor"
+      let newName = base & "_new"
+
+      # Bind `super`/private placeholders in member bodies (positions
+      # validated per member kind; nested classes skipped).
+      var sawSuper = false
+      var dummy = false
+      if ctorMember != nil:
+        for s in ctorMember[1]:
+          jsBindRefs(s, clsName, baseName, true, false, sawSuper)
+        if baseName.len > 0 and not sawSuper:
+          unsupported(node, "derived class constructor must call " &
+            "`super()` in the vancode engine (run without --vancode " &
+            "to use JavaScriptCore)")
+      for m in instanceMethods:
+        for s in m[3]:
+          jsBindRefs(s, clsName, baseName, false, false, dummy)
+      for m in staticMethods:
+        for s in m[3]:
+          jsBindRefs(s, clsName, baseName, false, true, dummy)
+      for a in instanceAccessors:
+        for s in a[5]:
+          jsBindRefs(s, clsName, baseName, false, false, dummy)
+      for a in staticAccessors:
+        for s in a[5]:
+          jsBindRefs(s, clsName, baseName, false, true, dummy)
+      for f in instanceFields:
+        if f[3].kind != nkEmpty:
+          jsBindRefs(f[3], clsName, baseName, false, false, dummy)
+      for f in staticFields:
+        if f[3].kind != nkEmpty:
+          jsBindRefs(f[3], clsName, baseName, false, true, dummy)
+
+      # Instance field initializers: `this.x = init` (private fields go
+      # through the brand-checked setter with the raw name; the host
+      # mangles it with the runtime `cid`). Field init expressions may
+      # use `this`; they run inside the constructor proc below.
+      var initStmts: seq[Node] = @[]
+      for f in instanceFields:
+        let fname = f[0].ident
+        let isPriv = f[2].boolVal
+        var initN = f[3]
+        if initN.kind == nkEmpty: initN = ast.newNil()
+        if isPriv:
+          initStmts.add(jsMkCall("jsPrivSet", jsMkIdent("this"),
+            ast.newIdent(clsName), ast.newStringLit(fname), initN))
+        else:
+          initStmts.add(ast.newTree(nkInfix, ast.newIdent("="),
+            ast.newTree(nkDot, jsMkIdent("this"), ast.newIdent(fname)),
+            initN))
+
+      var ctorFormal: Node = nil
+      var ctorInner: seq[Node] = @[]
+      if ctorMember != nil:
+        ctorFormal = ctorMember[0]
+        for s in ctorMember[1]: ctorInner.add(s)
+      else:
+        ctorFormal = ast.newTree(nkFormalParams, ast.newIdent("any"))
+
+      # Fields initialize right after `super()` in derived classes,
+      # right at the top otherwise (JS field-init order).
+      var ctorBody = ast.newTree(nkBlock)
+      if baseName.len == 0:
+        for s in initStmts: ctorBody.add(s)
+        for s in ctorInner: ctorBody.add(s)
+      else:
+        var superIdx = -1
+        for i, s in ctorInner:
+          if s.kind == nkJsSuperCtor:
+            superIdx = i
+            break
+        if superIdx < 0:
+          # No explicit constructor: call the base constructor with no
+          # arguments (the parser only allows this for default ctors,
+          # and requires explicit `super()` otherwise).
+          ctorBody.add(ast.newTree(nkJsSuperCtor, ast.newIdent(baseName)))
+        else:
+          for i in 0 .. superIdx:
+            ctorBody.add(ctorInner[i])
+        for s in initStmts: ctorBody.add(s)
+        if superIdx >= 0:
+          for i in superIdx + 1 ..< ctorInner.len:
+            ctorBody.add(ctorInner[i])
+
+      gen.jsClassMemberProc(ctorFormal, ctorBody, ctorName, scriptLevel)
+
+      for m in instanceMethods:
+        let mpn = jsMemberProcName(line, col, false, m[0].ident)
+        gen.jsClassMemberProc(m[2], m[3], mpn, scriptLevel)
+        gen.jsClassMemberWrapper(m[2], mpn, mpn & "_w", scriptLevel)
+      for m in staticMethods:
+        let mpn = jsMemberProcName(line, col, true, m[0].ident)
+        gen.jsClassMemberProc(m[2], m[3], mpn, scriptLevel)
+        gen.jsClassMemberWrapper(m[2], mpn, mpn & "_w", scriptLevel)
+      for a in instanceAccessors:
+        let mpn = jsAccessorProcName(line, col, false, a)
+        gen.jsClassMemberProc(a[4], a[5], mpn, scriptLevel)
+        gen.jsClassMemberWrapper(a[4], mpn, mpn & "_w", scriptLevel)
+      for a in staticAccessors:
+        let mpn = jsAccessorProcName(line, col, true, a)
+        gen.jsClassMemberProc(a[4], a[5], mpn, scriptLevel)
+        gen.jsClassMemberWrapper(a[4], mpn, mpn & "_w", scriptLevel)
+
+      # The runtime class object: a plain object, so every dynamic path
+      # (`jsGetMethod`, `instanceof`, property reads) works on it with
+      # no special value kinds. Static fields/methods/accessors are
+      # own properties too (inherited ones resolve through the meta
+      # prototype link installed by `jsLinkClass`).
+      var methodsObj = ast.newTree(nkObjectStorage)
+      for m in instanceMethods:
+        methodsObj.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
+          ast.newIdent(jsMemberProcName(line, col, false,
+            m[0].ident) & "_w")))
+      for a in instanceAccessors:
+        methodsObj.add(jsAccessorEntry(a,
+          jsAccessorProcName(line, col, false, a) & "_w"))
+      var staticsObj = ast.newTree(nkObjectStorage)
+      for m in staticMethods:
+        staticsObj.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
+          ast.newIdent(jsMemberProcName(line, col, true,
+            m[0].ident) & "_w")))
+      for a in staticAccessors:
+        staticsObj.add(jsAccessorEntry(a,
+          jsAccessorProcName(line, col, true, a) & "_w"))
+
+      let meta = ast.newTree(nkObjectStorage)
+      meta.add(ast.newTree(nkColon, ast.newIdent("name"),
+        ast.newStringLit(clsName)))
+      meta.add(ast.newTree(nkColon, ast.newIdent("cid"),
+        ast.newIntLit(cid)))
+      meta.add(ast.newTree(nkColon, ast.newIdent("base"),
+        if baseNode.kind == nkIdent: ast.newIdent(baseName) else: ast.newNil()))
+      meta.add(ast.newTree(nkColon, ast.newIdent("ctor"),
+        ast.newIdent(ctorName)))
+      meta.add(ast.newTree(nkColon, ast.newIdent("__new"),
+        ast.newIdent(newName)))
+      meta.add(ast.newTree(nkColon, ast.newIdent("methods"), methodsObj))
+      meta.add(ast.newTree(nkColon, ast.newIdent("statics"), staticsObj))
+      for f in staticFields:
+        let fname = f[0].ident
+        var initN = f[3]
+        if initN.kind == nkEmpty: initN = ast.newNil()
+        meta.add(ast.newTree(nkColon, ast.newIdent(fname), initN))
+      for m in staticMethods:
+        meta.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
+          ast.newIdent(jsMemberProcName(line, col, true,
+            m[0].ident) & "_w")))
+      for a in staticAccessors:
+        meta.add(jsAccessorEntry(a,
+          jsAccessorProcName(line, col, true, a) & "_w"))
+
+      # `new` target, compiled before the meta object so the runtime
+      # class object captures the maker proc value. Allocates, runs
+      # fields+ctor, honors constructor object returns (JS
+      # [[Construct]]), else yields the instance.
+      var newFormal = ast.newTree(nkFormalParams, ast.newIdent("any"))
+      for i in 1 ..< ctorFormal.len:
+        newFormal.add(ctorFormal[i])
+      var newBody = ast.newTree(nkBlock)
+      newBody.add(jsMkLet("__inst",
+        jsMkCall("jsAllocClass", ast.newIdent(clsName))))
+      var ctorCall = ast.newTree(nkCall, ast.newIdent(ctorName))
+      ctorCall.add(ast.newIdent("__inst"))
+      for i in 1 ..< ctorFormal.len:
+        ctorCall.add(jsMkIdent(ctorFormal[i][0].ident))
+      newBody.add(jsMkLet("__r", ctorCall))
+      let objRet = ast.newTree(nkInfix, ast.newIdent("and"),
+        ast.newTree(nkDynOp, ast.newIdent("!="),
+          jsMkIdent("__r"), ast.newNil()),
+        ast.newTree(nkInfix, ast.newIdent("or"),
+          ast.newTree(nkDynOp, ast.newIdent("=="),
+            ast.newTree(nkDynOp, ast.newIdent("typeof"), jsMkIdent("__r")),
+            ast.newStringLit("object")),
+          ast.newTree(nkDynOp, ast.newIdent("=="),
+            ast.newTree(nkDynOp, ast.newIdent("typeof"), jsMkIdent("__r")),
+            ast.newStringLit("function"))))
+      newBody.add(ast.newTree(nkIf, objRet,
+        ast.newTree(nkBlock, ast.newTree(nkReturn, jsMkIdent("__r")))))
+      newBody.add(ast.newTree(nkReturn, jsMkIdent("__inst")))
+      let newProc = ast.newTree(nkProc, ast.newIdent(newName),
+        ast.newEmpty(), newFormal, newBody)
+      gen.preRegisterProc(newProc, scriptLevel)
+      gen.compileStmt(newProc, scriptLevel)
+
+      # Runtime binding: the pre-declared name gets the real meta
+      # object (all member procs exist by now, so the meta captures
+      # proc values rather than `any` defaults), then prototype
+      # links are installed for inherited methods/statics.
+      let assignSlot = gen.compileExpr(ast.newTree(nkInfix,
+        ast.newIdent("="), ast.newIdent(clsName), meta))
+      gen.freeSlot(assignSlot)
+      let linkSlot = gen.compileExpr(
+        jsMkCall("jsLinkClass", ast.newIdent(clsName)))
+      gen.freeSlot(linkSlot)
+
+    proc jsSuperBaseName(node: Node): string =
+      ## Base ident of a `super` node, or a loud error when the parser
+      ## placeholder was never bound (outside any class body).
+      if node.len == 0 or node[0].kind != nkIdent:
+        unsupported(node, "'super' is only valid inside a class in " &
+          "the vancode engine (run without --vancode to use JavaScriptCore)")
+        return ""
+      node[0].ident
+
+    proc emitSuperCall(gen: VanCodeCodeGen, node: Node, calleeName: string,
+        firstArgIsThis: bool, argStart: int): int =
+      ## Shared call emission for super ctor/method: load `this`,
+      ## pack [this, args...] (or plain args), call by proc name.
+      let argBase = gen.allocBlock(node.len + 1)
+      var argc = 0
+      if firstArgIsThis:
+        let thisSlot = gen.compileExpr(ast.newIdent("this"))
+        gen.emit(opMove, int32(argBase), int32(thisSlot), -1)
+        gen.freeSlot(thisSlot)
+        argc = 1
+      for i in argStart ..< node.len:
+        let aSlot = gen.compileExpr(node[i])
+        gen.emit(opMove, int32(argBase + argc), int32(aSlot), -1)
+        gen.freeSlot(aSlot)
+        inc argc
+      let callee = gen.compileExpr(ast.newIdent(calleeName))
+      result = gen.allocSlot()
+      gen.emit(opCall, int32(result), int32(callee), int32(argBase),
+        int64(argc), flags = instrFlagIsCall)
+      gen.freeBlock(argBase, argc)
+      gen.freeSlot(callee)
+
+    proc genJsSuperCtor(gen: VanCodeCodeGen, node: Node) =
+      ## `super(args...)`: direct base-constructor call with `this`.
+      let baseName = jsSuperBaseName(node)
+      let (line, col, ok) = jsClassOf(gen, baseName)
+      if not ok:
+        unsupported(node, "`super()` needs a user class base in the " &
+          "vancode engine (run without --vancode to use JavaScriptCore)")
+      let dst = gen.emitSuperCall(node,
+        jsClassBase(line, col) & "_ctor", true, 1)
+      gen.freeSlot(dst)
+
+    proc genJsSuperMethod(gen: VanCodeCodeGen, node: Node): int =
+      ## `super.m(args...)`: direct base-instance-method call with `this`.
+      let baseName = jsSuperBaseName(node)
+      let (line, col, ok) = jsClassOf(gen, baseName)
+      if not ok:
+        unsupported(node, "`super.` needs a user class base in the " &
+          "vancode engine (run without --vancode to use JavaScriptCore)")
+      result = gen.emitSuperCall(node,
+        jsClassBase(line, col) & "_m_" & node[1].ident, true, 2)
+
     proc jsExprGuard*(gen: VanCodeCodeGen, node: Node):
         tuple[handled: bool, slot: int] =
       if node.kind == nkIdent and node.ident == "undefined":
@@ -412,6 +874,8 @@ block extendVanCodeForJs:
         for i in 1 ..< node.len:
           argNodes.add(node[i])
         return (true, gen.jsHostCall("__jsNew", argNodes))
+      if node.kind == nkJsSuperMethod and node.len >= 2:
+        return (true, gen.genJsSuperMethod(node))
       if node.kind == nkAwait and node.len >= 1:
         let operandSlot = gen.compileExpr(node[0])
         let dst = gen.allocSlot()
@@ -471,6 +935,12 @@ block extendVanCodeForJs:
   extendCaseStmt "vancodeStmtGuard":
     case true
     of true:
+      if node.kind == nkClassDef:
+        gen.genClassDef(node, scriptLevel)
+        handled = true
+      if node.kind == nkJsSuperCtor:
+        gen.genJsSuperCtor(node)
+        handled = true
       if node.kind == nkJsNew:
         # Bare `new F(...)` statement: evaluate via the expr guard,
         # discard the instance.

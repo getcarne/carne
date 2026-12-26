@@ -1405,6 +1405,151 @@ proc implSysObjIsExtensible*(ctx: Runtime, exception: ptr Value,
     return boolValue(false)
   boolValue(not objectIsSealed(ctx, o))
 
+# --- User-class runtime machinery --------------------------------------
+# Class metadata objects are plain objects built by the wires
+# lowering: {name, cid, base, ctor, __new, methods, statics, ...}.
+# Instances carry the meta under a hidden `__class` prop and get
+# `methods` as their shape prototype (linked to the base class's
+# methods by jsLinkClass), so ordinary property lookup resolves
+# inherited methods. Private fields live under mangled own keys
+# (`__priv<cid>_<name>`, hidden) with brand checks against the
+# `__class` chain.
+
+proc isClassMeta*(rt: Runtime, v: Value): bool =
+  ## Whether `v` is a class metadata object (own cid number +
+  ## methods object + __new present).
+  if not isObjectValue(v):
+    return false
+  let cidK = internKeyZ(rt, "cid".cstring)
+  let cid = objectLookupOwn(rt, v, cidK)
+  if not cid.found or not isNumber(cid.value):
+    return false
+  let methods = objectLookupOwn(rt, v, internKeyZ(rt, "methods".cstring))
+  if not methods.found or not isObjectValue(methods.value):
+    return false
+  objectLookupOwn(rt, v, internKeyZ(rt, "__new".cstring)).found
+
+proc classChainHas*(rt: Runtime, obj: Value, meta: Value): bool =
+  ## Whether `obj`'s hidden `__class` chain contains `meta`
+  ## (compared by runtime cid), following `base` links.
+  if not isObjectValue(obj) or not isClassMeta(rt, meta):
+    return false
+  let cid = getProp(rt, meta, "cid")
+  var cur = objectLookupOwn(rt, obj, internKeyZ(rt, "__class".cstring))
+  var guard = 0
+  while cur.found and isObjectValue(cur.value) and guard < 10000:
+    let ccid = getProp(rt, cur.value, "cid")
+    if isNumber(ccid) and bitsOf(ccid) == bitsOf(cid):
+      return true
+    let nxt = objectLookupOwn(rt, cur.value,
+      internKeyZ(rt, "base".cstring))
+    if not nxt.found:
+      return false
+    cur = nxt
+    inc guard
+  false
+
+proc implSysAllocClass*(ctx: Runtime, exception: ptr Value,
+    meta: Value): Value =
+  ## `jsAllocClass(meta)`: fresh instance on the meta's methods
+  ## object with the hidden `__class` brand prop.
+  if not isClassMeta(ctx, meta):
+    return throwError(ctx, "value is not a constructor", exception,
+      "TypeError")
+  let methods = getProp(ctx, meta, "methods")
+  let inst = newObjectWithPrototype(ctx, methods)
+  if isEmpty(inst):
+    return throwError(ctx, "allocation failed", exception, "Error")
+  discard pushRoot(ctx, inst)
+  let key = internKeyZ(ctx, "__class".cstring)
+  discard objectAddProperty(ctx, inst, key, meta)
+  discard objectSetSlotHidden(ctx, inst, key, true)
+  discard popRoot(ctx)
+  inst
+
+proc implSysLinkClass*(ctx: Runtime, exception: ptr Value,
+    meta: Value): Value =
+  ## `jsLinkClass(meta)`: chain prototypes for inheritance:
+  ## meta -> base meta (inherited statics resolve through ordinary
+  ## property lookup), methods -> base methods, statics -> base
+  ## statics. No-op without a class base.
+  if isClassMeta(ctx, meta):
+    let base = objectLookupOwn(ctx, meta, internKeyZ(ctx, "base".cstring))
+    if base.found and isClassMeta(ctx, base.value):
+      for slotName in ["methods", "statics"]:
+        let mine = getProp(ctx, meta, slotName)
+        let theirs = getProp(ctx, base.value, slotName)
+        if isObjectValue(mine) and isObjectValue(theirs):
+          setObjectPrototype(ctx, mine, theirs)
+      setObjectPrototype(ctx, meta, base.value)
+  # Private members are not enumerable: hide mangled slots on the
+  # methods/statics objects of this meta.
+  for slotName in ["methods", "statics"]:
+    let holder = getProp(ctx, meta, slotName)
+    if isObjectValue(holder):
+      for i in 0 ..< objectSlotCount(holder):
+        let sid = objectShapeId(holder)
+        let k = shapeKeyAt(ctx, sid, i)
+        if keyString(ctx, k).startsWith("__priv"):
+          discard objectSetSlotHidden(ctx, holder, k, true)
+  undefinedValue()
+
+proc privMangledKey(rt: Runtime, meta: Value, nameVal: Value): KeyId =
+  let cid = getProp(rt, meta, "cid")
+  let mangled = "__priv" & $int64(toNumberValue(cid)) & "_" &
+    jsDisplayString(rt, nameVal)
+  internKeyZ(rt, mangled.cstring)
+
+proc implSysPrivGet*(ctx: Runtime, exception: ptr Value,
+    recv: Value, meta: Value, nameVal: Value): Value =
+  ## `this.#x` read with brand check (same-class instances may
+  ## access each other's privates, like JS).
+  if isEmpty(recv) or isNullOrUndefined(recv):
+    return throwError(ctx,
+      "cannot read private member of null or undefined", exception,
+      "TypeError")
+  if not classChainHas(ctx, recv, meta):
+    return throwError(ctx,
+      "cannot read private member from an object whose class did " &
+      "not declare it", exception, "TypeError")
+  let key = privMangledKey(ctx, meta, nameVal)
+  let found = objectLookupOwn(ctx, recv, key)
+  if found.found:
+    return found.value
+  # Private methods live on the class-chain methods objects under
+  # the same mangled key (brand check already passed above).
+  var curMeta = meta
+  var guard = 0
+  while isClassMeta(ctx, curMeta) and guard < 10000:
+    let methods = getProp(ctx, curMeta, "methods")
+    if isObjectValue(methods):
+      let hit = objectLookupOwn(ctx, methods, key)
+      if hit.found:
+        return hit.value
+    let nxt = objectLookupOwn(ctx, curMeta,
+      internKeyZ(ctx, "base".cstring))
+    if not nxt.found:
+      break
+    curMeta = nxt.value
+    inc guard
+  undefinedValue()
+
+proc implSysPrivSet*(ctx: Runtime, exception: ptr Value,
+    recv: Value, meta: Value, nameVal: Value, v: Value): Value =
+  ## `this.#x = v` with the same brand check; yields the value.
+  if isEmpty(recv) or isNullOrUndefined(recv):
+    return throwError(ctx,
+      "cannot write private member of null or undefined", exception,
+      "TypeError")
+  if not classChainHas(ctx, recv, meta):
+    return throwError(ctx,
+      "cannot write private member from an object whose class did " &
+      "not declare it", exception, "TypeError")
+  let key = privMangledKey(ctx, meta, nameVal)
+  discard objectAddProperty(ctx, recv, key, v)
+  discard objectSetSlotHidden(ctx, recv, key, true)
+  v
+
 proc implsysArrayFrom*(ctx: Runtime, exception: ptr Value, x: Value): Value =
   if isEmpty(x) or isNullOrUndefined(x):
     return newArrayValue(ctx, 0)
@@ -2738,6 +2883,50 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
   result.add(("__sysIsFinite", isFiniteImpl))
   result.add(("__sysParseFloat", parseFloatImpl))
   result.add(("__sysParseInt", parseIntImpl))
+
+  # User-class runtime procs (called by generated code under their
+  # real names; registered per module like the __sys* globals).
+  proc allocClassImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let m = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysAllocClass(ctx, ex, m))
+
+  proc linkClassImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let m = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysLinkClass(ctx, ex, m))
+
+  proc privGetImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let o = valueArg(args, argc, 0)
+    let m = valueArg(args, argc, 1)
+    let k = valueArg(args, argc, 2)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysPrivGet(ctx, ex, o, m, k))
+
+  proc privSetImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let o = valueArg(args, argc, 0)
+    let m = valueArg(args, argc, 1)
+    let k = valueArg(args, argc, 2)
+    let v = valueArg(args, argc, 3)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysPrivSet(ctx, ex, o, m, k, v))
+
+  result.add(("jsAllocClass", allocClassImpl))
+  result.add(("jsLinkClass", linkClassImpl))
+  result.add(("jsPrivGet", privGetImpl))
+  result.add(("jsPrivSet", privSetImpl))
 
   proc uriEncodeProc(component: bool): HostProcImpl =
     result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],

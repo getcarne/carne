@@ -1324,6 +1324,34 @@ proc assignDesugar(target, rhs: Node): Node =
       target[1], target[2], target[3], rhs)
   ast.newTree(nkInfix, ast.newIdent("="), target, rhs)
 
+proc isPrivTarget(n: Node): bool =
+  ## Whether `n` is a private-field read call (`jsPrivGet` shape from
+  ## the `.#x` parse), the target shape of `++`/`--` desugaring.
+  n.kind == nkCall and n.len == 4 and n[0].kind == nkIdent and
+    n[0].ident == "jsPrivGet"
+
+proc incDesugar(p: var Parser, target: Node, op: string,
+    prefix: bool): Node =
+  ## `++`/`--` on a private field: read old value, write +/-1
+  ## through `jsPrivSet`. Postfix completes with the old value via
+  ## a temp tuple. The receiver subtree evaluates twice (in the
+  ## read and the write), a documented deviation like `?.`.
+  let readNode = ast.newTree(nkCall, ast.newIdent("jsPrivGet"),
+    target[1], target[2], target[3])
+  let newVal = ast.newTree(nkInfix,
+    ast.newIdent($op[0]), readNode, ast.newIntLit(1))
+  let writeNode = assignDesugar(target, newVal)
+  if prefix:
+    writeNode
+  else:
+    let tmp = p.freshTmp("old")
+    var tup = ast.newTree(nkTuple)
+    tup.add(ast.newTree(nkInfix, ast.newIdent("="),
+      ast.newIdent(tmp.ident), readNode))
+    tup.add(writeNode)
+    tup.add(ast.newIdent(tmp.ident))
+    tup
+
 proc recordTy(p: var Parser, name: string, ty: JsTy) =
   ## Record a local's static type. Conflicting re-records decay to
   ## `jtUnknown` (sound direction: unknown forces host dispatch).
@@ -2682,12 +2710,15 @@ proc parsePrimary(p: var Parser): Node =
       # the target parsed once); codegen resolves it through the
       # unary guard, which compiles the target address once.
       let target = p.parsePostfix(p.parsePrimary())
-      let okTarget = target.kind in {nkIdent, nkDot, nkBracket}
-      if not okTarget:
-        raise err(t, "'" & t.s & "' needs an assignable target")
-      if target.kind == nkIdent and p.inferTy(target) == jtInt:
-        p.recordTy(target.ident, jtInt)
-      result = ast.newTree(nkPrefix, ast.newIdent(t.s), target)
+      if isPrivTarget(target):
+        result = p.incDesugar(target, t.s, true)
+      else:
+        let okTarget = target.kind in {nkIdent, nkDot, nkBracket}
+        if not okTarget:
+          raise err(t, "'" & t.s & "' needs an assignable target")
+        if target.kind == nkIdent and p.inferTy(target) == jtInt:
+          p.recordTy(target.ident, jtInt)
+        result = ast.newTree(nkPrefix, ast.newIdent(t.s), target)
     else:
       raise err(t, "unexpected operator '" & t.s & "'")
   of tkEof:
@@ -2702,6 +2733,23 @@ var dispatchSeq = 0
   ## Monotonic temp suffix for jsDispatch receiver bindings.
   ## Parsing is single-threaded per run, so a module counter is
   ## hygienic enough (names only need uniqueness within one script).
+
+proc privDispatch(recv, nameLit: Node, args: seq[Node]): Node =
+  ## `recv.#m(args)`: brand-checked read through `jsPrivGet`, then a
+  ## this-bound indirect call (same temp-tuple shape as jsDispatch,
+  ## so the receiver evaluates exactly once).
+  inc dispatchSeq
+  let tmp = "__recv" & $dispatchSeq
+  var tup = ast.newTree(nkTuple)
+  tup.add(ast.newTree(nkInfix, ast.newIdent("="),
+    ast.newIdent(tmp), recv))
+  var call = ast.newTree(nkJsCallInd,
+    ast.newTree(nkCall, ast.newIdent("jsPrivGet"),
+      ast.newIdent(tmp), ast.newEmpty(), nameLit))
+  call.add(ast.newIdent(tmp))
+  for a in args: call.add(a)
+  tup.add(call)
+  tup
 
 proc jsDispatch(recv, key: Node, args: seq[Node],
     ownOnly = false): Node =
@@ -3244,9 +3292,18 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         if pf.kind != tkIdent:
           raise err(pf, "expected private name after '#'")
         if p.atPunct("("):
-          raise err(pf, "private methods are not yet supported in the " &
-            "vancode engine (private fields only; run without --vancode " &
-            "to use JavaScriptCore)")
+          discard p.next()
+          var margs: seq[Node] = @[]
+          if not p.atPunct(")"):
+            while true:
+              margs.add(p.parseExpr())
+              if p.atPunct(","):
+                discard p.next()
+              else: break
+          p.expectPunct(")")
+          result = privDispatch(result, ast.newStringLit(pf.s), margs)
+          dyn = true
+          continue
         result = ast.newTree(nkCall, ast.newIdent("jsPrivGet"),
           result, ast.newEmpty(), ast.newStringLit(pf.s))
         dyn = true
@@ -3447,12 +3504,15 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       # plain-assignment desugar wrongly completed with the new
       # value when used as a value: `queue[idx++]` read slot 1.)
       discard p.next()
-      let okTarget = result.kind in {nkIdent, nkDot, nkBracket}
-      if not okTarget:
-        raise err(t, "'" & t.s & "' needs an assignable target")
-      if result.kind == nkIdent and p.inferTy(result) == jtInt:
-        p.recordTy(result.ident, jtInt)
-      result = ast.newTree(nkPostfix, ast.newIdent(t.s), result)
+      if isPrivTarget(result):
+        result = p.incDesugar(result, t.s, false)
+      else:
+        let okTarget = result.kind in {nkIdent, nkDot, nkBracket}
+        if not okTarget:
+          raise err(t, "'" & t.s & "' needs an assignable target")
+        if result.kind == nkIdent and p.inferTy(result) == jtInt:
+          p.recordTy(result.ident, jtInt)
+        result = ast.newTree(nkPostfix, ast.newIdent(t.s), result)
     else:
       break
 
@@ -4396,9 +4456,10 @@ proc parseClassMethodBody(p: var Parser, params: seq[string]): Node =
   b
 
 proc parseClassMember(p: var Parser): Node =
-  ## One class body member: constructor, (static) method, or (static,
-  ## optional private) field. Accessors, generators, computed names,
-  ## private methods and static blocks are rejected with clear errors.
+  ## One class body member: constructor, (static) method/accessor, or
+  ## (static, optional private) field. Generators, computed names,
+  ## private methods/accessors and static blocks are rejected with
+  ## clear errors. Accessors lower via `nkClassAccessor`.
   var isStatic = false
   if p.peek().kind == tkIdent and p.peek().s == "static":
     let nx = p.peekAt(1)
@@ -4419,37 +4480,63 @@ proc parseClassMember(p: var Parser): Node =
       "engine (run without --vancode to use JavaScriptCore)")
   var isPriv = false
   var nameTok: Tok
-  if nt.kind == tkOp and nt.s == "#":
-    let pt = p.next()
-    if pt.kind != tkIdent:
-      raise err(pt, "expected private member name after '#'")
-    isPriv = true
-    nameTok = pt
-  elif nt.kind == tkIdent:
-    nameTok = nt
-  else:
-    raise err(nt, "expected class member name")
-  if not isPriv and nameTok.s in ["get", "set"] and
-      p.peek().kind == tkIdent and p.peekAt(1).kind == tkPunct and
-      p.peekAt(1).s == "(":
-    raise err(nameTok, "getters/setters are not yet supported in the " &
-      "vancode engine (run without --vancode to use JavaScriptCore)")
+  var accKind = ""
+  if nt.kind == tkIdent and nt.s in ["get", "set"]:
+    # Accessor lookahead: `get x()`, `set "s"(v)`, `get 0()`. A key
+    # token followed by `(` is an accessor; otherwise `get`/`set`
+    # stay plain member names (fields, or methods named get/set).
+    var keyTok: Tok
+    var keyOk = false
+    var privAhead = false
+    if p.peek().kind == tkOp and p.peek().s == "#":
+      privAhead = true
+      keyTok = p.peekAt(1)
+      keyOk = keyTok.kind == tkIdent and
+        p.peekAt(2).kind == tkPunct and p.peekAt(2).s == "("
+    elif p.peek().kind in {tkIdent, tkString, tkInt} or
+        isWordTok(p.peek()):
+      keyTok = p.peek()
+      keyOk = p.peekAt(1).kind == tkPunct and p.peekAt(1).s == "("
+    if keyOk:
+      if privAhead:
+        raise err(nt, "private accessors are not yet supported in " &
+          "the vancode engine (private fields only; run without " &
+          "--vancode to use JavaScriptCore)")
+      discard p.next() # the key token; `(` stays for the method branch
+      accKind = nt.s
+      nameTok = keyTok
+  if accKind.len == 0:
+    if nt.kind == tkOp and nt.s == "#":
+      let pt = p.next()
+      if pt.kind != tkIdent:
+        raise err(pt, "expected private member name after '#'")
+      isPriv = true
+      nameTok = pt
+    elif nt.kind == tkIdent:
+      nameTok = nt
+    else:
+      raise err(nt, "expected class member name")
   if p.peek().kind == tkPunct and p.peek().s == "(":
-    if isPriv:
-      raise err(nameTok, "private methods are not yet supported in the " &
-        "vancode engine (private fields only; run without --vancode to " &
-        "use JavaScriptCore)")
     discard p.next()
     let (formal, names) = p.parseClassMethodParams()
     if not p.atPunct("{"):
       raise err(p.peek(), "expected '{' for class method body")
-    if not isStatic and nameTok.s == "constructor":
-      let body = p.parseClassMethodBody(names)
-      return ast.newTree(nkClassCtor, formal, body)
     let body = p.parseClassMethodBody(names)
+    if accKind.len > 0:
+      if accKind == "get" and names.len != 0:
+        raise err(nameTok, "getter must not have parameters")
+      if accKind == "set" and names.len != 1:
+        raise err(nameTok, "setter must have exactly one parameter")
+      return ast.newTree(nkClassAccessor,
+        ast.newIdent(nameTok.s, nameTok.ln, nameTok.col),
+        ast.newBoolLit(isStatic), ast.newBoolLit(false),
+        ast.newBoolLit(accKind == "get"), formal, body)
+    if not isStatic and nameTok.s == "constructor":
+      return ast.newTree(nkClassCtor, formal, body)
     return ast.newTree(nkClassMethod,
       ast.newIdent(nameTok.s, nameTok.ln, nameTok.col),
-      ast.newBoolLit(isStatic), formal, body)
+      ast.newBoolLit(isStatic), formal, body,
+      ast.newBoolLit(isPriv))
   # field (with optional initializer; `x;` means undefined)
   var initN = ast.newEmpty()
   if p.peek().kind == tkOp and p.peek().s == "=":

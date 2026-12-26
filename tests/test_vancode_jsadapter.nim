@@ -813,3 +813,77 @@ test "vancode js adapter: enumeration getter throws propagate":
     var src = { a: 1, get bad() { throw new RangeError("boom"); }, c: 3 };
     Object.keys(src).join(",");
   """).output == "a,bad,c"
+
+test "vancode js adapter: classes":
+  check runJsVanCode("""
+    class Animal {
+      constructor(name) { this.name = name; }
+      speak() { return this.name + " makes a sound"; }
+      static create(n) { return new Animal(n); }
+    }
+    var a = new Animal("rex");
+    a.speak() + "|" + a.name + "|" + (a instanceof Animal) + "|" +
+      Animal.create("tom").name;
+  """).output == "rex makes a sound|rex|true|tom"
+  check runJsVanCode("""
+    class Animal {
+      constructor(name) { this.name = name; }
+      speak() { return this.name + " makes a sound"; }
+    }
+    class Dog extends Animal {
+      constructor(name, breed) {
+        super(name);
+        this.breed = breed;
+      }
+      speak() { return this.name + " barks"; }
+      parentSpeak() { return super.speak(); }
+    }
+    var d = new Dog("fido", "lab");
+    d.speak() + "|" + d.parentSpeak() + "|" + d.breed + "|" +
+      (d instanceof Dog) + ":" + (d instanceof Animal);
+  """).output == "fido barks|fido makes a sound|lab|true:true"
+  check runJsVanCode("""
+    class Counter {
+      #count = 0;
+      #secret = 42;
+      inc() { this.#count++; return this.#count; }
+      get count() { return this.#count; }
+      reveal(other) { return this.#secret === other.#secret; }
+    }
+    var c1 = new Counter();
+    var c2 = new Counter();
+    c1.inc() + "," + c1.inc() + "," + c1.count + ":" + c1.reveal(c2);
+  """).output == "1,2,2:true"
+  check runJsVanCode("""
+    class Counter {
+      #count = 0;
+      inc() { this.#count++; return this.#count; }
+    }
+    var c1 = new Counter();
+    var incM = c1.inc;
+    var msg = "";
+    try { incM.call({}); } catch (e) { msg = e.name; }
+    msg;
+  """).output == "TypeError"
+  check runJsVanCode("""
+    class Acc {
+      _v = 1;
+      get val() { return this._v; }
+      set val(v) { this._v = v * 2; }
+      static get kind() { return "acc"; }
+      static set kind(v) { this._k = v; }
+    }
+    var acc = new Acc();
+    acc.val = 21;
+    Acc.kind = "z";
+    acc.val + ":" + Acc._k + ":" + Acc.kind;
+  """).output == "42:z:acc"
+  check runJsVanCode("""
+    class Base {
+      constructor() { this.fromBase = "base"; }
+    }
+    class Child extends Base {
+    }
+    var c = new Child();
+    c.fromBase + ":" + (c instanceof Base);
+  """).output == "base:true"

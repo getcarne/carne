@@ -263,6 +263,26 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
     # `new F(args...)`: build the instance on F's prototype object,
     # call F with this=instance, apply the JS return-override rule
     # (object/function returns win). Throws propagate verbatim.
+    # User-class metas take the generated `__new` maker proc instead
+    # (allocation + fields + ctor live there).
+    if argc >= 1 and args != nil and libsystem.isClassMeta(rt, args[0]):
+      let newFn = getProp(rt, args[0], "__new")
+      var argv: seq[Value] = @[]
+      for i in 1 ..< int(argc):
+        argv.add(args[i])
+      discard pushRoot(rt, args[0])
+      discard pushRoot(rt, newFn)
+      let (res, status) = callJsFunction(rt, newFn, argv, emptyValue())
+      discard popRoot(rt)
+      discard popRoot(rt)
+      if status == runUncaughtThrow:
+        outValue[] = res
+        return hostCallThrow
+      if not isRunOkOrSuspended(status):
+        return throwJsError(rt, outValue, "Error",
+          "constructor invocation failed")
+      outValue[] = res
+      return 1
     if argc < 1 or args == nil or not isCell(args[0]) or
         kindOfCell(args[0]) != cellFunction:
       return throwJsError(rt, outValue, "TypeError",
@@ -304,6 +324,11 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
       if not isEmpty(p.promiseCtorObj) and
           bitsOf(args[1]) == bitsOf(p.promiseCtorObj):
         outValue[] = boolValue(jsPromises.isPromiseValue(p, args[0]))
+        return 1
+      if isCell(args[1]) and kindOfCell(args[1]) == cellObject and
+          libsystem.isClassMeta(rt, args[1]):
+        outValue[] = boolValue(libsystem.classChainHas(rt, args[0],
+          args[1]))
         return 1
       if isCell(args[1]) and kindOfCell(args[1]) == cellFunction:
         # Plain constructor: walk the LHS shape-prototype chain for
