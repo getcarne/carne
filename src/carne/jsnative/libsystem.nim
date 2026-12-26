@@ -59,7 +59,9 @@ proc implsysObjKeys*(ctx: Runtime, exception: ptr Value, o: Value): Value =
   arr
 
 proc implsysObjValues*(ctx: Runtime, exception: ptr Value, o: Value): Value =
-  let entries = propertyEntries(ctx, o, true)
+  let entries = propertyEntries(ctx, o, true, exception)
+  if not isEmpty(exception[]):
+    return undefinedValue()
   let arr = newArrayValue(ctx, entries.len)
   discard pushRoot(ctx, arr)
   for entry in entries:
@@ -68,7 +70,9 @@ proc implsysObjValues*(ctx: Runtime, exception: ptr Value, o: Value): Value =
   arr
 
 proc implsysObjEntries*(ctx: Runtime, exception: ptr Value, o: Value): Value =
-  let entries = propertyEntries(ctx, o, true)
+  let entries = propertyEntries(ctx, o, true, exception)
+  if not isEmpty(exception[]):
+    return undefinedValue()
   let arr = newArrayValue(ctx, entries.len)
   discard pushRoot(ctx, arr)
   for entry in entries:
@@ -94,7 +98,7 @@ proc implsysObjAssign*(ctx: Runtime, exception: ptr Value, target: Value, srcs: 
       let src = arrayGet(srcs, i)
       if isEmpty(src) or isNullOrUndefined(src):
         continue
-      for entry in propertyEntries(ctx, src, true):
+      for entry in propertyEntries(ctx, src, true, exception):
         discard pushRoot(ctx, entry[1])
         # [[Set]] semantics: a target accessor setter intercepts.
         let tacc = objectLookupAccessor(ctx, target,
@@ -117,6 +121,11 @@ proc implsysObjAssign*(ctx: Runtime, exception: ptr Value, target: Value, srcs: 
           continue
         setPropValue(ctx, target, entry[0], entry[1])
         discard popRoot(ctx)
+      # Entries collected before a throwing source getter were
+      # already copied above (JS partial-assign order); now surface
+      # the throw instead of processing further sources.
+      if not isEmpty(exception[]):
+        return undefinedValue()
   target
 
 proc implsysObjHasOwn*(ctx: Runtime, exception: ptr Value, o: Value, k: Value): Value =
@@ -716,11 +725,340 @@ proc setDateTs(rt: Runtime, obj: Value, ms: float64) =
   discard objectAddProperty(rt, obj, key, doubleValue(ms))
   discard objectSetSlotHidden(rt, obj, key, true)
 
-proc dateArgMs(args: ptr UncheckedArray[Value], argc: int32): float64 =
-  ## Construction argument -> epoch ms (see subset note above).
+proc dateFloorDiv(a, b: int64): int64 {.inline.} =
+  let q = a div b
+  if (a mod b != 0) and ((a < 0) != (b < 0)): q - 1 else: q
+
+proc dateDaysFromCivil(y0: int64, m0: int64, d0: int64): int64 =
+  ## Days since epoch for a civil date (Hinnant's inverse).
+  var y = y0
+  if m0 <= 2:
+    dec y
+  let era = dateFloorDiv(y, 400)
+  let yoe = y - era * 400
+  let mp = if m0 > 2: m0 - 3 else: m0 + 9
+  let doy = (153 * mp + 2) div 5 + d0 - 1
+  let doe = yoe * 365 + yoe div 4 - yoe div 100 + doy
+  era * 146097 + doe - 719468
+
+proc dateFields(ms: float64):
+    tuple[y, mo, d, wd, hh, mi, ss, msec: int64] =
+  ## UTC calendar fields for an epoch-ms value (valid range only;
+  ## month is 1-based, weekday Sunday=0).
+  let t = int64(trunc(ms))
+  let days = dateFloorDiv(t, 86400000'i64)
+  var rem = t - days * 86400000'i64
+  let hh = rem div 3600000'i64
+  rem -= hh * 3600000'i64
+  let mi = rem div 60000'i64
+  rem -= mi * 60000'i64
+  let ss = rem div 1000'i64
+  let msec = rem - ss * 1000'i64
+  # Civil-from-days (Howard Hinnant's algorithm).
+  let z = days + 719468'i64
+  let era = dateFloorDiv(z, 146097'i64)
+  let doe = z - era * 146097'i64
+  let yoe = (doe - doe div 1460 + doe div 36524 - doe div 146096) div 365
+  var y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe div 4 - yoe div 100)
+  let mp = (5 * doy + 2) div 153
+  let d = doy - (153 * mp + 2) div 5 + 1
+  let m = if mp < 10: mp + 3 else: mp - 9
+  if m <= 2:
+    inc y
+  let wd = ((days mod 7) + 7 + 4) mod 7
+  (y, m, d, wd, hh, mi, ss, msec)
+
+proc dateLocalFields(ms: float64):
+    tuple[y, mo, d, wd, hh, mi, ss, msec: int64] =
+  ## Local calendar fields via std/times conversion (month
+  ## 1-based, weekday Sunday=0 after the Monday-based enum fixup).
+  let t = int64(trunc(ms))
+  let sec = dateFloorDiv(t, 1000'i64)
+  let msecPart = t - sec * 1000'i64
+  let dt = initTime(sec, msecPart * 1_000_000'i64).local
+  (int64(dt.year), int64(int(dt.month)), int64(dt.monthday),
+    int64((int(dt.weekday) + 1) mod 7), int64(dt.hour),
+    int64(dt.minute), int64(dt.second), msecPart)
+
+proc dateFieldsToMs(f: tuple[y, mo, d, wd, hh, mi, ss, msec: int64]): float64 =
+  ## Epoch ms treating the fields as UTC (inverse of dateFields).
+  float64(dateDaysFromCivil(f.y, f.mo, f.d)) * 86400000.0 +
+    float64((f.hh * 3600 + f.mi * 60 + f.ss) * 1000 + f.msec)
+
+proc localOffsetMs(approxUtcMs: float64): float64 =
+  ## Local-ahead-of-UTC offset in ms at the approximate instant.
+  dateFieldsToMs(dateLocalFields(approxUtcMs)) - trunc(approxUtcMs)
+
+proc datePad2(v: int64): string =
+  if v >= 0 and v < 10: "0" & $v else: $v
+
+proc dateYearStr(y: int64): string =
+  ## RFC3339/UTC-string year: zero-padded 4 digits in range,
+  ## signed 6 digits outside (JS expanded-year form).
+  if y >= 0 and y <= 9999:
+    var ys = $y
+    while ys.len < 4:
+      ys = "0" & ys
+    ys
+  elif y > 9999:
+    var ys = $y
+    while ys.len < 6:
+      ys = "0" & ys
+    "+" & ys
+  else:
+    var ys = $(-y)
+    while ys.len < 6:
+      ys = "0" & ys
+    "-" & ys
+
+const dateWdNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+const dateMoNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+proc dateUtcString(ms: float64): string =
+  ## `Thu, 01 Jan 1970 00:00:00 GMT` formatting (UTC fields).
+  if ms != ms:
+    return "Invalid Date"
+  let f = dateFields(ms)
+  dateWdNames[int(f.wd)] & ", " & datePad2(f.d) & " " &
+    dateMoNames[int(f.mo) - 1] & " " & dateYearStr(f.y) & " " &
+    datePad2(f.hh) & ":" & datePad2(f.mi) & ":" & datePad2(f.ss) & " GMT"
+
+proc dateIsLeap(y: int64): bool =
+  (y mod 4 == 0) and ((y mod 100 != 0) or (y mod 400 == 0))
+
+proc dateDaysInMonth(y: int64, m: int64): int64 =
+  case m
+  of 1, 3, 5, 7, 8, 10, 12: 31
+  of 4, 6, 9, 11: 30
+  of 2: (if dateIsLeap(y): 29 else: 28)
+  else: 0
+
+proc dateParse(s0: string): float64 =
+  ## JS `Date.parse` subset: ISO 8601 forms (date-only is UTC,
+  ## date-time without a zone is local) and RFC 1123 GMT strings
+  ## (the `toUTCString` format). Result is epoch ms or NaN.
+  let s = s0.strip()
+  if s.len == 0:
+    return NaN
+  # RFC 1123: "Thu, 01 Jan 1970 00:00:00 GMT"
+  if ',' in s:
+    let parts = s.splitWhitespace()
+    if parts.len >= 5:
+      var yy = 0'i64
+      var okY = true
+      let ytok = parts[3]
+      if ytok.len == 2:
+        var v = 0'i64
+        for c in ytok:
+          if c notin {'0'..'9'}:
+            okY = false
+            break
+          v = v * 10 + int64(ord(c) - ord('0'))
+        yy = if v < 50: v + 2000 else: v + 1900
+      else:
+        var v = 0'i64
+        for c in ytok:
+          if c notin {'0'..'9'}:
+            okY = false
+            break
+          v = v * 10 + int64(ord(c) - ord('0'))
+        yy = v
+      var mo = 0'i64
+      for i, mn in dateMoNames:
+        if parts[2] == mn:
+          mo = int64(i + 1)
+      var dayTok = parts[1]
+      if dayTok.endsWith(","):
+        dayTok = dayTok[0 ..< dayTok.len - 1]
+      var dd = 0'i64
+      var okD = dayTok.len > 0
+      for c in dayTok:
+        if c notin {'0'..'9'}:
+          okD = false
+          break
+        dd = dd * 10 + int64(ord(c) - ord('0'))
+      let tparts = parts[4].split(':')
+      var zoneMs = 0.0
+      var zoneOk = true
+      if parts.len >= 6:
+        let z = parts[5]
+        if z in ["GMT", "UT", "UTC", "Z"]:
+          zoneMs = 0.0
+        elif z.len == 5 and z[0] in {'+', '-'}:
+          var zh = 0'i64
+          var zm2 = 0'i64
+          for c in z[1 .. 2]:
+            if c notin {'0'..'9'}: zoneOk = false
+            zh = zh * 10 + int64(ord(c) - ord('0'))
+          for c in z[3 .. 4]:
+            if c notin {'0'..'9'}: zoneOk = false
+            zm2 = zm2 * 10 + int64(ord(c) - ord('0'))
+          zoneMs = float64(zh * 3600000 + zm2 * 60000)
+          if z[0] == '-': zoneMs = -zoneMs
+        else:
+          zoneOk = false
+      if okY and okD and mo >= 1 and zoneOk and tparts.len == 3:
+        var hh = -1'i64
+        var mi = -1'i64
+        var ss = -1'i64
+        var okT = true
+        block:
+          var vals: array[3, int64]
+          for i in 0 ..< 3:
+            var v = 0'i64
+            if tparts[i].len == 0:
+              okT = false
+              break
+            for c in tparts[i]:
+              if c notin {'0'..'9'}:
+                okT = false
+                break
+              v = v * 10 + int64(ord(c) - ord('0'))
+            vals[i] = v
+          if okT:
+            hh = vals[0]
+            mi = vals[1]
+            ss = vals[2]
+        if okT and dd >= 1 and dd <= dateDaysInMonth(yy, mo) and
+            hh <= 23 and mi <= 59 and ss <= 59:
+          let days = dateDaysFromCivil(yy, mo, dd)
+          return float64(days) * 86400000.0 +
+            float64((hh * 3600 + mi * 60 + ss) * 1000) - zoneMs
+    return NaN
+  # ISO 8601 subset.
+  var i = 0
+  var ysign = 1'i64
+  var yearDigits = 4
+  if i < s.len and s[i] in {'+', '-'}:
+    if s[i] == '-':
+      ysign = -1
+    inc i
+    yearDigits = 6
+  proc readNum(pos: var int, digits: int): int64 =
+    ## Exactly `digits` decimal digits at pos (or -1).
+    if pos + digits > s.len:
+      return -1
+    var v = 0'i64
+    for k in 0 ..< digits:
+      let c = s[pos + k]
+      if c notin {'0'..'9'}:
+        return -1
+      v = v * 10 + int64(ord(c) - ord('0'))
+    pos += digits
+    v
+  let year = readNum(i, yearDigits)
+  if year < 0:
+    return NaN
+  let y = ysign * year
+  var mo = 1'i64
+  var dd = 1'i64
+  var hh = 0'i64
+  var mi = 0'i64
+  var ss = 0'i64
+  var msec = 0'i64
+  var hasTime = false
+  if i < s.len and s[i] == '-':
+    inc i
+    mo = readNum(i, 2)
+    if mo < 0:
+      return NaN
+    if i < s.len and s[i] == '-':
+      inc i
+      dd = readNum(i, 2)
+      if dd < 0:
+        return NaN
+  if i < s.len and s[i] in {'T', 't', ' '}:
+    hasTime = true
+    inc i
+    hh = readNum(i, 2)
+    if hh < 0:
+      return NaN
+    if i < s.len and s[i] == ':':
+      inc i
+      mi = readNum(i, 2)
+      if mi < 0:
+        return NaN
+      if i < s.len and s[i] == ':':
+        inc i
+        ss = readNum(i, 2)
+        if ss < 0:
+          return NaN
+        if i < s.len and s[i] == '.':
+          inc i
+          var frac = ""
+          while i < s.len and s[i] in {'0'..'9'}:
+            frac.add(s[i])
+            inc i
+          if frac.len == 0:
+            return NaN
+          var f3 = frac[0 ..< min(3, frac.len)]
+          while f3.len < 3:
+            f3.add('0')
+          msec = int64(parseInt(f3))
+  var zoneMs = 0.0
+  var hasZone = false
+  var zoneUtc = false
+  if i < s.len:
+    if s[i] in {'Z', 'z'}:
+      hasZone = true
+      zoneUtc = true
+      inc i
+    elif s[i] in {'+', '-'}:
+      let zsign = if s[i] == '-': -1.0 else: 1.0
+      inc i
+      let zh = readNum(i, 2)
+      if zh < 0:
+        return NaN
+      var zm = 0'i64
+      if i < s.len and s[i] == ':':
+        inc i
+        zm = readNum(i, 2)
+        if zm < 0:
+          return NaN
+      elif i + 1 < s.len:
+        zm = readNum(i, 2)
+        if zm < 0:
+          return NaN
+      if zh > 23 or zm > 59:
+        return NaN
+      hasZone = true
+      zoneMs = zsign * float64(zh * 3600000 + zm * 60000)
+  if i != s.len:
+    return NaN
+  if mo < 1 or mo > 12 or dd < 1 or dd > dateDaysInMonth(y, mo) or
+      mi > 59 or ss > 59:
+    return NaN
+  var dayAdj = 0'i64
+  if hh == 24:
+    if mi != 0 or ss != 0 or msec != 0:
+      return NaN
+    hh = 0
+    dayAdj = 1
+  elif hh > 23:
+    return NaN
+  let days = dateDaysFromCivil(y, mo, dd) + dayAdj
+  let fieldMs = float64(days) * 86400000.0 +
+    float64((hh * 3600 + mi * 60 + ss) * 1000 + msec)
+  if fieldMs != fieldMs or fieldMs > 8640000000000000.0 or
+      fieldMs < -8640000000000000.0:
+    return NaN
+  if not hasTime:
+    fieldMs
+  elif hasZone:
+    if zoneUtc: fieldMs else: fieldMs - zoneMs
+  else:
+    fieldMs - localOffsetMs(fieldMs - localOffsetMs(fieldMs))
+
+proc dateArgMs(rt: Runtime, args: ptr UncheckedArray[Value], argc: int32): float64 =
+  ## Construction argument -> epoch ms: no arg = now, number =
+  ## truncated/clipped ms, string = Date.parse subset, else NaN.
   if argc < 1 or args == nil:
     return epochMsNowF()
   let v = args[0]
+  if isStringCellValue(v):
+    return dateParse(asString(rt, v))
   if not isNumber(v):
     return NaN
   let d = toNumberValue(v)
@@ -731,50 +1069,6 @@ proc dateArgMs(args: ptr UncheckedArray[Value], argc: int32): float64 =
   elif t < -8640000000000000.0: -8640000000000000.0
   else: t
 
-proc dateUtcString(ms: float64): string =
-  ## `Thu, 01 Jan 1970 00:00:00 GMT` formatting (UTC fields).
-  if ms != ms:
-    return "Invalid Date"
-  let t = int64(trunc(ms))
-  proc floorDiv(a, b: int64): int64 {.inline.} =
-    let q = a div b
-    if (a mod b != 0) and ((a < 0) != (b < 0)): q - 1 else: q
-  let days = floorDiv(t, 86400000'i64)
-  var rem = t - days * 86400000'i64
-  let hh = rem div 3600000'i64
-  rem -= hh * 3600000'i64
-  let mm = rem div 60000'i64
-  rem -= mm * 60000'i64
-  let ss = rem div 1000'i64
-  # Civil-from-days (Howard Hinnant's algorithm).
-  let z = days + 719468'i64
-  let era = floorDiv(z, 146097'i64)
-  let doe = z - era * 146097'i64
-  let yoe = (doe - doe div 1460 + doe div 36524 - doe div 146096) div 365
-  var y = yoe + era * 400
-  let doy = doe - (365 * yoe + yoe div 4 - yoe div 100)
-  let mp = (5 * doy + 2) div 153
-  let d = doy - (153 * mp + 2) div 5 + 1
-  let m = if mp < 10: mp + 3 else: mp - 9
-  if m <= 2:
-    inc y
-  const wdNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-  const moNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-  let wd = int(((days mod 7) + 7 + 4) mod 7)
-  proc pad2(v: int64): string =
-    if v < 10: "0" & $v else: $v
-  let yearStr =
-    if y >= 0 and y <= 9999:
-      var ys = $y
-      while ys.len < 4:
-        ys = "0" & ys
-      ys
-    else:
-      $y
-  wdNames[wd] & ", " & pad2(d) & " " & moNames[int(m) - 1] & " " &
-    yearStr & " " & pad2(hh) & ":" & pad2(mm) & ":" & pad2(ss) & " GMT"
-
 proc dateCall(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
@@ -782,7 +1076,7 @@ proc dateCall(ctx: pointer, rt: Runtime, thisValue: Value,
   ## `__jsNew` the `this` instance carries Date.prototype as its
   ## shape prototype; stamp it and return it. A plain call
   ## returns the current date string (JS semantics).
-  let ms = dateArgMs(args, argc)
+  let ms = dateArgMs(rt, args, argc)
   let p = if ctx != nil: cast[ProcessState](ctx) else: nil
   var isNew = false
   if p != nil and isObjectValue(thisValue) and not isEmpty(p.dateProto):
@@ -838,6 +1132,130 @@ proc dateToStringCell(ctx: pointer, rt: Runtime, thisValue: Value,
   # reuses the UTC format (the only format guest code here needs).
   dateMethodResult(rt, thisValue, outValue, true)
 
+proc dateParseCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Date.parse(string)` static.
+  let v = if argc > 0 and args != nil: args[0] else: undefinedValue()
+  let s = asString(rt, jsToStringValue(rt, v))
+  outValue[] = doubleValue(dateParse(s))
+  hostCallHandled
+
+proc dateUtcCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Date.UTC(year, month[, day[, hh[, mi[, ss[, ms]]]]])` static:
+  ## fields are truncated, overflow rolls over (JS MakeDay rules),
+  ## years 0..99 map to 1900+year. NaN for missing/invalid inputs.
+  if argc < 1 or args == nil:
+    outValue[] = doubleValue(NaN)
+    return hostCallHandled
+  var nums: array[7, float64]
+  for i in 0 ..< 7:
+    nums[i] = if i < int(argc): toNumberValue(args[i]) else: NaN
+  if nums[0] != nums[0] or nums[0] == Inf or nums[0] == -Inf:
+    outValue[] = doubleValue(NaN)
+    return hostCallHandled
+  var y = trunc(nums[0])
+  if y >= 0 and y <= 99:
+    y += 1900.0
+  if abs(y) > 276000.0:
+    outValue[] = doubleValue(NaN)
+    return hostCallHandled
+  let moIn = if argc > 1: trunc(nums[1]) else: 0.0
+  let dIn = if argc > 2: trunc(nums[2]) else: 1.0
+  let hIn = if argc > 3: trunc(nums[3]) else: 0.0
+  let miIn = if argc > 4: trunc(nums[4]) else: 0.0
+  let sIn = if argc > 5: trunc(nums[5]) else: 0.0
+  let msIn = if argc > 6: trunc(nums[6]) else: 0.0
+  if moIn != moIn or dIn != dIn or hIn != hIn or miIn != miIn or
+      sIn != sIn or msIn != msIn:
+    outValue[] = doubleValue(NaN)
+    return hostCallHandled
+  let totalMonths = int64(y) * 12 + int64(moIn)
+  let ny = dateFloorDiv(totalMonths, 12)
+  let nm = totalMonths - ny * 12 + 1
+  let days = dateDaysFromCivil(ny, nm, 1) + int64(dIn) - 1
+  let result = float64(days) * 86400000.0 +
+    (hIn * 3600.0 + miIn * 60.0 + sIn) * 1000.0 + msIn
+  outValue[] = doubleValue(
+    if result != result or result > 8640000000000000.0 or
+        result < -8640000000000000.0: NaN
+    else: result)
+  hostCallHandled
+
+proc dateGetterCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Kind-encoded prototype getter (ctx = int kind): UTC getters
+  ## 1..8, local getters 9..16, getTimezoneOffset 17, toISOString
+  ## 18, toDateString 19. Invalid dates read NaN (toISOString
+  ## throws RangeError instead).
+  let (found, ms) = dateTsOf(rt, thisValue)
+  if not found:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "this is not a Date object")
+    return hostCallThrow
+  let kind = cast[int](ctx)
+  if ms != ms:
+    if kind == 18:
+      outValue[] = makeJsErrorValue(rt, "RangeError",
+        "Invalid time value")
+      return hostCallThrow
+    outValue[] = if kind == 19:
+      hostStringValue(rt, "Invalid Date")
+    else:
+      doubleValue(NaN)
+    return hostCallHandled
+  if kind >= 1 and kind <= 8:
+    let f = dateFields(ms)
+    let val = case kind
+      of 1: f.y
+      of 2: f.mo - 1
+      of 3: f.d
+      of 4: f.wd
+      of 5: f.hh
+      of 6: f.mi
+      of 7: f.ss
+      else: f.msec
+    outValue[] = doubleValue(float64(val))
+    return hostCallHandled
+  if kind >= 9 and kind <= 16:
+    let f = dateLocalFields(ms)
+    let val = case kind
+      of 9: f.y
+      of 10: f.mo - 1
+      of 11: f.d
+      of 12: f.wd
+      of 13: f.hh
+      of 14: f.mi
+      of 15: f.ss
+      else: f.msec
+    outValue[] = doubleValue(float64(val))
+    return hostCallHandled
+  case kind
+  of 17:
+    let localAsUtc = dateFieldsToMs(dateLocalFields(ms))
+    outValue[] = doubleValue((trunc(ms) - localAsUtc) / 60000.0)
+  of 18:
+    let f = dateFields(ms)
+    let msecStr = $f.msec
+    let msecPad = if msecStr.len >= 3: msecStr
+      elif msecStr.len == 2: "0" & msecStr
+      else: "00" & msecStr
+    outValue[] = hostStringValue(rt,
+      dateYearStr(f.y) & "-" & datePad2(f.mo) & "-" & datePad2(f.d) &
+      "T" & datePad2(f.hh) & ":" & datePad2(f.mi) & ":" &
+      datePad2(f.ss) & "." & msecPad & "Z")
+  of 19:
+    let f = dateLocalFields(ms)
+    outValue[] = hostStringValue(rt,
+      dateWdNames[int(f.wd)] & " " & dateMoNames[int(f.mo) - 1] &
+      " " & datePad2(f.d) & " " & dateYearStr(f.y))
+  else:
+    outValue[] = undefinedValue()
+  hostCallHandled
+
 proc buildDateSingleton*(p: ProcessState, rt: Runtime): Value =
   ## Build (once per run) and cache the `Date` constructor cell:
   ## a host function cell whose fnPrototype carries the method
@@ -864,6 +1282,31 @@ proc buildDateSingleton*(p: ProcessState, rt: Runtime): Value =
         setProp(rt, proto, mname, cell)
         fnPropSet(p, rt, cell, "name", newStringValueZ(rt, mname.cstring))
         fnPropSet(p, rt, cell, "length", int32Value(0))
+  if isObjectValue(proto):
+    for (mname, kind) in [
+        ("getUTCFullYear", 1), ("getUTCMonth", 2), ("getUTCDate", 3),
+        ("getUTCDay", 4), ("getUTCHours", 5), ("getUTCMinutes", 6),
+        ("getUTCSeconds", 7), ("getUTCMilliseconds", 8),
+        ("getFullYear", 9), ("getMonth", 10), ("getDate", 11),
+        ("getDay", 12), ("getHours", 13), ("getMinutes", 14),
+        ("getSeconds", 15), ("getMilliseconds", 16),
+        ("getTimezoneOffset", 17), ("toISOString", 18),
+        ("toDateString", 19)]:
+      let cell = newHostFunctionValue(rt, cast[pointer](kind),
+        cast[pointer](dateGetterCell))
+      if not isEmpty(cell):
+        setProp(rt, proto, mname, cell)
+        fnPropSet(p, rt, cell, "name", newStringValueZ(rt, mname.cstring))
+        fnPropSet(p, rt, cell, "length", int32Value(0))
+  for (sname, scell, slen) in [
+      ("parse", dateParseCell, 1'i32),
+      ("UTC", dateUtcCell, 7'i32)]:
+    let cell = newHostFunctionValue(rt, cast[pointer](p),
+      cast[pointer](scell))
+    if not isEmpty(cell):
+      fnPropSet(p, rt, ctor, sname, cell)
+      fnPropSet(p, rt, cell, "name", newStringValueZ(rt, sname.cstring))
+      fnPropSet(p, rt, cell, "length", int32Value(slen))
   let nowCell = newHostFunctionValue(rt, cast[pointer](p),
     cast[pointer](dateNowCell))
   if not isEmpty(nowCell):
@@ -3468,7 +3911,12 @@ proc objRestImpl(p: ProcessState, rt: Runtime,
         excluded.add(jsDisplayString(rt, k))
   let obj = newObjectValue(rt)
   discard pushRoot(rt, obj)
-  for entry in propertyEntries(rt, src, true):
+  var thrownEx = emptyValue()
+  for entry in propertyEntries(rt, src, true, addr thrownEx):
+    if not isEmpty(thrownEx):
+      discard popRoot(rt)
+      outValue[] = thrownEx
+      return hostCallThrow
     if entry[0] notin excluded:
       discard pushRoot(rt, entry[1])
       setPropValue(rt, obj, entry[0], entry[1])
@@ -3492,7 +3940,11 @@ proc objSpreadImpl(p: ProcessState, rt: Runtime,
   if isEmpty(src) or isNullOrUndefined(src):
     outValue[] = acc
     return 1
-  for entry in propertyEntries(rt, src, true):
+  var thrownEx = emptyValue()
+  for entry in propertyEntries(rt, src, true, addr thrownEx):
+    if not isEmpty(thrownEx):
+      outValue[] = thrownEx
+      return hostCallThrow
     discard pushRoot(rt, entry[1])
     setPropValue(rt, acc, entry[0], entry[1])
     discard popRoot(rt)

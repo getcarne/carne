@@ -762,3 +762,54 @@ test "vancode js adapter: defineProperty on functions and attributes":
     catch (e) { msg = e.name; }
     msg + ":" + Object.isExtensible(o);
   """).output == "TypeError:false"
+
+test "vancode js adapter: Date parsing and getters":
+  check runJsVanCode("new Date(\"1970-01-02\").getTime();").output == "86400000"
+  check runJsVanCode("new Date(\"1970-01-01T00:00:00.500Z\").getTime();").output == "500"
+  check runJsVanCode("new Date(\"1970-01-01T01:00:00+01:00\").getTime();").output == "0"
+  check runJsVanCode("new Date(\"2024-02-29\").toUTCString();").output ==
+    "Thu, 29 Feb 2024 00:00:00 GMT"
+  check runJsVanCode("new Date(\"2023-02-29\").toUTCString();").output ==
+    "Invalid Date"
+  check runJsVanCode("new Date(\"Thu, 01 Jan 1970 00:00:00 GMT\").getTime();").output == "0"
+  check runJsVanCode("Date.parse(\"2024-01-15T12:30:45.250Z\");").output ==
+    "1705321845250"
+  check runJsVanCode("new Date(Date.UTC(2024, 0, 15, 12, 30, 45, 250)).toISOString();").output ==
+    "2024-01-15T12:30:45.250Z"
+  check runJsVanCode("new Date(Date.UTC(99, 0, 1)).getUTCFullYear();").output == "1999"
+  check runJsVanCode("""
+    var d = new Date(1700000000000);
+    [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay(),
+     d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(),
+     d.getUTCMilliseconds()].join(",");
+  """).output == "2023,10,14,2,22,13,20,0"
+  check runJsVanCode("new Date(0).toISOString();").output ==
+    "1970-01-01T00:00:00.000Z"
+  check runJsVanCode("""
+    var msg = "";
+    try { new Date("x").toISOString(); } catch (e) { msg = e.name; }
+    msg + ":" + new Date("x").getTime();
+  """).output == "RangeError:NaN"
+  check runJsVanCode("""
+    var s = new Date(1700000000123).toISOString();
+    new Date(s).getTime();
+  """).output == "1700000000123"
+
+test "vancode js adapter: enumeration getter throws propagate":
+  check runJsVanCode("""
+    var src = { a: 1, get bad() { throw new RangeError("boom"); }, c: 3 };
+    var out = "";
+    try { Object.values(src); } catch (e) { out = e.name + ":" + e.message; }
+    out;
+  """).output == "RangeError:boom"
+  check runJsVanCode("""
+    var src = { a: 1, get bad() { throw new RangeError("boom"); }, c: 3 };
+    var dst = {};
+    var out = "";
+    try { Object.assign(dst, src); } catch (e) { out = e.name; }
+    out + ":" + dst.a + ":" + dst.c;
+  """).output == "RangeError:1:undefined"
+  check runJsVanCode("""
+    var src = { a: 1, get bad() { throw new RangeError("boom"); }, c: 3 };
+    Object.keys(src).join(",");
+  """).output == "a,bad,c"

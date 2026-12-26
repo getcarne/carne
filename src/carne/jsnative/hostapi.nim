@@ -885,15 +885,18 @@ proc keyString*(rt: Runtime, key: KeyId): string =
     result[i] = keyByteAt(rt, key, i)
 
 proc ownObjectEntries*(rt: Runtime, obj: Value,
-    invokeAccessors: bool = false): seq[(string, Value)] =
+    invokeAccessors: bool = false,
+    throwOut: ptr Value = nil): seq[(string, Value)] =
   ## Own enumerable property pairs in shape order. Hidden slots
   ## (shape kind bit 1, the JS non-enumerable attribute) are
   ## skipped. Accessor slots: with `invokeAccessors` the getter runs
-  ## (values/entries/assign/spread/JSON semantics; a throwing or
-  ## unrunnable getter yields undefined here, a documented
-  ## deviation: enumeration helpers have no throw channel), without
-  ## it the raw descriptor cell rides along as a placeholder that
-  ## key-only callers must not read as a value.
+  ## (values/entries/assign/spread/JSON semantics), without it the
+  ## raw descriptor cell rides along as a placeholder that key-only
+  ## callers must not read as a value. A throwing getter writes the
+  ## thrown value to `throwOut` (when given) and stops enumeration
+  ## at the entries collected so far; without `throwOut` it yields
+  ## undefined for that slot (JSON path deviation: its converter
+  ## has no throw channel for the thrown value itself).
   result = @[]
   if not (isCell(obj) and kindOfCell(obj) == cellObject):
     return
@@ -910,6 +913,9 @@ proc ownObjectEntries*(rt: Runtime, obj: Value,
       if desc.code == 2 and not isUndefined(desc.get) and
           not isEmpty(desc.get):
         let (res, st) = callFunction(rt, desc.get, @[], obj)
+        if st == runUncaughtThrow and throwOut != nil:
+          throwOut[] = res
+          return result
         v = if isRunOk(st): res else: undefinedValue()
       else:
         v = undefinedValue()
@@ -918,13 +924,14 @@ proc ownObjectEntries*(rt: Runtime, obj: Value,
     result.add((keyString(rt, shapeKeyAt(rt, shapeId, i)), v))
 
 proc propertyEntries*(rt: Runtime, src: Value,
-    invokeAccessors: bool = false): seq[(string, Value)] =
+    invokeAccessors: bool = false,
+    throwOut: ptr Value = nil): seq[(string, Value)] =
   result = @[]
   if not isCell(src):
     return
   case kindOfCell(src)
   of cellObject:
-    result = ownObjectEntries(rt, src, invokeAccessors)
+    result = ownObjectEntries(rt, src, invokeAccessors, throwOut)
   of cellArray:
     for i in 0 ..< arrayLength(src):
       let v = arrayGet(src, i)
