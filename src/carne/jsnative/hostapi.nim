@@ -221,6 +221,10 @@ type
       ## array cells have no property storage, so props like a
       ## match array's `index`/`input` live here.
     arrPropsReady*: bool
+    arrAccessors*: Table[string, tuple[get: Value, set: Value]]
+      ## Array-cell accessor side table (key: array bits + name),
+      ## mirroring `fnAccessors` for function cells.
+    arrAccessorsReady*: bool
 
   ClosureBox* = ref object
     ## Rooted box keeping a host-proc closure alive behind a raw
@@ -1270,6 +1274,58 @@ proc arrPropSet*(p: ProcessState, rt: Runtime, arr: Value, key: string,
   p.arrProps[$bitsOf(arr) & "\0" & key] = v
   if rt != nil and not isEmpty(v):
     rootAsyncValue(p, rt, v)
+
+proc arrPropClear*(p: ProcessState, arr: Value, key: string): bool =
+  ## Remove an array-cell expando (accessor conversion).
+  if p == nil or not p.arrPropsReady:
+    return false
+  let k = $bitsOf(arr) & "\0" & key
+  if p.arrProps.hasKey(k):
+    p.arrProps.del(k)
+    true
+  else:
+    false
+
+proc ensureArrAccessors(p: ProcessState) =
+  if not p.arrAccessorsReady:
+    p.arrAccessors = initTable[string, tuple[get: Value, set: Value]]()
+    p.arrAccessorsReady = true
+
+proc arrAccessorGet*(p: ProcessState, arr: Value,
+    key: string): tuple[found: bool, get: Value, set: Value] =
+  ## Array-cell accessor descriptor read.
+  if p == nil or not p.arrAccessorsReady:
+    return (false, emptyValue(), emptyValue())
+  let k = $bitsOf(arr) & "\0" & key
+  if p.arrAccessors.hasKey(k):
+    let d = p.arrAccessors[k]
+    (true, d.get, d.set)
+  else:
+    (false, emptyValue(), emptyValue())
+
+proc arrAccessorSet*(p: ProcessState, rt: Runtime, arr: Value, key: string,
+    getter: Value, setter: Value) =
+  ## Array-cell accessor write; sides rooted for the run.
+  if p == nil:
+    return
+  ensureArrAccessors(p)
+  p.arrAccessors[$bitsOf(arr) & "\0" & key] = (getter, setter)
+  if rt != nil:
+    if not isEmpty(getter):
+      rootAsyncValue(p, rt, getter)
+    if not isEmpty(setter):
+      rootAsyncValue(p, rt, setter)
+
+proc arrAccessorClear*(p: ProcessState, arr: Value, key: string): bool =
+  ## Remove an array-cell accessor (data conversion).
+  if p == nil or not p.arrAccessorsReady:
+    return false
+  let k = $bitsOf(arr) & "\0" & key
+  if p.arrAccessors.hasKey(k):
+    p.arrAccessors.del(k)
+    true
+  else:
+    false
 
 proc throwError*(rt: Runtime, outValue: ptr Value, msg: string,
     name = "Error"): cint =

@@ -90,8 +90,12 @@ proc implsysObjEntries*(ctx: Runtime, exception: ptr Value, o: Value): Value =
   discard popRoot(ctx)
   arr
 
-proc implsysObjAssign*(ctx: Runtime, exception: ptr Value, target: Value, srcs: Value): Value =
-  if not isObjectValue(target):
+proc implsysObjAssign*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, target: Value, srcs: Value): Value =
+  ## Object.assign with [[Set]] semantics: object targets ride the
+  ## core accessor slots, array targets the element/expando side
+  ## tables (accessor setters intercept there too).
+  if not isObjectValue(target) and not isArrayValue(target):
     return throwError(ctx,
       "Object.assign target must be an object", exception,
       "TypeError")
@@ -102,6 +106,30 @@ proc implsysObjAssign*(ctx: Runtime, exception: ptr Value, target: Value, srcs: 
         continue
       for entry in propertyEntries(ctx, src, true, exception):
         discard pushRoot(ctx, entry[1])
+        if isArrayValue(target):
+          if p != nil:
+            let aacc = arrAccessorGet(p, target, entry[0])
+            if aacc.found:
+              if isUndefined(aacc.set) or isEmpty(aacc.set):
+                discard popRoot(ctx)
+                continue
+              let (res, st) = callFunction(ctx, aacc.set, [entry[1]],
+                target)
+              discard popRoot(ctx)
+              if st == runUncaughtThrow:
+                let e = new(HostThrow)
+                e.value = res
+                raise e
+              continue
+          let aidx = parseIndexKey(entry[0])
+          if aidx >= 0:
+            if aidx >= arrayLength(target):
+              arraySetLength(target, aidx + 1)
+            arraySet(target, aidx, entry[1])
+          elif p != nil:
+            arrPropSet(p, ctx, target, entry[0], entry[1])
+          discard popRoot(ctx)
+          continue
         # [[Set]] semantics: a target accessor setter intercepts.
         let tacc = objectLookupAccessor(ctx, target,
           internKeyZ(ctx, entry[0].cstring))
@@ -130,7 +158,8 @@ proc implsysObjAssign*(ctx: Runtime, exception: ptr Value, target: Value, srcs: 
         return undefinedValue()
   target
 
-proc implsysObjHasOwn*(ctx: Runtime, exception: ptr Value, o: Value, k: Value): Value =
+proc implsysObjHasOwn*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, o: Value, k: Value): Value =
   let key = jsDisplayString(ctx, k)
   if isObjectValue(o):
     let kk = internKeyZ(ctx, key.cstring)
@@ -144,6 +173,13 @@ proc implsysObjHasOwn*(ctx: Runtime, exception: ptr Value, o: Value, k: Value): 
   if isArrayValue(o):
     if key == "length":
       return boolValue(true)
+    if p != nil:
+      let aacc = arrAccessorGet(p, o, key)
+      if aacc.found:
+        return boolValue(true)
+      let (foundExp, _) = arrPropGet(p, o, key)
+      if foundExp:
+        return boolValue(true)
     let idx = parseIndexKey(key)
     var ok = idx >= 0 and idx < arrayLength(o)
     if ok:
@@ -238,22 +274,26 @@ proc descHasField(ctx: Runtime, d: Value, name: string): bool =
 proc implSysObjDefineProperty*(p: ProcessState, ctx: Runtime,
     exception: ptr Value, o: Value, k: Value, d: Value): Value =
   ## Object.defineProperty: accessor and data descriptors over the
-  ## core accessor slots (objects) or the function-cell side table
-  ## (functions, `p` required there). Attributes ride the shape
-  ## kind bits (hidden/non-writable/non-configurable) and are
-  ## enforced: non-writable data writes drop, non-configurable
+  ## core accessor slots (objects) or the function/array-cell side
+  ## tables (functions and arrays, `p` required there). Attributes
+  ## ride the shape kind bits
+  ## (hidden/non-writable/non-configurable) and are enforced on
+  ## objects: non-writable data writes drop, non-configurable
   ## redefinitions throw, sealed objects reject new properties.
   ## Deviations (documented): descriptor fields inherited from the
-  ## descriptor's prototype are not seen, function-cell targets
-  ## ignore enumerable/writable/configurable (function props have
-  ## no enumeration support in this engine), and non-configurable
-  ## rules use SameValue bit equality for values/get/set.
+  ## descriptor's prototype are not seen, function/array-cell
+  ## targets ignore enumerable/writable/configurable (cell props
+  ## have no attribute storage in this engine; array `length`
+  ## always reports writable and stays settable), and
+  ## non-configurable rules use SameValue bit equality for
+  ## values/get/set.
   let isFnTarget = isCell(o) and kindOfCell(o) == cellFunction
-  if not isObjectValue(o) and not isFnTarget:
+  let isArrTarget = isArrayValue(o)
+  if not isObjectValue(o) and not isFnTarget and not isArrTarget:
     return throwError(ctx,
       "Object.defineProperty called on non-object", exception,
       "TypeError")
-  if isFnTarget and p == nil:
+  if (isFnTarget or isArrTarget) and p == nil:
     return throwError(ctx,
       "Object.defineProperty called on non-object", exception,
       "TypeError")
@@ -303,6 +343,77 @@ proc implSysObjDefineProperty*(p: ProcessState, ctx: Runtime,
         fnPropSet(p, ctx, o, key, getProp(ctx, d, "value"))
       elif not existedFn:
         fnPropSet(p, ctx, o, key, undefinedValue())
+    return o
+  if isArrTarget:
+    if key == "length":
+      if hasGet or hasSet:
+        return throwError(ctx, "Cannot redefine property: length",
+          exception, "TypeError")
+      if hasValue:
+        let num = jsToNumberValue(getProp(ctx, d, "value"))
+        if num != num or num < 0.0 or num > 4294967295.0 or
+            num != trunc(num):
+          return throwError(ctx, "Invalid array length", exception,
+            "RangeError")
+        arraySetLength(o, int(num))
+      return o
+    let aidx = parseIndexKey(key)
+    let accBefore = arrAccessorGet(p, o, key)
+    var wasAcc = accBefore.found
+    let elemExisted = aidx >= 0 and aidx < arrayLength(o) and
+      not isEmpty(arrayGet(o, aidx)) and
+      not isDeleted(arrayGet(o, aidx))
+    let expBefore = if aidx < 0: arrPropGet(p, o, key).found else: false
+    let existedArr = wasAcc or elemExisted or expBefore
+    if hasGet or hasSet:
+      var getter = if hasGet: getProp(ctx, d, "get")
+        else: undefinedValue()
+      var setter = if hasSet: getProp(ctx, d, "set")
+        else: undefinedValue()
+      if hasGet and not isUndefined(getter) and
+          not (isCell(getter) and kindOfCell(getter) == cellFunction):
+        return throwError(ctx, "Getter must be a function", exception,
+          "TypeError")
+      if hasSet and not isUndefined(setter) and
+          not (isCell(setter) and kindOfCell(setter) == cellFunction):
+        return throwError(ctx, "Setter must be a function", exception,
+          "TypeError")
+      if wasAcc:
+        if not hasGet:
+          getter = accBefore.get
+        if not hasSet:
+          setter = accBefore.set
+      arrAccessorSet(p, ctx, o, key, getter, setter)
+      if aidx >= 0:
+        discard arrPropClear(p, o, key)
+        if aidx >= arrayLength(o):
+          arraySetLength(o, aidx + 1)
+        # The element slot becomes a hole behind the accessor, so
+        # enumeration/descriptor element reads stay consistent.
+        arraySet(o, aidx, emptyValue())
+      else:
+        discard arrPropClear(p, o, key)
+      return o
+    if (hasValue or hasWritable) and wasAcc:
+      discard arrAccessorClear(p, o, key)
+      wasAcc = false
+    if aidx >= 0:
+      if hasValue:
+        if aidx >= arrayLength(o):
+          arraySetLength(o, aidx + 1)
+        arraySet(o, aidx, getProp(ctx, d, "value"))
+      elif not existedArr:
+        if aidx >= arrayLength(o):
+          arraySetLength(o, aidx + 1)
+        arraySet(o, aidx, undefinedValue())
+      elif not wasAcc and accBefore.found:
+        # Accessor converted to data without a value: undefined.
+        arraySet(o, aidx, undefinedValue())
+    else:
+      if hasValue:
+        arrPropSet(p, ctx, o, key, getProp(ctx, d, "value"))
+      elif not existedArr:
+        arrPropSet(p, ctx, o, key, undefinedValue())
     return o
   let ownBefore = objectAccessorOwn(ctx, o, kk)
   let existed = ownBefore.code != 0
@@ -407,7 +518,7 @@ proc implSysObjGetOwnPropertyDescriptor*(p: ProcessState, ctx: Runtime,
     exception: ptr Value, o: Value, k: Value): Value =
   ## Object.getOwnPropertyDescriptor: a fresh descriptor object for
   ## own properties (accessor or data), undefined when absent.
-  ## Attributes read from the shape kind bits (function-cell
+  ## Attributes read from the shape kind bits (function/array-cell
   ## targets report the documented defaults instead).
   if isCell(o) and kindOfCell(o) == cellFunction and p != nil:
     let fkey = jsDisplayString(ctx, k)
@@ -428,6 +539,55 @@ proc implSysObjGetOwnPropertyDescriptor*(p: ProcessState, ctx: Runtime,
     setProp(ctx, desc, "configurable", boolValue(false))
     discard popRoot(ctx)
     return desc
+  if isArrayValue(o):
+    # Array-cell attributes are not tracked (see defineProperty):
+    # data props report the literal/assignment defaults, accessor
+    # props the defineProperty defaults (mirroring the function
+    # branch), length its fixed attributes.
+    let akey = jsDisplayString(ctx, k)
+    let desc = newObjectValue(ctx)
+    discard pushRoot(ctx, desc)
+    if akey == "length":
+      setProp(ctx, desc, "value",
+        int32Value(int32(arrayLength(o))))
+      setProp(ctx, desc, "writable", boolValue(true))
+      setProp(ctx, desc, "enumerable", boolValue(false))
+      setProp(ctx, desc, "configurable", boolValue(false))
+      discard popRoot(ctx)
+      return desc
+    if p != nil:
+      let acc = arrAccessorGet(p, o, akey)
+      if acc.found:
+        setProp(ctx, desc, "get", acc.get)
+        setProp(ctx, desc, "set", acc.set)
+        setProp(ctx, desc, "enumerable", boolValue(false))
+        setProp(ctx, desc, "configurable", boolValue(false))
+        discard popRoot(ctx)
+        return desc
+    let aidx = parseIndexKey(akey)
+    if aidx >= 0:
+      if aidx < arrayLength(o):
+        let v = arrayGet(o, aidx)
+        if not isEmpty(v) and not isDeleted(v):
+          setProp(ctx, desc, "value", v)
+          setProp(ctx, desc, "writable", boolValue(true))
+          setProp(ctx, desc, "enumerable", boolValue(true))
+          setProp(ctx, desc, "configurable", boolValue(true))
+          discard popRoot(ctx)
+          return desc
+      discard popRoot(ctx)
+      return undefinedValue()
+    if p != nil:
+      let (foundExp, expVal) = arrPropGet(p, o, akey)
+      if foundExp:
+        setProp(ctx, desc, "value", expVal)
+        setProp(ctx, desc, "writable", boolValue(true))
+        setProp(ctx, desc, "enumerable", boolValue(true))
+        setProp(ctx, desc, "configurable", boolValue(true))
+        discard popRoot(ctx)
+        return desc
+    discard popRoot(ctx)
+    return undefinedValue()
   if not isObjectValue(o):
     if isEmpty(o) or isNullOrUndefined(o):
       return throwError(ctx,
@@ -1825,11 +1985,11 @@ bridge.init proc(module: bridge.Module) =
 
     module.registerFn sysObjAssign(target: Value, srcs: Value):
       ## Object.assign(target, ...sources) -> target (sources array)
-      implsysObjAssign(ctx, exception, target, srcs)
+      implsysObjAssign(module.ctx.process, ctx, exception, target, srcs)
 
     module.registerFn sysObjHasOwn(o: Value, k: Value):
       ## Object.hasOwn(obj, key) -> boolean
-      implsysObjHasOwn(ctx, exception, o, k)
+      implsysObjHasOwn(module.ctx.process, ctx, exception, o, k)
 
     module.registerFn sysObjFromEntries(a: Value):
       ## Object.fromEntries(entries) -> object
@@ -2288,24 +2448,24 @@ proc cellObjEntries(ctx: pointer, rt: Runtime, thisValue: Value,
 proc cellObjAssign(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
-  discard ctx
+  let p = cast[ProcessState](ctx)
   discard thisValue
   let t = valueArg(args, argc, 0)
   let packed = packArgs(rt, args, argc, 1)
   callImpl(rt, outValue,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
-      implSysObjAssign(c, ex, t, packed))
+      implSysObjAssign(p, c, ex, t, packed))
 
 proc cellObjHasOwn(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
-  discard ctx
+  let p = cast[ProcessState](ctx)
   discard thisValue
   let a = valueArg(args, argc, 0)
   let b = valueArg(args, argc, 1)
   callImpl(rt, outValue,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
-      implSysObjHasOwn(c, ex, a, b))
+      implSysObjHasOwn(p, c, ex, a, b))
 
 proc cellObjFromEntries(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
@@ -2786,7 +2946,15 @@ proc makeSysObjectProcs*(p: ProcessState):
     ("__native_sysObjKeys", 1, v1(implSysObjKeys)),
     ("__native_sysObjValues", 1, v1(implSysObjValues)),
     ("__native_sysObjEntries", 1, v1(implSysObjEntries)),
-    ("__native_sysObjHasOwn", 2, v2(implSysObjHasOwn)),
+    ("__native_sysObjHasOwn", 2,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let a = valueArg(args, argc, 0)
+        let b = valueArg(args, argc, 1)
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysObjHasOwn(p, ctx, ex, a, b))),
     ("__native_sysObjFromEntries", 1, v1(implSysObjFromEntries)),
     ("__native_sysObjIs", 2, v2(implSysObjIs)),
     ("__native_sysObjDefineProperty", 3,
@@ -2833,7 +3001,7 @@ proc makeSysObjectProcs*(p: ProcessState):
         let srcs = valueArg(args, argc, 1)
         callImpl(rt, outValue,
           proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
-            implSysObjAssign(ctx, ex, t, srcs)))]
+            implSysObjAssign(p, ctx, ex, t, srcs)))]
 
 proc makeSysStringProcs*(p: ProcessState):
     seq[tuple[name: string, arity: int, impl: HostProcImpl]] =
@@ -4248,7 +4416,6 @@ proc objSpreadImpl(p: ProcessState, rt: Runtime,
 proc deletePropImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
-  discard p
   if argc < 2 or args == nil:
     outValue[] = boolValue(false)
     return 1
@@ -4277,9 +4444,18 @@ proc deletePropImpl(p: ProcessState, rt: Runtime,
     if key == "length":
       outValue[] = boolValue(false)
       return 1
+    if p != nil and arrAccessorGet(p, target, key).found:
+      discard arrAccessorClear(p, target, key)
+      let aidx = parseIndexKey(key)
+      if aidx >= 0 and aidx < arrayLength(target):
+        arraySet(target, aidx, emptyValue())
+      outValue[] = boolValue(true)
+      return 1
     let idx = parseIndexKey(key)
     if idx >= 0 and idx < arrayLength(target):
       arraySet(target, idx, emptyValue())
+    elif p != nil:
+      discard arrPropClear(p, target, key)
     outValue[] = boolValue(true)
     return 1
   if isBytesValue(target) or isArrayBufferValue(target):
@@ -5781,6 +5957,20 @@ proc jsGetMethodImpl*(p: ProcessState, rt: Runtime,
     if keyName == "length":
       outValue[] = int32Value(int32(arrayLength(args[0])))
       return 1
+    if p != nil:
+      let aacc = arrAccessorGet(p, args[0], keyName)
+      if aacc.found:
+        if isUndefined(aacc.get) or isEmpty(aacc.get):
+          outValue[] = undefinedValue()
+          return 1
+        let (res, status) = callFunction(rt, aacc.get, @[], args[0])
+        if status == runUncaughtThrow:
+          outValue[] = res
+          return hostCallThrow
+        if isRunOk(status):
+          outValue[] = res
+          return 1
+        return 0
     let idx = parseIndexKey(keyName)
     if idx >= 0 and idx < arrayLength(args[0]):
       let v = arrayGet(args[0], idx)

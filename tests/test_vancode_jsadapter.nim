@@ -991,3 +991,89 @@ test "vancode js adapter: computed members, class expressions, static blocks":
     }
     new Acc().zz;
   """).output == "3"
+
+test "vancode js adapter: array defineProperty accessors and descriptors":
+  check runJsVanCode("""
+    var a = [10, 20, 30];
+    Object.defineProperty(a, "1", {
+      get: function() { return 99; },
+      set: function(v) { this._acc1 = v; },
+      configurable: true });
+    a[1] + "|" + a["1"] + "|" + a[0] + "|" + a[2];
+  """).output == "99|99|10|30"
+  check runJsVanCode("""
+    var a = [10, 20, 30];
+    Object.defineProperty(a, "1", {
+      get: function() { return 99; },
+      set: function(v) { this._acc1 = v; },
+      configurable: true });
+    a[1] = 7;
+    a["1"] = 8;
+    a._acc1;
+  """).output == "8"
+  check runJsVanCode("""
+    var a = [10, 20, 30];
+    Object.defineProperty(a, "foo", {
+      get: function() { return "exp"; },
+      set: function(v) { this._foo = v; },
+      configurable: true });
+    var ok = a.foo + "|" + a["foo"];
+    a.foo = "w";
+    a["foo"] = "w2";
+    ok + "|" + a._foo + "|" + Object.hasOwn(a, "foo");
+  """).output == "exp|exp|w2|true"
+  check runJsVanCode("""
+    var a = [10, 20, 30];
+    var dl = Object.getOwnPropertyDescriptor(a, "length");
+    var d0 = Object.getOwnPropertyDescriptor(a, "0");
+    var dm = Object.getOwnPropertyDescriptor(a, "9");
+    dl.value + "," + dl.writable + "," + dl.enumerable + "," +
+      dl.configurable + "|" + d0.value + "," + d0.enumerable + "|" +
+      (dm === undefined);
+  """).output == "3,true,false,false|10,true|true"
+  check runJsVanCode("""
+    var a = [1, 2, 3];
+    Object.defineProperty(a, "length", { value: 2 });
+    a.length + "," + a[2];
+  """).output == "2,undefined"
+  check runJsVanCode("""
+    var a = [1];
+    var out = "";
+    try {
+      Object.defineProperty(a, "length", { get: function() { return 1; } });
+      out = "no-throw";
+    } catch (e) { out = e.name; }
+    try {
+      Object.defineProperty(a, "length", { value: -1 });
+      out += "|no-throw";
+    } catch (e) { out += "|" + e.name; }
+    out;
+  """).output == "TypeError|RangeError"
+  check runJsVanCode("""
+    var c = [1, 2, 3];
+    Object.defineProperty(c, "5", { value: 55 });
+    c.length + "," + c[5];
+  """).output == "6,55"
+  check runJsVanCode("""
+    var tgt = [0, 0];
+    Object.defineProperty(tgt, "0", {
+      set: function(v) { this._hit = v; }, configurable: true });
+    Object.assign(tgt, [42, 43]);
+    tgt._hit + "," + tgt[1];
+  """).output == "42,43"
+  check runJsVanCode("""
+    var b = [1];
+    Object.defineProperty(b, "foo", {
+      get: function() { return "exp"; }, configurable: true });
+    var r = delete b.foo;
+    r + "|" + (b.foo === undefined) + "|" + Object.hasOwn(b, "foo");
+  """).output == "true|true|false"
+  check runJsVanCode("""
+    var a = [1, 2];
+    Object.defineProperty(a, "0", {
+      get: function() { throw new RangeError("boom"); } });
+    var out = "";
+    try { a[0]; out = "no-throw"; }
+    catch (e) { out = e.name + ":" + e.message; }
+    out;
+  """).output == "RangeError:boom"

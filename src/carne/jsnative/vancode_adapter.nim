@@ -125,6 +125,44 @@ proc fnAccessorSetInvoke(runtime: Runtime, p: ProcessState, base: Value,
     return (true, 1)
   (true, 0)
 
+proc arrAccessorGetInvoke(runtime: Runtime, p: ProcessState, base: Value,
+    keyName: string, outValue: ptr Value): tuple[handled: bool, code: cint] =
+  ## Array-cell accessor read (defineProperty targets are cells with
+  ## side-table storage): handled=false when no accessor is
+  ## registered, so callers fall through to the element/expando.
+  let acc = arrAccessorGet(p, base, keyName)
+  if not acc.found:
+    return (false, 0)
+  if isUndefined(acc.get) or isEmpty(acc.get):
+    outValue[] = undefinedValue()
+    return (true, 1)
+  let (res, status) = callFunction(runtime, acc.get, @[], base)
+  if status == runUncaughtThrow:
+    outValue[] = res
+    return (true, hostCallThrow)
+  if isRunOk(status):
+    outValue[] = res
+    return (true, 1)
+  (true, 0)
+
+proc arrAccessorSetInvoke(runtime: Runtime, p: ProcessState, base: Value,
+    keyName: string, value: Value,
+    outValue: ptr Value): tuple[handled: bool, code: cint] =
+  ## Array-cell accessor write; a missing setter drops the write
+  ## (sloppy semantics, matching the object-cell paths).
+  let acc = arrAccessorGet(p, base, keyName)
+  if not acc.found:
+    return (false, 0)
+  if isUndefined(acc.set) or isEmpty(acc.set):
+    return (true, 1)
+  let (res, status) = callFunction(runtime, acc.set, [value], base)
+  if status == runUncaughtThrow:
+    outValue[] = res
+    return (true, hostCallThrow)
+  if isRunOk(status):
+    return (true, 1)
+  (true, 0)
+
 proc jsResolveHostCall(hookCtx: pointer, rt: Runtime, callee: Value,
     argc: int32): HostFastProc {.cdecl.} =
   discard hookCtx
@@ -640,6 +678,12 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           return 1
         let idx = int(d)
         if isArrayValue(base):
+          let pArrN = processStateOf(hookCtx)
+          if pArrN != nil:
+            let accResN = arrAccessorGetInvoke(runtime, pArrN, base,
+              $idx, outValue)
+            if accResN.handled:
+              return accResN.code
           if idx < arrayLength(base):
             let v = arrayGet(base, idx)
             outValue[] = if isEmpty(v) or isDeleted(v): undefinedValue() else: v
@@ -671,6 +715,13 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       if isBytesValue(base) and keyName == "buffer":
         outValue[] = bytesBuffer(base)
         return 1
+      if isArrayValue(base):
+        let pArrS = processStateOf(hookCtx)
+        if pArrS != nil:
+          let accResS = arrAccessorGetInvoke(runtime, pArrS, base,
+            keyName, outValue)
+          if accResS.handled:
+            return accResS.code
       let idx = parseIndexKey(keyName)
       if idx >= 0:
         if isArrayValue(base):
@@ -797,6 +848,13 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       if isBytesValue(base) and keyName == "buffer":
         outValue[] = bytesBuffer(base)
         return 1
+      if isArrayValue(base):
+        let pArrS = processStateOf(hookCtx)
+        if pArrS != nil:
+          let accResS = arrAccessorGetInvoke(runtime, pArrS, base,
+            keyName, outValue)
+          if accResS.handled:
+            return accResS.code
       let idx = parseIndexKey(keyName)
       if idx >= 0:
         if isArrayValue(base):
@@ -919,6 +977,12 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           let n = max(0, toIntIndex(slot(instr.dst)))
           arraySetLength(base, n)
           return 1
+        let pArrS = processStateOf(hookCtx)
+        if pArrS != nil:
+          let accResS = arrAccessorSetInvoke(runtime, pArrS, base,
+            keyName, slot(instr.dst), outValue)
+          if accResS.handled:
+            return accResS.code
         let idx = parseIndexKey(keyName)
         if idx >= 0:
           if idx >= arrayLength(base):
@@ -936,6 +1000,12 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       if d != d or d != trunc(d) or d < 0.0 or d > float64(high(int32)):
         return 0
       let idx = int(d)
+      let pArrN = processStateOf(hookCtx)
+      if pArrN != nil:
+        let accResN = arrAccessorSetInvoke(runtime, pArrN, base, $idx,
+          slot(instr.dst), outValue)
+        if accResN.handled:
+          return accResN.code
       if idx >= arrayLength(base):
         arraySetLength(base, idx + 1)
       arraySet(base, idx, slot(instr.dst))
@@ -996,8 +1066,15 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       let pArr4 = processStateOf(hookCtx)
       if pArr4 == nil:
         return 0
-      arrPropSet(pArr4, runtime, base, keyString(runtime, instr.key),
-        slot(instr.dst))
+      let keyName4 = keyString(runtime, instr.key)
+      if keyName4 == "length":
+        arraySetLength(base, max(0, toIntIndex(slot(instr.dst))))
+        return 1
+      let accRes4 = arrAccessorSetInvoke(runtime, pArr4, base, keyName4,
+        slot(instr.dst), outValue)
+      if accRes4.handled:
+        return accRes4.code
+      arrPropSet(pArr4, runtime, base, keyName4, slot(instr.dst))
       return 1
     if isRegExpValue(base):
       if keyString(runtime, instr.key) == "lastIndex":
