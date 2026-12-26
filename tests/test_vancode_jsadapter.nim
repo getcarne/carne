@@ -1077,3 +1077,24 @@ test "vancode js adapter: array defineProperty accessors and descriptors":
     catch (e) { out = e.name + ":" + e.message; }
     out;
   """).output == "RangeError:boom"
+
+test "vancode js adapter: core neg/not/typeof ops in hot loops":
+  check runJsVanCode("""
+    var s = 0;
+    for (var i = 0; i < 20000; i++) {
+      var x = -i;
+      if (typeof x === "number" && !(x > 0)) s += -x;
+      if (!x) s += 1000;
+    }
+    s;
+  """).output == "199991000"
+  check runJsVanCode("""
+    typeof 1 + "|" + typeof "a" + "|" + typeof true + "|" +
+    typeof null + "|" + typeof undefined + "|" + typeof {} + "|" +
+    typeof [];
+  """).output == "number|string|boolean|object|undefined|object|object"
+  check runJsVanCode("""
+    (-"5") + "|" + (-true) + "|" + (-null) + "|" + (-undefined) + "|" +
+    (!0) + "|" + (!1) + "|" + (!null) + "|" + (!undefined);
+  """).output == "-5|-1|0|NaN|true|false|true|true"
+  check runJsVanCode("""var nz = 0; for (var i = 0; i < 20000; i++) { if (Object.is(0, -0)) nz++; if (Object.is(-0, -0)) nz += 2; } nz;""").output == "40000"

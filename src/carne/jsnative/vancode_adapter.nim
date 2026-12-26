@@ -567,7 +567,9 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     outValue[] = doubleValue(pow(jsToNumberValue(slot(instr.a)),
       jsToNumberValue(slot(instr.b))))
     return 1
-  of jsOpNeg:
+  of jsOpNeg, opNegNumber:
+    # Non-number negation coercion (core opNegNumber delegates here;
+    # numeric operands never reach the hook).
     outValue[] = doubleValue(-jsToNumberValue(slot(instr.a)))
     return 1
   of jsOpNot:

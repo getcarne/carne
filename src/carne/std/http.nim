@@ -222,19 +222,82 @@ proc snap(s: string): string =
   if s.len > 0:
     copyMem(addr result[0], unsafeAddr s[0], s.len)
 
+proc cachedEmptyStr(p: ProcessState): Value =
+  ## The one empty-string cell for this run's runtime (permanently
+  ## rooted): body/query/clientIp are empty on most requests, and
+  ## allocating a fresh empty cell per field per request showed up
+  ## in profiles. The cache lives on ProcessState so its lifetime
+  ## matches the runtime exactly (no cross-runtime pointer reuse).
+  if not p.httpStrInit:
+    p.httpStrInit = true
+    p.httpMethods = initTable[string, Value]()
+    p.httpStrIntern = initTable[string, Value]()
+    p.httpEmptyStr = newStringValue(p.rt, nil, 0)
+    discard pushRoot(p.rt, p.httpEmptyStr)
+  p.httpEmptyStr
+
+proc methodCell(p: ProcessState, m: HttpMethod): Value =
+  ## Interned method-name cell (`"GET"` and friends are the same cell
+  ## for every request in this run; rooted for the run's lifetime).
+  let name = methodToString(m)
+  discard cachedEmptyStr(p) # initializes the cache for this run
+  if name in p.httpMethods:
+    return p.httpMethods[name]
+  let v = newStringValue(p.rt, cast[ptr UncheckedArray[char]](addr name[0]),
+    name.len)
+  discard pushRoot(p.rt, v)
+  p.httpMethods[name] = v
+  v
+
+const maxInternStrLen = 128
+const maxInternEntries = 256
+
+proc lentCell(p: ProcessState, s: string): Value =
+  ## String cell copied directly from borrowed bytes (powpow lent
+  ## strings stay valid for the synchronous dispatch; the cell owns
+  ## its bytes afterwards). Short strings go through the run's
+  ## bounded content-intern table first: header values, paths and
+  ## peer addresses repeat across requests, and sharing one rooted
+  ## cell per distinct short string removes most per-request string
+  ## allocation (strings are immutable, so sharing is unobservable).
+  if s.len == 0:
+    return cachedEmptyStr(p)
+  if s.len <= maxInternStrLen:
+    discard cachedEmptyStr(p) # initializes the intern table
+    if s in p.httpStrIntern:
+      return p.httpStrIntern[s]
+    let v = newStringValue(p.rt, cast[ptr UncheckedArray[char]](
+      addr s[0]), s.len)
+    if p.httpStrIntern.len < maxInternEntries:
+      discard pushRoot(p.rt, v)
+      p.httpStrIntern[s] = v
+    return v
+  newStringValue(p.rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
+proc setCell(rt: Runtime, obj: Value, key: string, val: Value) =
+  discard pushRoot(rt, val)
+  setPropValue(rt, obj, key, val)
+  discard popRoot(rt)
+
 proc buildReqValue(p: ProcessState; req: HttpRequest;
     res: HttpResponse): Value =
   ## Eager request snapshot ({method, path, query, url, headers, body,
-  ## clientIp, multipart}).
-  var hdrs = initOrderedTable[string, HostValue]()
+  ## clientIp, multipart}) built directly as vancode cells: lent
+  ## powpow strings copy once into cells (the HostValue round-trip
+  ## copied them up to three times per request). The multipart
+  ## subtree keeps the HostValue path (rare, complete uploads only).
+  let rt = p.rt
+  let hdrsObj = newObjectValue(rt)
+  discard pushRoot(rt, hdrsObj)
   for k, v in req.getHeaders().pairs:
-    hdrs[k] = hvString(snap(v))
-  var multiFields = initOrderedTable[string, HostValue]()
-  var multiFiles: seq[HostValue] = @[]
+    setCell(rt, hdrsObj, k, lentCell(p, v))
   let mp =
     try: req.getMultipart()
     except CatchableError: nil
+  var multiVal: Value
   if mp != nil and mp.isComplete():
+    var multiFields = initOrderedTable[string, HostValue]()
+    var multiFiles: seq[HostValue] = @[]
     for b in mp.boundaries():
       if b.fieldName.len == 0:
         continue
@@ -258,24 +321,40 @@ proc buildReqValue(p: ProcessState; req: HttpRequest;
             multiFields[b.fieldName] = hvArray(@[cur, v])
         else:
           multiFields[b.fieldName] = v
-  var multi = initOrderedTable[string, HostValue]()
-  multi["fields"] = hvObject(multiFields)
-  multi["files"] = hvArray(multiFiles)
-  var obj = initOrderedTable[string, HostValue]()
-  obj["method"] = hvString(methodToString(req.getMethod()))
-  obj["path"] = hvString(snap(req.getPath()))
-  obj["query"] = hvString(snap(req.getQuery()))
-  obj["url"] = hvString(snap(req.getUrl()))
-  obj["headers"] = hvObject(hdrs)
-  obj["body"] = hvString(snap(req.getBodyString()))
+    var multi = initOrderedTable[string, HostValue]()
+    multi["fields"] = hvObject(multiFields)
+    multi["files"] = hvArray(multiFiles)
+    multiVal = fromHostValue(rt, hvObject(multi))
+  else:
+    # No multipart payload: `null` instead of allocating an empty
+    # {fields, files} subtree per request. Concarne's readers treat
+    # null exactly like the empty shape (`raw.multipart || ...`).
+    multiVal = nullValue()
+  discard pushRoot(rt, multiVal) # root in both branches until set below
+  let obj = newObjectValue(rt)
+  discard pushRoot(rt, obj)
+  setCell(rt, obj, "method", methodCell(p, req.getMethod()))
+  setCell(rt, obj, "path", lentCell(p, req.getPath()))
+  setCell(rt, obj, "query", lentCell(p, req.getQuery()))
+  setCell(rt, obj, "url", lentCell(p, req.getUrl()))
+  setCell(rt, obj, "headers", hdrsObj)
+  let bodyBytes = req.getBody()
+  if bodyBytes.len > 0:
+    setCell(rt, obj, "body", newStringValue(rt,
+      cast[ptr UncheckedArray[char]](addr bodyBytes[0]), bodyBytes.len))
+  else:
+    setCell(rt, obj, "body", cachedEmptyStr(p))
   var clientIp = ""
   try:
-    clientIp = snap(res.getClientIp())
+    clientIp = res.getClientIp()
   except CatchableError:
     clientIp = ""
-  obj["clientIp"] = hvString(clientIp)
-  obj["multipart"] = hvObject(multi)
-  fromHostValue(p.rt, hvObject(obj))
+  setCell(rt, obj, "clientIp", lentCell(p, clientIp))
+  setCell(rt, obj, "multipart", multiVal)
+  discard popRoot(rt) # multiVal
+  discard popRoot(rt) # obj
+  discard popRoot(rt) # hdrsObj
+  obj
 
 proc headerValues(hdrs: var seq[(string, string)]; k: string;
     v: HostValue): bool =
@@ -496,38 +575,51 @@ proc serveReturn(p: ProcessState; req: HttpRequest; res: HttpResponse;
   if not isObjectValue(ret):
     res.sendError(Http500, "handler returned non-serializable value")
     return
-  let snap = toHostValue(rt, ret)
-  if snap.kind != hvObject:
-    res.sendError(Http500, "handler returned non-serializable value")
-    return
+  # Lean live reads (no deep snapshot of the return object): fields
+  # are read directly; only JSON-serialized bodies materialize a
+  # HostValue subtree. Presence mirrors the snapshot semantics
+  # (undefined-valued fields read as absent).
   var code = Http200
-  if "status" in snap.objVal:
-    let s = snap.objVal["status"]
-    if s.kind != hvInt or s.intVal < 100 or s.intVal > 599:
+  let statusV = getProp(rt, ret, "status")
+  if not isEmpty(statusV) and not isUndefined(statusV):
+    if not isInt32(statusV) or asInt32(statusV) < 100 or
+        asInt32(statusV) > 599:
       res.sendError(Http500, "handler status must be 100..599")
       return
-    code = HttpCode(int(s.intVal))
+    code = HttpCode(int(asInt32(statusV)))
   var hdrs: seq[(string, string)] = @[]
-  if "headers" in snap.objVal:
-    let h = snap.objVal["headers"]
-    if h.kind != hvObject:
+  let headersV = getProp(rt, ret, "headers")
+  if not isEmpty(headersV) and not isUndefined(headersV):
+    if not isObjectValue(headersV):
       res.sendError(Http500, "handler headers must be an object")
       return
-    for k, v in h.objVal.pairs:
-      if not headerValues(hdrs, k, v):
+    for (k, v) in propertyEntries(rt, headersV, true):
+      if isStringValue(v):
+        hdrs.add((k, asString(rt, v)))
+      elif isArrayValue(v):
+        for i in 0 ..< arrayLength(v):
+          let item = arrayGet(v, i)
+          if isStringValue(item):
+            hdrs.add((k, asString(rt, item)))
+          else:
+            res.sendError(Http500,
+              "handler header values must be strings")
+            return
+      else:
         res.sendError(Http500, "handler header values must be strings")
         return
   var body = ""
   var bodyBytes: seq[byte] = @[]
   var bodyIsBytes = false
   var bodyIsJson = false
-  if "body" in snap.objVal:
-    let b = snap.objVal["body"]
-    # Byte-array bodies (number arrays) go out binary, like the JSC
-    # Uint8Array fast path (plain JS arrays take this path too in
-    # the subset; document deviation from JSON-array bodies).
-    let liveBody = getProp(rt, ret, "body")
-    if isBytesValue(liveBody) or isArrayBufferValue(liveBody):
+  # Byte-array bodies (number arrays) go out binary, like the JSC
+  # Uint8Array fast path (plain JS arrays take this path too in
+  # the subset; document deviation from JSON-array bodies).
+  let liveBody = getProp(rt, ret, "body")
+  if not isEmpty(liveBody) and not isUndefined(liveBody):
+    if isStringValue(liveBody):
+      body = asString(rt, liveBody)
+    elif isBytesValue(liveBody) or isArrayBufferValue(liveBody):
       let (okB, sB) = valueBytes(rt, liveBody)
       if okB:
         bodyBytes = @[]
@@ -546,17 +638,13 @@ proc serveReturn(p: ProcessState; req: HttpRequest; res: HttpResponse;
       if okBin:
         bodyIsBytes = true
       else:
-        body = $hostToJsonNode(b, 0)
+        body = $hostToJsonNode(toHostValue(rt, liveBody), 0)
         bodyIsJson = true
+    elif isNull(liveBody):
+      discard
     else:
-      case b.kind
-      of hvString:
-        body = b.strVal
-      of hvNull, hvUndefined:
-        discard
-      else:
-        body = $hostToJsonNode(b, 0)
-        bodyIsJson = true
+      body = $hostToJsonNode(toHostValue(rt, liveBody), 0)
+      bodyIsJson = true
   if headOnly or code in {Http101, Http204, Http205, Http304}:
     body = ""
     bodyBytes = @[]

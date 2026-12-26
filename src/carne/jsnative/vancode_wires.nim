@@ -234,9 +234,9 @@ block extendVanCodeForJs:
       if op in ["++", "--"]:
         return gen.jsUpdateOp(op, operand, false)
       let ext = case op
-        of "typeof": jsOpTypeof
-        of "!", "not": jsOpNot
-        of "-": jsOpNeg
+        of "typeof": opTypeof
+        of "!", "not": opNot
+        of "-": opNegNumber
         of "+": jsOpToNumber
         else: OpcodeId(0)
       if ext == OpcodeId(0):

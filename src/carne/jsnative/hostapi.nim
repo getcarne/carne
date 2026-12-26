@@ -129,6 +129,22 @@ type
       ## pointers to them; the cache alone would not keep them alive).
     sysPatched*: bool
       ## Guards the one-time builtin-singleton direct-cell patch.
+    httpEmptyStr*: Value
+      ## Interned empty-string cell for std/http request building
+      ## (rooted on the run's runtime at first use; empty bits until
+      ## initialized, paired with `httpStrInit`).
+    httpStrInit*: bool
+      ## Whether `httpEmptyStr`/`httpMethods` are initialized for
+      ## this run's runtime.
+    httpMethods*: Table[string, Value]
+      ## Interned HTTP method-name cells for std/http (rooted for
+      ## the run's lifetime).
+    httpStrIntern*: Table[string, Value]
+      ## Bounded content interning for short std/http request
+      ## strings (header values, path, url, query, clientIp):
+      ## repeated short strings share one rooted cell per run.
+      ## Capped (see std/http) so distinct-value floods cannot grow
+      ## it without bound.
     dateCtor*: Value
       ## Lazily built `Date` singleton constructor cell (host cell);
       ## empty until first `__sysDate()` access.
