@@ -792,7 +792,7 @@ proc parseBlock(p: var Parser): Node
 proc parseVarDecl(p: var Parser, kind: NodeKind): Node
 proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
     isAsync: bool = false): Node
-proc parseClassDecl(p: var Parser): Node
+proc parseClassDecl(p: var Parser, allowAnonymous: bool = false): Node
 proc parseArrow(p: var Parser, nameOpt: Node): Node
 proc parseArrowValue(p: var Parser): Node
 proc parseFunctionExpr(p: var Parser, isAsync: bool = false): Node
@@ -2382,6 +2382,20 @@ proc parsePrimary(p: var Parser): Node =
       "--vancode to use JavaScriptCore)")
   of tkFunction:
     result = p.parseFunctionExpr()
+  of tkClass:
+    # Class expression: hoisted maker proc runs the declaration
+    # lowering and returns the meta object.
+    let decl = p.parseClassDecl(allowAnonymous = true)
+    let gname = p.freshTmp("clsExpr")
+    let retIdent = if decl[0].kind == nkIdent: decl[0]
+      else: ast.newIdent("__clsAnon" & $decl[2].intVal & "_" &
+        $decl[3].intVal)
+    let procNode = ast.newTree(nkProc, ast.newIdent(gname.ident),
+      ast.newEmpty(),
+      ast.newTree(nkFormalParams, ast.newIdent("any")),
+      ast.newTree(nkBlock, decl, ast.newTree(nkReturn, retIdent)))
+    p.hoists.add(procNode)
+    result = ast.newTree(nkCall, ast.newIdent(gname.ident, t.ln, t.col))
   of tkPunct:
     if t.s == "(":
       if p.isArrowParenAheadFrom():
@@ -4302,9 +4316,10 @@ proc parseClassMethodBody(p: var Parser, params: seq[string]): Node =
 
 proc parseClassMember(p: var Parser): Node =
   ## One class body member: constructor, (static) method/accessor, or
-  ## (static, optional private) field. Generators, computed names
-  ## and static blocks are rejected with clear errors. Accessors
-  ## (including private ones) lower via `nkClassAccessor`.
+  ## (static, optional private) field; names may be computed
+  ## (`[expr]` bracket nodes). Generators are rejected. Accessors
+  ## (including private ones) lower via `nkClassAccessor`; static
+  ## blocks via `nkClassStaticBlock`.
   var isStatic = false
   if p.peek().kind == tkIdent and p.peek().s == "static":
     let nx = p.peekAt(1)
@@ -4314,12 +4329,16 @@ proc parseClassMember(p: var Parser): Node =
       discard p.next()
       isStatic = true
     elif nx.kind == tkPunct and nx.s == "{":
-      raise err(nx, "static initialization blocks are not yet supported " &
-        "in the vancode engine (run without --vancode to use JavaScriptCore)")
+      discard p.next() # static
+      let blk = p.parseBlock()
+      return ast.newTree(nkClassStaticBlock, blk)
   let nt = p.next()
+  var nameNode: Node = nil
   if nt.kind == tkPunct and nt.s == "[":
-    raise err(nt, "computed class member names are not yet supported in " &
-      "the vancode engine (run without --vancode to use JavaScriptCore)")
+    # Computed member name: `[expr] m() {}` / `[expr] = init;`
+    let kexpr = p.parseExpr()
+    p.expectPunct("]")
+    nameNode = ast.newTree(nkBracket, kexpr)
   if nt.kind == tkOp and nt.s == "*":
     raise err(nt, "generator methods are not yet supported in the native " &
       "engine (run without --vancode to use JavaScriptCore)")
@@ -4342,14 +4361,43 @@ proc parseClassMember(p: var Parser): Node =
         isWordTok(p.peek()):
       keyTok = p.peek()
       keyOk = p.peekAt(1).kind == tkPunct and p.peekAt(1).s == "("
+    elif p.peek().kind == tkPunct and p.peek().s == "[":
+      # Computed accessor key: `get [expr]()` — scan to the matching
+      # `]` (depth-counted) and require `(` after it.
+      var depth = 0
+      var j = 0
+      var closeIdx = -1
+      while j < 64:
+        let tk = p.peekAt(j)
+        if tk.kind == tkEof:
+          break
+        if tk.kind == tkPunct and tk.s == "[":
+          inc depth
+        elif tk.kind == tkPunct and tk.s == "]":
+          dec depth
+          if depth == 0:
+            closeIdx = j
+            break
+        inc j
+      if closeIdx >= 0:
+        let after = p.peekAt(closeIdx + 1)
+        keyOk = after.kind == tkPunct and after.s == "("
     if keyOk:
       if privAhead:
         discard p.next() # '#'
         isPriv = true
-      discard p.next() # the key token; `(` stays for the method branch
+      if nameNode != nil:
+        discard
+      elif p.peek().kind == tkPunct and p.peek().s == "[":
+        discard p.next() # '['
+        let kexpr = p.parseExpr()
+        p.expectPunct("]")
+        nameNode = ast.newTree(nkBracket, kexpr)
+      else:
+        discard p.next() # the key token; `(` stays for the method branch
+        nameTok = keyTok
       accKind = nt.s
-      nameTok = keyTok
-  if accKind.len == 0:
+  if accKind.len == 0 and nameNode == nil:
     if nt.kind == tkOp and nt.s == "#":
       let pt = p.next()
       if pt.kind != tkIdent:
@@ -4360,6 +4408,8 @@ proc parseClassMember(p: var Parser): Node =
       nameTok = nt
     else:
       raise err(nt, "expected class member name")
+  let memberName: Node = if nameNode != nil: nameNode
+    else: ast.newIdent(nameTok.s, nameTok.ln, nameTok.col)
   if p.peek().kind == tkPunct and p.peek().s == "(":
     discard p.next()
     let (formal, names) = p.parseClassMethodParams()
@@ -4371,14 +4421,12 @@ proc parseClassMember(p: var Parser): Node =
         raise err(nameTok, "getter must not have parameters")
       if accKind == "set" and names.len != 1:
         raise err(nameTok, "setter must have exactly one parameter")
-      return ast.newTree(nkClassAccessor,
-        ast.newIdent(nameTok.s, nameTok.ln, nameTok.col),
+      return ast.newTree(nkClassAccessor, memberName,
         ast.newBoolLit(isStatic), ast.newBoolLit(isPriv),
         ast.newBoolLit(accKind == "get"), formal, body)
-    if not isStatic and nameTok.s == "constructor":
+    if not isStatic and nameNode == nil and nameTok.s == "constructor":
       return ast.newTree(nkClassCtor, formal, body)
-    return ast.newTree(nkClassMethod,
-      ast.newIdent(nameTok.s, nameTok.ln, nameTok.col),
+    return ast.newTree(nkClassMethod, memberName,
       ast.newBoolLit(isStatic), formal, body,
       ast.newBoolLit(isPriv))
   # field (with optional initializer; `x;` means undefined)
@@ -4389,22 +4437,25 @@ proc parseClassMember(p: var Parser): Node =
   elif not (p.atPunct(";") or p.atPunct("}")):
     raise err(p.peek(), "expected '=', ';', or '}' after class field")
   p.optSemi()
-  ast.newTree(nkClassField,
-    ast.newIdent(nameTok.s, nameTok.ln, nameTok.col),
+  ast.newTree(nkClassField, memberName,
     ast.newBoolLit(isStatic), ast.newBoolLit(isPriv), initN)
 
-proc parseClassDecl(p: var Parser): Node =
+proc parseClassDecl(p: var Parser, allowAnonymous: bool = false): Node =
   ## `class Name [extends Base] { ... }` as a declaration node: the
   ## whole class body is AST (`nkClassCtor`/`nkClassMethod`/
-  ## `nkClassField`); codegen lowers it to bytecode. The brand position
-  ## (class-name line/col) travels in the node, so member proc names
-  ## are unique without parser state. A post-pass (`fillClassRefs`)
-  ## fills `super`/private placeholders and validates positions, using
-  ## only locals — the Parser object carries no class state.
-  discard p.next() # class
-  let nt = p.next()
-  if nt.kind != tkIdent:
-    raise err(nt, "expected class name")
+  ## `nkClassField`/`nkClassAccessor`/`nkClassStaticBlock`); codegen
+  ## lowers it to bytecode. The brand position (class-name line/col,
+  ## or the `class` keyword position when anonymous) travels in the
+  ## node, so member proc names are unique without parser state.
+  ## `super`/private placeholders are bound by the wires lowering
+  ## (`jsBindRefs`), using only locals — no class state here.
+  var nt = p.next() # class keyword (position for anonymous classes)
+  var nameNode: Node = nil
+  if p.peek().kind == tkIdent:
+    nt = p.next()
+    nameNode = ast.newIdent(nt.s, nt.ln, nt.col)
+  elif not allowAnonymous:
+    raise err(p.peek(), "expected class name")
   var baseName = ""
   if p.peek().kind == tkExtends:
     discard p.next()
@@ -4415,7 +4466,8 @@ proc parseClassDecl(p: var Parser): Node =
   if not p.atPunct("{"):
     raise err(p.peek(), "expected '{' in class declaration")
   discard p.next()
-  result = ast.newTree(nkClassDef, ast.newIdent(nt.s, nt.ln, nt.col),
+  result = ast.newTree(nkClassDef,
+    (if nameNode != nil: nameNode else: ast.newEmpty()),
     (if baseName.len > 0: ast.newIdent(baseName) else: ast.newEmpty()),
     ast.newIntLit(nt.ln.int64), ast.newIntLit(nt.col.int64))
   while not p.atPunct("}"):

@@ -945,3 +945,49 @@ test "vancode js adapter: private accessors":
     var wo = new Wo();
     wo.write(8) + ":" + wo.read();
   """).output == "8:undefined"
+
+test "vancode js adapter: computed members, class expressions, static blocks":
+  check runJsVanCode("""
+    var key = "dynMethod";
+    class C {
+      [key]() { return "computed!"; }
+      ["stat"]() { return "static-computed"; }
+      static ["make"]() { return "made"; }
+    }
+    var c = new C();
+    c.dynMethod() + "|" + c["stat"]() + "|" + C.make();
+  """).output == "computed!|static-computed|made"
+  check runJsVanCode("""
+    var Base = class {
+      hello() { return "from-anon"; }
+    };
+    var Named = class Inner {
+      hi() { return "inner"; }
+    };
+    new Base().hello() + "|" + new Named().hi() + "|" +
+      (new Base() instanceof Base);
+  """).output == "from-anon|inner|true"
+  check runJsVanCode("""
+    var log = [];
+    class S {
+      static a = (log.push("field-a"), 1);
+      static { log.push("block1"); this.b = 2; }
+      static { log.push("block2:" + this.a + ":" + this.b); }
+    }
+    log.join(",") + "|" + S.a + ":" + S.b;
+  """).output == "field-a,block1,block2:1:2|1:2"
+  check runJsVanCode("""
+    class WithComputedField {
+      ["dyn" + "Field"] = 42;
+      getDyn() { return this.dynField; }
+    }
+    new WithComputedField().getDyn();
+  """).output == "42"
+  check runJsVanCode("""
+    var k = "zz";
+    class Acc {
+      _v = 3;
+      get [k]() { return this._v; }
+    }
+    new Acc().zz;
+  """).output == "3"

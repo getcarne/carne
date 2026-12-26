@@ -29,16 +29,12 @@ block extendVanCodeForJs:
     nkJsCallIndOwn
       # Dynamic method call that must dispatch through own properties first,
       # never through the builtin method table (CommonJS namespaces).
-    nkClassDef
-      # [nameIdent, baseIdent|empty, lineInt, colInt, member...]
     nkClassCtor
       # [formalParams, body]
-    nkClassMethod
-      # [nameIdent, staticBool, formalParams, body]
     nkClassField
       # [nameIdent, staticBool, privateBool, init|empty]
-    nkClassAccessor
-      # [nameIdent, staticBool, privateBool, isGetBool, formalParams, body]
+    # nkClassDef/nkClassMethod/nkClassAccessor/nkClassStaticBlock
+    # are core AST kinds (generic scope analysis walks them).
     nkJsNew
       # [calleeIdent, args...]
     nkJsSuperCtor
@@ -539,9 +535,14 @@ block extendVanCodeForJs:
         if a[3].boolVal: ast.newIdent(procName) else: ast.newEmpty(),
         if a[3].boolVal: ast.newEmpty() else: ast.newIdent(procName))
 
-    proc jsAccessorProcName(line, col: int64, isStatic: bool, a: Node): string =
-      jsMemberProcName(line, col, isStatic, a[0].ident,
-        if a[3].boolVal: "g" else: "set")
+    proc jsAccessorProcName(line, col: int64, isStatic: bool, name: string,
+        accKind: string): string =
+      jsMemberProcName(line, col, isStatic, name, accKind)
+
+    proc jsMemberName(m: Node, idx: int): string =
+      ## Proc-name component for a member: plain name, or a unique
+      ## placeholder for computed names (real key resolved at runtime).
+      if m[0].kind == nkBracket: "computed" & $idx else: m[0].ident
 
     proc jsClassMemberWrapper(gen: VanCodeCodeGen, params: Node,
         memberName, wrapperName: string, scriptLevel: bool) =
@@ -574,7 +575,9 @@ block extendVanCodeForJs:
       let baseNode = node[1]
       let line = node[2].intVal
       let col = node[3].intVal
-      let clsName = nameNode.ident
+      let clsName = if nameNode.kind == nkIdent: nameNode.ident
+        else: "__clsAnon" & $line & "_" & $col
+      let metaNameStr = if nameNode.kind == nkIdent: clsName else: ""
       let baseName = if baseNode.kind == nkIdent: baseNode.ident else: ""
       let cid = jsCid(line, col)
       let base = jsClassBase(line, col)
@@ -585,6 +588,7 @@ block extendVanCodeForJs:
       var staticMethods: seq[Node] = @[]
       var instanceAccessors: seq[Node] = @[]
       var staticAccessors: seq[Node] = @[]
+      var staticBlocks: seq[Node] = @[]
       for i in 4 ..< node.len:
         case node[i].kind
         of nkClassCtor: ctorMember = node[i]
@@ -597,6 +601,8 @@ block extendVanCodeForJs:
         of nkClassAccessor:
           if node[i][1].boolVal: staticAccessors.add(node[i])
           else: instanceAccessors.add(node[i])
+        of nkClassStaticBlock:
+          staticBlocks.add(node[i])
         else: discard
 
       # Record the declaration position for super resolution, and
@@ -638,6 +644,9 @@ block extendVanCodeForJs:
       for f in staticFields:
         if f[3].kind != nkEmpty:
           jsBindRefs(f[3], clsName, baseName, false, true, dummy)
+      for b in staticBlocks:
+        for s in b[0]:
+          jsBindRefs(s, clsName, baseName, false, true, dummy)
 
       # Instance field initializers: `this.x = init` (private fields go
       # through the brand-checked setter with the raw name; the host
@@ -645,16 +654,20 @@ block extendVanCodeForJs:
       # use `this`; they run inside the constructor proc below.
       var initStmts: seq[Node] = @[]
       for f in instanceFields:
-        let fname = f[0].ident
         let isPriv = f[2].boolVal
         var initN = f[3]
         if initN.kind == nkEmpty: initN = ast.newNil()
         if isPriv:
           initStmts.add(jsMkCall("jsPrivSet", jsMkIdent("this"),
-            ast.newIdent(clsName), ast.newStringLit(fname), initN))
+            ast.newIdent(clsName), ast.newStringLit(f[0].ident), initN))
+        elif f[0].kind == nkBracket:
+          initStmts.add(ast.newTree(nkInfix, ast.newIdent("="),
+            ast.newTree(nkBracket, jsMkIdent("this"), f[0][0]),
+            initN))
         else:
           initStmts.add(ast.newTree(nkInfix, ast.newIdent("="),
-            ast.newTree(nkDot, jsMkIdent("this"), ast.newIdent(fname)),
+            ast.newTree(nkDot, jsMkIdent("this"),
+              ast.newIdent(f[0].ident)),
             initN))
 
       var ctorFormal: Node = nil
@@ -692,22 +705,20 @@ block extendVanCodeForJs:
 
       gen.jsClassMemberProc(ctorFormal, ctorBody, ctorName, scriptLevel)
 
-      for m in instanceMethods:
-        let mpn = jsMemberProcName(line, col, false, m[0].ident)
-        gen.jsClassMemberProc(m[2], m[3], mpn, scriptLevel)
-        gen.jsClassMemberWrapper(m[2], mpn, mpn & "_w", scriptLevel)
-      for m in staticMethods:
-        let mpn = jsMemberProcName(line, col, true, m[0].ident)
-        gen.jsClassMemberProc(m[2], m[3], mpn, scriptLevel)
-        gen.jsClassMemberWrapper(m[2], mpn, mpn & "_w", scriptLevel)
-      for a in instanceAccessors:
-        let mpn = jsAccessorProcName(line, col, false, a)
-        gen.jsClassMemberProc(a[4], a[5], mpn, scriptLevel)
-        gen.jsClassMemberWrapper(a[4], mpn, mpn & "_w", scriptLevel)
-      for a in staticAccessors:
-        let mpn = jsAccessorProcName(line, col, true, a)
-        gen.jsClassMemberProc(a[4], a[5], mpn, scriptLevel)
-        gen.jsClassMemberWrapper(a[4], mpn, mpn & "_w", scriptLevel)
+      for i in 4 ..< node.len:
+        let m = node[i]
+        case m.kind
+        of nkClassMethod:
+          let mpn = jsMemberProcName(line, col, m[1].boolVal,
+            jsMemberName(m, i))
+          gen.jsClassMemberProc(m[2], m[3], mpn, scriptLevel)
+          gen.jsClassMemberWrapper(m[2], mpn, mpn & "_w", scriptLevel)
+        of nkClassAccessor:
+          let mpn = jsAccessorProcName(line, col, m[1].boolVal,
+            jsMemberName(m, i), if m[3].boolVal: "g" else: "set")
+          gen.jsClassMemberProc(m[4], m[5], mpn, scriptLevel)
+          gen.jsClassMemberWrapper(m[4], mpn, mpn & "_w", scriptLevel)
+        else: discard
 
       # The runtime class object: a plain object, so every dynamic path
       # (`jsGetMethod`, `instanceof`, property reads) works on it with
@@ -715,25 +726,35 @@ block extendVanCodeForJs:
       # own properties too (inherited ones resolve through the meta
       # prototype link installed by `jsLinkClass`).
       var methodsObj = ast.newTree(nkObjectStorage)
-      for m in instanceMethods:
-        methodsObj.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
-          ast.newIdent(jsMemberProcName(line, col, false,
-            m[0].ident) & "_w")))
-      for a in instanceAccessors:
-        methodsObj.add(jsAccessorEntry(a,
-          jsAccessorProcName(line, col, false, a) & "_w", cid))
+      for i in 4 ..< node.len:
+        let m = node[i]
+        if m.kind == nkClassMethod and not m[1].boolVal and
+            m[0].kind != nkBracket:
+          methodsObj.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
+            ast.newIdent(jsMemberProcName(line, col, false,
+              jsMemberName(m, i)) & "_w")))
+        elif m.kind == nkClassAccessor and not m[1].boolVal and
+            m[0].kind != nkBracket:
+          methodsObj.add(jsAccessorEntry(m,
+            jsAccessorProcName(line, col, false, jsMemberName(m, i),
+              if m[3].boolVal: "g" else: "set") & "_w", cid))
       var staticsObj = ast.newTree(nkObjectStorage)
-      for m in staticMethods:
-        staticsObj.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
-          ast.newIdent(jsMemberProcName(line, col, true,
-            m[0].ident) & "_w")))
-      for a in staticAccessors:
-        staticsObj.add(jsAccessorEntry(a,
-          jsAccessorProcName(line, col, true, a) & "_w", cid))
+      for i in 4 ..< node.len:
+        let m = node[i]
+        if m.kind == nkClassMethod and m[1].boolVal and
+            m[0].kind != nkBracket:
+          staticsObj.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
+            ast.newIdent(jsMemberProcName(line, col, true,
+              jsMemberName(m, i)) & "_w")))
+        elif m.kind == nkClassAccessor and m[1].boolVal and
+            m[0].kind != nkBracket:
+          staticsObj.add(jsAccessorEntry(m,
+            jsAccessorProcName(line, col, true, jsMemberName(m, i),
+              if m[3].boolVal: "g" else: "set") & "_w", cid))
 
       let meta = ast.newTree(nkObjectStorage)
       meta.add(ast.newTree(nkColon, ast.newIdent("name"),
-        ast.newStringLit(clsName)))
+        ast.newStringLit(metaNameStr)))
       meta.add(ast.newTree(nkColon, ast.newIdent("cid"),
         ast.newIntLit(cid)))
       meta.add(ast.newTree(nkColon, ast.newIdent("base"),
@@ -744,22 +765,28 @@ block extendVanCodeForJs:
         ast.newIdent(newName)))
       meta.add(ast.newTree(nkColon, ast.newIdent("methods"), methodsObj))
       meta.add(ast.newTree(nkColon, ast.newIdent("statics"), staticsObj))
-      for f in staticFields:
-        let fname = f[0].ident
-        var initN = f[3]
-        if initN.kind == nkEmpty: initN = ast.newNil()
-        meta.add(ast.newTree(nkColon,
-          if f[2].boolVal:
-            ast.newStringLit("__priv" & $cid & "_" & fname)
-          else:
-            ast.newIdent(fname), initN))
-      for m in staticMethods:
-        meta.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
-          ast.newIdent(jsMemberProcName(line, col, true,
-            m[0].ident) & "_w")))
-      for a in staticAccessors:
-        meta.add(jsAccessorEntry(a,
-          jsAccessorProcName(line, col, true, a) & "_w", cid))
+      for i in 4 ..< node.len:
+        let m = node[i]
+        if m.kind == nkClassField and m[1].boolVal and
+            m[0].kind != nkBracket:
+          let fname = m[0].ident
+          var initN = m[3]
+          if initN.kind == nkEmpty: initN = ast.newNil()
+          meta.add(ast.newTree(nkColon,
+            if m[2].boolVal:
+              ast.newStringLit("__priv" & $cid & "_" & fname)
+            else:
+              ast.newIdent(fname), initN))
+        elif m.kind == nkClassMethod and m[1].boolVal and
+            m[0].kind != nkBracket:
+          meta.add(ast.newTree(nkColon, jsMethodEntryKey(m, cid),
+            ast.newIdent(jsMemberProcName(line, col, true,
+              jsMemberName(m, i)) & "_w")))
+        elif m.kind == nkClassAccessor and m[1].boolVal and
+            m[0].kind != nkBracket:
+          meta.add(jsAccessorEntry(m,
+            jsAccessorProcName(line, col, true, jsMemberName(m, i),
+              if m[3].boolVal: "g" else: "set") & "_w", cid))
 
       # `new` target, compiled before the meta object so the runtime
       # class object captures the maker proc value. Allocates, runs
@@ -794,16 +821,74 @@ block extendVanCodeForJs:
       gen.preRegisterProc(newProc, scriptLevel)
       gen.compileStmt(newProc, scriptLevel)
 
-      # Runtime binding: the pre-declared name gets the real meta
-      # object (all member procs exist by now, so the meta captures
-      # proc values rather than `any` defaults), then prototype
-      # links are installed for inherited methods/statics.
+      # Runtime binding: the meta literal lands in a temp first so
+      # computed members can install onto it (their key expressions
+      # evaluate here, in declaration order; interleaving with
+      # static field initializers above deviates from JS order).
+      # Then the pre-declared name gets the real meta object (all
+      # member procs exist by now, so the meta captures proc values
+      # rather than `any` defaults), prototype links are installed
+      # for inherited methods/statics, and static blocks run.
+      let metaTmp = base & "_meta"
+      gen.compileStmt(jsMkLet(metaTmp, meta), scriptLevel)
+      for i in 4 ..< node.len:
+        let m = node[i]
+        if m.kind == nkClassMethod and m[0].kind == nkBracket:
+          let mpn = jsMemberProcName(line, col, m[1].boolVal,
+            jsMemberName(m, i)) & "_w"
+          let holder = if m[1].boolVal: "statics" else: "methods"
+          let s1 = gen.compileExpr(ast.newTree(nkInfix,
+            ast.newIdent("="),
+            ast.newTree(nkBracket,
+              ast.newTree(nkDot, jsMkIdent(metaTmp),
+                ast.newIdent(holder)), m[0][0]),
+            ast.newIdent(mpn)))
+          gen.freeSlot(s1)
+          if m[1].boolVal:
+            let s2 = gen.compileExpr(ast.newTree(nkInfix,
+              ast.newIdent("="),
+              ast.newTree(nkBracket, jsMkIdent(metaTmp), m[0][0]),
+              ast.newIdent(mpn)))
+            gen.freeSlot(s2)
+        elif m.kind == nkClassAccessor and m[0].kind == nkBracket:
+          let mpn = jsAccessorProcName(line, col, m[1].boolVal,
+            jsMemberName(m, i), if m[3].boolVal: "g" else: "set") & "_w"
+          let holder = if m[1].boolVal: "statics" else: "methods"
+          let s1 = gen.compileExpr(ast.newTree(nkObjDefineAccessor,
+            ast.newTree(nkDot, jsMkIdent(metaTmp), ast.newIdent(holder)),
+            m[0][0],
+            if m[3].boolVal: ast.newIdent(mpn) else: ast.newEmpty(),
+            if m[3].boolVal: ast.newEmpty() else: ast.newIdent(mpn)))
+          gen.freeSlot(s1)
+          if m[1].boolVal:
+            let s2 = gen.compileExpr(ast.newTree(nkObjDefineAccessor,
+              jsMkIdent(metaTmp), m[0][0],
+              if m[3].boolVal: ast.newIdent(mpn) else: ast.newEmpty(),
+              if m[3].boolVal: ast.newEmpty() else: ast.newIdent(mpn)))
+            gen.freeSlot(s2)
+        elif m.kind == nkClassField and m[1].boolVal and
+            m[0].kind == nkBracket:
+          var initN = m[3]
+          if initN.kind == nkEmpty: initN = ast.newNil()
+          let s1 = gen.compileExpr(ast.newTree(nkInfix,
+            ast.newIdent("="),
+            ast.newTree(nkBracket, jsMkIdent(metaTmp), m[0][0]),
+            initN))
+          gen.freeSlot(s1)
       let assignSlot = gen.compileExpr(ast.newTree(nkInfix,
-        ast.newIdent("="), ast.newIdent(clsName), meta))
+        ast.newIdent("="), ast.newIdent(clsName), jsMkIdent(metaTmp)))
       gen.freeSlot(assignSlot)
       let linkSlot = gen.compileExpr(
         jsMkCall("jsLinkClass", ast.newIdent(clsName)))
       gen.freeSlot(linkSlot)
+      for blk in staticBlocks:
+        var scoped = ast.newTree(nkBlock)
+        scoped.add(ast.newTree(nkConst, ast.newTree(nkBlock,
+          ast.newTree(nkIdentDefs, ast.newIdent("this"),
+            ast.newEmpty(), ast.newIdent(clsName)))))
+        for s in blk[0]:
+          scoped.add(s)
+        gen.compileStmt(scoped, scriptLevel)
 
     proc jsSuperBaseName(node: Node): string =
       ## Base ident of a `super` node, or a loud error when the parser
