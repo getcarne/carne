@@ -1225,47 +1225,19 @@ proc desugarCoalesce(a, b: Node): Node =
     ast.newTree(nkBlock, a))
 
 proc desugarInstanceof(lhs, rhs: Node, t: Tok): Node =
-  # `x instanceof Promise`: the Promise ident desugars to a ctor call
-  # node in parsePrimary; the runtime answers from tracked promises.
-  if rhs.kind == nkCall and rhs.len >= 1 and
-      rhs[0].kind == nkIdent and rhs[0].ident == "__promiseCtorObj":
-    return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs, rhs)
-  if rhs.kind == nkCall and rhs.len >= 1 and
-      rhs[0].kind == nkIdent:
-    # Libsystem singletons: pass the constructor name (the runtime
-    # answers from value kinds; Math/JSON fall through to the loud
-    # error below, like any non-callable RHS).
-    let ctorName = case rhs[0].ident
-      of "__sysArray": "Array"
-      of "__sysString": "String"
-      of "__sysNumber": "Number"
-      of "__sysBoolean": "Boolean"
-      of "__sysObject": "Object"
-      of "__sysUint8Array": "Uint8Array"
-      of "__sysUint8ClampedArray": "Uint8ClampedArray"
-      of "__sysArrayBuffer": "ArrayBuffer"
-      of "__sysRegExp": "RegExp"
-      of "__sysDataView": "DataView"
-      of "__sysDate": "Date"
-      else: ""
-    if ctorName.len > 0:
-      return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
-        ast.newStringLit(ctorName))
   ## `a instanceof B`. Builtin constructors (the class table plus
-  ## primitives/Function) pass their name (runtime checks the value
-  ## kind); anything else passes the RHS value itself (user classes
-  ## evaluate to their runtime class object, whose prototype chain
-  ## `jsInstanceof` walks). Relational precedence (binds like `<`),
-  ## left-associative via the caller loop.
+  ## primitives/Function and the value-kind ctors below) pass their
+  ## name (runtime checks the value kind); anything else passes the
+  ## RHS value itself (user classes evaluate to their runtime class
+  ## object, whose brand chain `jsInstanceof` walks; Promise
+  ## likewise passes its constructor object). Relational precedence
+  ## (binds like `<`), left-associative via the caller loop.
   if rhs.kind != nkIdent:
     raise err(t, "only `instanceof` with a plain constructor name is " &
       "supported in the vancode engine (run without --vancode to use " &
       "JavaScriptCore)")
-  if rhs.ident in ["Date"]:
-    # No Date values exist in the subset; pass the name so the
-    # runtime can answer false instead of evaluating an undeclared
-    # constructor identifier. (Typed arrays desugar to accessor
-    # calls above and pass their real names.)
+  if rhs.ident in ["Date", "Uint8Array", "Uint8ClampedArray",
+      "ArrayBuffer", "RegExp", "DataView"]:
     return ast.newTree(nkCall, ast.newIdent("jsInstanceof"), lhs,
       ast.newStringLit(rhs.ident))
   if not classlib.isBuiltinCtor(rhs.ident):
@@ -2285,42 +2257,14 @@ proc parsePrimary(p: var Parser): Node =
     if t.s == "yield":
       raise err(t, "'yield' is not yet supported in the native " &
         "engine (run without --vancode to use JavaScriptCore)")
-    if t.s == "Promise":
-      # The Promise constructor object (host-built per run, like the
-      # Error family); a user binding named Promise is shadowed at
-      # use sites, like the timer globals.
-      return ast.newTree(nkCall,
-        ast.newIdent("__promiseCtorObj", t.ln, t.col))
     if t.s == "NaN" and t.s notin p.tyEnv:
       return ast.newFloatLit(NaN)
     if t.s == "Infinity" and t.s notin p.tyEnv:
       return ast.newFloatLit(Inf)
-    if t.s in ["Math", "JSON", "Object", "Array", "String", "Number",
-        "Boolean", "console", "process", "print", "globalThis", "Uint8Array",
-        "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView", "Date"]:
-      # Libsystem singletons (real objects from the system module);
-      # user bindings with these names are shadowed at use sites,
-      # like the timer/Promise globals above. `print` resolves to
-      # the console log function value itself.
-      let acc = case t.s
-        of "Math": "__sysMath"
-        of "JSON": "__sysJson"
-        of "Object": "__sysObject"
-        of "Array": "__sysArray"
-        of "String": "__sysString"
-        of "Number": "__sysNumber"
-        of "console": "__sysConsole"
-        of "process": "__sysProcess"
-        of "globalThis": "__sysGlobalThis"
-        of "print": "__sysPrint"
-        of "Uint8Array": "__sysUint8Array"
-        of "Uint8ClampedArray": "__sysUint8ClampedArray"
-        of "ArrayBuffer": "__sysArrayBuffer"
-        of "RegExp": "__sysRegExp"
-        of "DataView": "__sysDataView"
-        of "Date": "__sysDate"
-        else: "__sysBoolean"
-      return ast.newTree(nkCall, ast.newIdent(acc, t.ln, t.col))
+    # Libsystem singletons (Math, JSON, Object, Date, console, ...)
+    # and the Promise constructor are ordinary module globals
+    # initialized by the loader (declareSystemGlobals); plain ident
+    # resolution finds them, user bindings shadow per JS rules.
     result = ast.newIdent(t.s, t.ln, t.col)
   of tkTypeof:
     discard p.next()
@@ -2381,14 +2325,6 @@ proc parsePrimary(p: var Parser): Node =
         else: "__sysArrayBuffer"
       let ctorCall = ast.newTree(nkCall, ast.newIdent(acc, nt.ln, nt.col))
       result = ast.newTree(nkCall, ctorCall)
-      for a in args: result.add(a)
-      return result
-    if nt.s == "Date":
-      # `new Date(...)`: the singleton is a host constructor cell;
-      # __jsNew builds the instance (prototype = Date.prototype)
-      # and the cell stamps the timestamp into it as `this`.
-      result = ast.newTree(nkJsNew,
-        ast.newTree(nkCall, ast.newIdent("__sysDate", nt.ln, nt.col)))
       for a in args: result.add(a)
       return result
     if nt.s in classlib.JsErrorCtors:
@@ -3064,26 +3000,6 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
   # `String(x)` desugars to toStr (a `string` type shadows a same-named
   # proc, so a host binding would never be reached). console/process
   # are libsystem singletons reached through accessor calls.
-  if callee.kind == nkCall and callee.len >= 1 and
-      callee[0].kind == nkIdent:
-    # Libsystem accessor callees: `String(x)` conversion keeps the
-    # toStrCall shape; `Number(x)`/`Boolean(x)` conversions route to
-    # the declared global procs (exact arity, like Error ctors).
-    case callee[0].ident
-    of "__sysString":
-      if args.len == 0:
-        return ast.newStringLit("")
-      return toStrCall(args[0])
-    of "__sysNumber":
-      result = ast.newTree(nkCall, ast.newIdent("__sysNumberConv"))
-      result.add(if args.len > 0: args[0] else: ast.newNil())
-      return result
-    of "__sysBoolean":
-      result = ast.newTree(nkCall, ast.newIdent("__sysBooleanConv"))
-      result.add(if args.len > 0: args[0] else: ast.newNil())
-      return result
-    else:
-      discard
   if callee.kind == nkIdent and callee.ident == "String":
     if args.len == 0:
       return ast.newStringLit("")
@@ -3101,12 +3017,6 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
     result = ast.newTree(nkCall, callee)
     result.add(if args.len > 0: args[0] else: ast.newNil())
     return result
-  if callee.kind == nkIdent and callee.ident in ["Array", "Object"]:
-    raise err(Tok(kind: tkIdent, s: callee.ident,
-        ln: callee.ln, col: callee.col),
-      "`" & callee.ident & "` constructors are not " &
-      "supported in the vancode engine (use array/object literals; " &
-      "run without --vancode to use JavaScriptCore)")
   if callee.kind == nkIdent and callee.ident == "objAssign":
     # `Object.assign(target, ...sources)`: pack sources so the host
     # proc sees exact arity (target, sources array).
@@ -3270,26 +3180,18 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         continue
       if f.kind != tkIdent and not isWordTok(f):
         raise err(f, "expected field name after '.'")
+      var handledStatic = false
       if result.kind == nkIdent and
           classlib.findClass(result.ident).found:
-        # Builtin class statics resolve through the class table (the
-        # call itself stays generic, except folds/packs keyed on the
-        # internal impl name in `desugarCall`).
+        # Builtin class statics: compile-time constants fold here;
+        # callable statics read through the singleton object (the
+        # direct-host-proc desugar is a call-site shape handled in
+        # the call path, and impl idents have no loadable value).
         let (sok, st) = classlib.findStatic(result.ident, f.s)
-        if not sok:
-          var supported = ""
-          for i, s in classlib.findClass(result.ident).cls.statics:
-            if i > 0: supported.add("/")
-            supported.add(s.jsName)
-          raise err(f, "only `" & result.ident & "." & supported &
-            "` are supported in the vancode engine (run without " &
-            "--vancode to use JavaScriptCore)")
-        case st.kind
-        of classlib.skConst:
+        if sok and st.kind == classlib.skConst:
           result = ast.newFloatLit(st.constVal)
-        else:
-          result = ast.newIdent(st.impl)
-      else:
+          handledStatic = true
+      if not handledStatic:
         # JS property semantics: core dynamic read by name. Works
         # uniformly for object literals, class instances, and class
         # statics (the runtime class object), nil-safe to undefined.
@@ -3357,16 +3259,6 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           if recv.kind == nkIdent and recv.ident in
               ["Math", "JSON", "Object", "Array", "String", "Number"]:
             staticCls = recv.ident
-          elif recv.kind == nkCall and recv.len >= 1 and
-              recv[0].kind == nkIdent:
-            staticCls = case recv[0].ident
-              of "__sysMath": "Math"
-              of "__sysJson": "JSON"
-              of "__sysObject": "Object"
-              of "__sysArray": "Array"
-              of "__sysString": "String"
-              of "__sysNumber": "Number"
-              else: ""
           let (staticHost, packMode, staticArity) = if staticCls.len > 0:
             classlib.staticHostCall(staticCls, mname)
           else:

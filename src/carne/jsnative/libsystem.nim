@@ -2417,6 +2417,52 @@ proc cellDecodeURIComponent(ctx: pointer, rt: Runtime, thisValue: Value,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
       implSysUriDecode(c, ex, v, true))
 
+proc cellNumberConv(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Number(x)` conversion body for the callable Number global.
+  outValue[] = doubleValue(jsToNumberValue(valueArg(args, argc, 0)))
+  hostCallHandled
+
+proc cellBooleanConv(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Boolean(x)` conversion body for the callable Boolean global.
+  outValue[] = boolValue(argc >= 1 and args != nil and
+    isTruthyValue(args[0]))
+  hostCallHandled
+
+proc cellStringConv(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `String(x)` conversion body for the callable String global
+  ## (direct `String(x)` call sites keep the parser toStr shape).
+  outValue[] = jsToStringValue(rt, valueArg(args, argc, 0))
+  hostCallHandled
+
+proc singletonFunctionCell*(p: ProcessState, rt: Runtime, name: string,
+    singleton: Value): Value =
+  ## Callable global for the wrapper-object singletons (Number,
+  ## Boolean, String): a host conversion cell carrying the
+  ## singleton's own statics as fn-props, so `Number.parseInt`,
+  ## `typeof Number`, and `Number(x)` all behave as in JS.
+  if rt == nil:
+    return emptyValue()
+  let cellFn = case name
+    of "Number": cast[pointer](cellNumberConv)
+    of "Boolean": cast[pointer](cellBooleanConv)
+    of "String": cast[pointer](cellStringConv)
+    else: cast[pointer](nil)
+  if cellFn == nil:
+    return emptyValue()
+  result = newHostFunctionValue(rt, nil, cellFn)
+  if p != nil and not isEmpty(result):
+    fnPropSet(p, rt, result, "name", newStringValueZ(rt, name.cstring))
+    fnPropSet(p, rt, result, "length", int32Value(1))
+    if isObjectValue(singleton):
+      for entry in propertyEntries(rt, singleton):
+        fnPropSet(p, rt, result, entry[0], entry[1])
+
 proc conversionCell*(p: ProcessState, rt: Runtime, name: string): Value =
   ## Host cell for a global conversion function (parseInt family),
   ## installed by the loader as a real-name module global variable

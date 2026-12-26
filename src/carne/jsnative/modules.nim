@@ -481,6 +481,14 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
       let sym = loader.script.declareGlobal(module, gname, ttyAny)
       if sym != nil:
         timerSyms.add((expName, sym.varSlot))
+    var singSyms: seq[tuple[name: string, slot: int32]] = @[]
+    for gname in ["Math", "JSON", "Object", "Array", "String", "Number",
+        "Boolean", "console", "process", "globalThis", "Uint8Array",
+        "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView", "Date",
+        "Promise", "print"]:
+      let sym = loader.script.declareGlobal(module, gname, ttyAny)
+      if sym != nil:
+        singSyms.add((gname, sym.varSlot))
     discard createModule(grt, uint64(module.id), module.globalCount)
     for (gname, slot) in convSyms:
       let cell = libsystem.conversionCell(loader.process, grt, gname)
@@ -492,6 +500,43 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
     if loader.process.sysObject != nil:
       for (expName, slot) in timerSyms:
         let cell = loader.process.sysObject(grt, expName)
+        if not isEmpty(cell):
+          discard moduleSetGlobal(grt, uint64(module.id), int(slot), cell)
+      # Singleton globals (Math, console, Date, ...): ordinary
+      # global bindings initialized from the system module exports
+      # (skipped while the system module itself loads, mirroring
+      # the accessor procs' empty-value behavior).
+      for (gname, slot) in singSyms:
+        var cell = emptyValue()
+        case gname
+        of "Date":
+          cell = libsystem.buildDateSingleton(loader.process, grt)
+        of "Promise":
+          if not loader.process.sysLoading and
+              loader.ensurePromiseFactory():
+            if isEmpty(loader.process.promiseCtorObj) and
+                loader.process.makePromiseCtor != nil:
+              loader.process.promiseCtorObj =
+                loader.process.makePromiseCtor(grt)
+              rootAsyncValue(loader.process, grt,
+                loader.process.promiseCtorObj)
+            cell = loader.process.promiseCtorObj
+        of "print":
+          let consoleObj = loader.process.sysObject(grt, "Console")
+          if isObjectValue(consoleObj):
+            cell = getProp(grt, consoleObj, "log")
+        else:
+          let expName = case gname
+            of "console": "Console"
+            of "process": "Process"
+            of "globalThis": "GlobalThis"
+            else: gname
+          let singleton = loader.process.sysObject(grt, expName)
+          if gname in ["Number", "Boolean", "String"]:
+            cell = libsystem.singletonFunctionCell(loader.process, grt,
+              gname, singleton)
+          else:
+            cell = singleton
         if not isEmpty(cell):
           discard moduleSetGlobal(grt, uint64(module.id), int(slot), cell)
   discard loader.script.addProc(module, "jsGetMethod",
