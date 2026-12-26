@@ -452,6 +452,20 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
   for (name, impl) in libsystem.makeSysGlobalProcs(loader.process):
     discard loader.script.addProc(module, name, sysParamsFor(name),
       ttyAny, impl)
+  # Global conversion functions under their real names as ordinary
+  # global variable bindings holding host cells (single-binding JS
+  # semantics: user declarations shadow the binding; the __sys*
+  # registrations above remain for internal/system-module use).
+  let grt = loader.session.rt
+  if grt != nil:
+    for gname in ["parseInt", "parseFloat", "isNaN", "isFinite",
+        "encodeURI", "encodeURIComponent", "decodeURI",
+        "decodeURIComponent"]:
+      let sym = loader.script.declareGlobal(module, gname, ttyAny)
+      let cell = libsystem.conversionCell(loader.process, grt, gname)
+      if sym != nil and not isEmpty(cell):
+        discard moduleSetGlobal(grt, uint64(module.id),
+          int(sym.varSlot), cell)
   discard loader.script.addProc(module, "jsGetMethod",
     @[paramDef("recv", ttyAny), paramDef("key", ttyAny)], ttyAny,
     libsystem.makeJsGetMethodProc(loader.process))

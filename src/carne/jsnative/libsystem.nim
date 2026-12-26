@@ -110,6 +110,11 @@ proc implsysObjAssign*(ctx: Runtime, exception: ptr Value, target: Value, srcs: 
             e.value = res
             raise e
           continue
+        let lk = objectLookupSlotKind(ctx, target,
+          internKeyZ(ctx, entry[0].cstring))
+        if lk >= 0 and (lk and 1) == 0 and (lk and 4) != 0:
+          discard popRoot(ctx)
+          continue
         setPropValue(ctx, target, entry[0], entry[1])
         discard popRoot(ctx)
   target
@@ -219,15 +224,25 @@ proc descHasField(ctx: Runtime, d: Value, name: string): bool =
   ## Whether descriptor object `d` carries an own field `name`.
   objectOffsetOfKey(ctx, d, internKeyZ(ctx, name.cstring)) >= 0
 
-proc implSysObjDefineProperty*(ctx: Runtime, exception: ptr Value,
-    o: Value, k: Value, d: Value): Value =
+proc implSysObjDefineProperty*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, o: Value, k: Value, d: Value): Value =
   ## Object.defineProperty: accessor and data descriptors over the
-  ## core accessor slots. Deviations (documented): `writable` and
-  ## `configurable` are accepted but not enforced (data writes always
-  ## land; redefinition is always allowed), targets must be plain
-  ## objects (function-cell targets throw), and a descriptor field
-  ## inherited from the descriptor's prototype is not seen.
-  if not isObjectValue(o):
+  ## core accessor slots (objects) or the function-cell side table
+  ## (functions, `p` required there). Attributes ride the shape
+  ## kind bits (hidden/non-writable/non-configurable) and are
+  ## enforced: non-writable data writes drop, non-configurable
+  ## redefinitions throw, sealed objects reject new properties.
+  ## Deviations (documented): descriptor fields inherited from the
+  ## descriptor's prototype are not seen, function-cell targets
+  ## ignore enumerable/writable/configurable (function props have
+  ## no enumeration support in this engine), and non-configurable
+  ## rules use SameValue bit equality for values/get/set.
+  let isFnTarget = isCell(o) and kindOfCell(o) == cellFunction
+  if not isObjectValue(o) and not isFnTarget:
+    return throwError(ctx,
+      "Object.defineProperty called on non-object", exception,
+      "TypeError")
+  if isFnTarget and p == nil:
     return throwError(ctx,
       "Object.defineProperty called on non-object", exception,
       "TypeError")
@@ -245,8 +260,83 @@ proc implSysObjDefineProperty*(ctx: Runtime, exception: ptr Value,
     return throwError(ctx,
       "Invalid property descriptor. Cannot both specify accessors " &
       "and a value or writable attribute", exception, "TypeError")
+  if isFnTarget:
+    let accBefore = fnAccessorGet(p, o, key)
+    let dataBefore = fnPropGet(p, o, key)
+    let existedFn = accBefore.found or dataBefore.found
+    if hasGet or hasSet:
+      var getter = if hasGet: getProp(ctx, d, "get")
+        else: undefinedValue()
+      var setter = if hasSet: getProp(ctx, d, "set")
+        else: undefinedValue()
+      if hasGet and not isUndefined(getter) and
+          not (isCell(getter) and kindOfCell(getter) == cellFunction):
+        return throwError(ctx, "Getter must be a function", exception,
+          "TypeError")
+      if hasSet and not isUndefined(setter) and
+          not (isCell(setter) and kindOfCell(setter) == cellFunction):
+        return throwError(ctx, "Setter must be a function", exception,
+          "TypeError")
+      if accBefore.found:
+        if not hasGet:
+          getter = accBefore.get
+        if not hasSet:
+          setter = accBefore.set
+      fnAccessorSet(p, ctx, o, key, getter, setter)
+      if dataBefore.found:
+        discard fnPropClear(p, o, key)
+    else:
+      if (hasValue or hasWritable) and accBefore.found:
+        discard fnAccessorClear(p, o, key)
+      if hasValue:
+        fnPropSet(p, ctx, o, key, getProp(ctx, d, "value"))
+      elif not existedFn:
+        fnPropSet(p, ctx, o, key, undefinedValue())
+    return o
   let ownBefore = objectAccessorOwn(ctx, o, kk)
   let existed = ownBefore.code != 0
+  let offBefore = objectOffsetOfKey(ctx, o, kk)
+  let kindBefore = if offBefore >= 0:
+    shapeSlotKind(ctx, objectShapeId(o), offBefore) else: 0
+  let wasAccessor = ownBefore.code == 2
+  let wasWritable = (kindBefore and 4) == 0
+  let wasConfigurable = (kindBefore and 8) == 0
+  let hasConfigurable = descHasField(ctx, d, "configurable")
+  proc redefineErr(): Value =
+    throwError(ctx, "Cannot redefine property: " & key, exception,
+      "TypeError")
+  if not existed and objectIsSealed(ctx, o):
+    return throwError(ctx,
+      "Cannot define property " & key & ", object is not extensible",
+      exception, "TypeError")
+  if existed and not wasConfigurable:
+    if hasEnum and isTruthyValue(getProp(ctx, d, "enumerable")) !=
+        ((kindBefore and 2) == 0):
+      return redefineErr()
+    if hasConfigurable and
+        isTruthyValue(getProp(ctx, d, "configurable")):
+      return redefineErr()
+    if wasAccessor:
+      if hasValue or hasWritable:
+        return redefineErr()
+      if hasGet and bitsOf(getProp(ctx, d, "get")) !=
+          bitsOf(ownBefore.get):
+        return redefineErr()
+      if hasSet and bitsOf(getProp(ctx, d, "set")) !=
+          bitsOf(ownBefore.set):
+        return redefineErr()
+    else:
+      if hasGet or hasSet:
+        return redefineErr()
+      if not wasWritable:
+        if hasWritable and isTruthyValue(getProp(ctx, d, "writable")):
+          return redefineErr()
+        if hasValue:
+          let cur = objectLookupOwn(ctx, o, kk)
+          let nv = getProp(ctx, d, "value")
+          if bitsOf(nv) != bitsOf(
+              if cur.found: cur.value else: undefinedValue()):
+            return redefineErr()
   if hasGet or hasSet:
     var getter = if hasGet: getProp(ctx, d, "get")
       else: undefinedValue()
@@ -275,19 +365,58 @@ proc implSysObjDefineProperty*(ctx: Runtime, exception: ptr Value,
       discard objectAddProperty(ctx, o, kk, getProp(ctx, d, "value"))
     elif not existed:
       discard objectAddProperty(ctx, o, kk, undefinedValue())
-  if hasEnum:
-    discard objectSetSlotHidden(ctx, o, kk,
-      not isTruthyValue(getProp(ctx, d, "enumerable")))
-  elif not existed:
-    discard objectSetSlotHidden(ctx, o, kk, true)
+  # Final attributes into the kind byte (bit 0 preserved from the
+  # post-define state; absent fields keep current values on
+  # existing props and default false on new props).
+  let ownNow = objectAccessorOwn(ctx, o, kk)
+  let offNow = objectOffsetOfKey(ctx, o, kk)
+  if offNow >= 0:
+    var writableF = wasWritable
+    if hasWritable:
+      writableF = isTruthyValue(getProp(ctx, d, "writable"))
+    var configurableF = wasConfigurable
+    if hasConfigurable:
+      configurableF = isTruthyValue(getProp(ctx, d, "configurable"))
+    var enumerableF = (kindBefore and 2) == 0
+    if hasEnum:
+      enumerableF = isTruthyValue(getProp(ctx, d, "enumerable"))
+    if not existed:
+      if not hasWritable: writableF = false
+      if not hasConfigurable: configurableF = false
+      if not hasEnum: enumerableF = false
+    let kindNow = shapeSlotKind(ctx, objectShapeId(o), offNow)
+    var finalKind = kindNow and 1
+    if not enumerableF: finalKind = finalKind or 2
+    if ownNow.code != 2 and not writableF: finalKind = finalKind or 4
+    if not configurableF: finalKind = finalKind or 8
+    discard objectSetSlotKind(ctx, o, kk, int(finalKind))
   o
 
-proc implSysObjGetOwnPropertyDescriptor*(ctx: Runtime,
+proc implSysObjGetOwnPropertyDescriptor*(p: ProcessState, ctx: Runtime,
     exception: ptr Value, o: Value, k: Value): Value =
   ## Object.getOwnPropertyDescriptor: a fresh descriptor object for
   ## own properties (accessor or data), undefined when absent.
-  ## `configurable` always reads false and data `writable` true (the
-  ## enforced-attributes deviation of defineProperty above).
+  ## Attributes read from the shape kind bits (function-cell
+  ## targets report the documented defaults instead).
+  if isCell(o) and kindOfCell(o) == cellFunction and p != nil:
+    let fkey = jsDisplayString(ctx, k)
+    let acc = fnAccessorGet(p, o, fkey)
+    let desc = newObjectValue(ctx)
+    discard pushRoot(ctx, desc)
+    if acc.found:
+      setProp(ctx, desc, "get", acc.get)
+      setProp(ctx, desc, "set", acc.set)
+    else:
+      let found = fnPropGet(p, o, fkey)
+      if not found.found:
+        discard popRoot(ctx)
+        return undefinedValue()
+      setProp(ctx, desc, "value", found.v)
+      setProp(ctx, desc, "writable", boolValue(true))
+    setProp(ctx, desc, "enumerable", boolValue(false))
+    setProp(ctx, desc, "configurable", boolValue(false))
+    discard popRoot(ctx)
+    return desc
   if not isObjectValue(o):
     if isEmpty(o) or isNullOrUndefined(o):
       return throwError(ctx,
@@ -302,8 +431,8 @@ proc implSysObjGetOwnPropertyDescriptor*(ctx: Runtime,
   let desc = newObjectValue(ctx)
   discard pushRoot(ctx, desc)
   let off = objectOffsetOfKey(ctx, o, kk)
-  let hidden = off >= 0 and
-    (shapeSlotKind(ctx, objectShapeId(o), off) and 2) != 0
+  let kindNow = if off >= 0:
+    shapeSlotKind(ctx, objectShapeId(o), off) else: 0
   if own.code == 2:
     setProp(ctx, desc, "get", own.get)
     setProp(ctx, desc, "set", own.set)
@@ -311,11 +440,84 @@ proc implSysObjGetOwnPropertyDescriptor*(ctx: Runtime,
     let found = objectLookupOwn(ctx, o, kk)
     setProp(ctx, desc, "value",
       if found.found: found.value else: undefinedValue())
-    setProp(ctx, desc, "writable", boolValue(true))
-  setProp(ctx, desc, "enumerable", boolValue(not hidden))
-  setProp(ctx, desc, "configurable", boolValue(false))
+    setProp(ctx, desc, "writable", boolValue((kindNow and 4) == 0))
+  setProp(ctx, desc, "enumerable", boolValue((kindNow and 2) == 0))
+  setProp(ctx, desc, "configurable", boolValue((kindNow and 8) == 0))
   discard popRoot(ctx)
   desc
+
+proc implSysParseFloatValue*(rt: Runtime, v: Value): float64 =
+  ## `parseFloat(string)` core (shared by the __sys host proc and
+  ## the global cell): longest valid numeric prefix, NaN if none.
+  let s = valueStringArg(rt, v).strip()
+  var i = 0
+  if i < s.len and s[i] in {'+', '-'}:
+    inc i
+  var digits = 0
+  while i < s.len and s[i] in {'0'..'9'}:
+    inc i
+    inc digits
+  if i < s.len and s[i] == '.':
+    inc i
+    while i < s.len and s[i] in {'0'..'9'}:
+      inc i
+      inc digits
+  if digits == 0:
+    return 0.0 / 0.0
+  if i < s.len and s[i] in {'e', 'E'}:
+    var j = i + 1
+    if j < s.len and s[j] in {'+', '-'}:
+      inc j
+    var expDigits = 0
+    while j < s.len and s[j] in {'0'..'9'}:
+      inc j
+      inc expDigits
+    if expDigits > 0:
+      i = j
+  try:
+    parseFloat(s[0 ..< i])
+  except CatchableError:
+    0.0 / 0.0
+
+proc implSysParseIntValue*(rt: Runtime, v: Value, radixV: Value): float64 =
+  ## `parseInt(string[, radix])` core (see implSysParseFloatValue).
+  let s = valueStringArg(rt, v).strip()
+  var i = 0
+  var sign = 1.0
+  if i < s.len and s[i] in {'+', '-'}:
+    if s[i] == '-': sign = -1.0
+    inc i
+  var radix = if not (isEmpty(radixV) or isNull(radixV) or
+      isUndefined(radixV)):
+    toIntIndex(radixV) else: 0
+  if radix == 0:
+    if i + 1 < s.len and s[i] == '0' and s[i + 1] in {'x', 'X'}:
+      radix = 16
+      i += 2
+    else:
+      radix = 10
+  elif radix == 16 and i + 1 < s.len and s[i] == '0' and
+      s[i + 1] in {'x', 'X'}:
+    i += 2
+  if radix < 2 or radix > 36:
+    return 0.0 / 0.0
+  var value = 0.0
+  var any = false
+  while i < s.len:
+    let c = s[i]
+    var digit = -1
+    if c in {'0'..'9'}:
+      digit = ord(c) - ord('0')
+    elif c in {'a'..'z'}:
+      digit = ord(c) - ord('a') + 10
+    elif c in {'A'..'Z'}:
+      digit = ord(c) - ord('A') + 10
+    if digit < 0 or digit >= radix:
+      break
+    value = value * float64(radix) + float64(digit)
+    any = true
+    inc i
+  if any: sign * value else: 0.0 / 0.0
 
 proc uriUnreserved(cp: uint32, component: bool): bool =
   ## JS `encodeURI[Component]` never-escaped set (ASCII only).
@@ -676,8 +878,8 @@ proc buildDateSingleton*(p: ProcessState, rt: Runtime): Value =
   p.dateProto = proto
   ctor
 
-proc implSysObjCreate*(ctx: Runtime, exception: ptr Value,
-    proto: Value, props: Value): Value =
+proc implSysObjCreate*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, proto: Value, props: Value): Value =
   ## Object.create(proto[, descriptors]): a fresh object with the
   ## given shape prototype (null/undefined = none). A second
   ## argument defines properties descriptor-by-descriptor (our
@@ -698,12 +900,67 @@ proc implSysObjCreate*(ctx: Runtime, exception: ptr Value,
       let keyVal = hostStringValue(ctx, entry[0])
       discard pushRoot(ctx, keyVal)
       discard pushRoot(ctx, entry[1])
-      discard implSysObjDefineProperty(ctx, exception, obj, keyVal,
+      discard implSysObjDefineProperty(p, ctx, exception, obj, keyVal,
         entry[1])
       discard popRoot(ctx)
       discard popRoot(ctx)
   discard popRoot(ctx)
   obj
+
+proc lockObjectSlots(ctx: Runtime, o: Value, bits: uint8) =
+  ## OR `bits` into every own slot kind byte (freeze/seal state).
+  for i in 0 ..< objectSlotCount(o):
+    let sid = objectShapeId(o)
+    let kind = shapeSlotKind(ctx, sid, i)
+    if (kind and int(bits)) != int(bits):
+      discard objectSetSlotKind(ctx, o, shapeKeyAt(ctx, sid, i),
+        kind or int(bits))
+
+proc implSysObjFreeze*(ctx: Runtime, exception: ptr Value, o: Value): Value =
+  ## Object.freeze: seal + every slot non-configurable and every
+  ## data slot non-writable. Primitives return unchanged (modern
+  ## JS); function cells are not locked (documented deviation:
+  ## fn props live in the side table, not shape slots).
+  if isObjectValue(o):
+    lockObjectSlots(ctx, o, 12'u8)
+    discard objectSetSealed(ctx, o, true)
+  o
+
+proc implSysObjSeal*(ctx: Runtime, exception: ptr Value, o: Value): Value =
+  ## Object.seal: sealed + every slot non-configurable.
+  if isObjectValue(o):
+    lockObjectSlots(ctx, o, 8'u8)
+    discard objectSetSealed(ctx, o, true)
+  o
+
+proc implSysObjPreventExtensions*(ctx: Runtime, exception: ptr Value,
+    o: Value): Value =
+  ## Object.preventExtensions: sealed shape only.
+  if isObjectValue(o):
+    discard objectSetSealed(ctx, o, true)
+  o
+
+proc implSysObjIsFrozen*(ctx: Runtime, exception: ptr Value, o: Value): Value =
+  if not isObjectValue(o):
+    return boolValue(true)
+  boolValue(objectIsFrozen(ctx, o))
+
+proc implSysObjIsSealed*(ctx: Runtime, exception: ptr Value, o: Value): Value =
+  if not isObjectValue(o):
+    return boolValue(true)
+  if not objectIsSealed(ctx, o):
+    return boolValue(false)
+  let sid = objectShapeId(o)
+  for i in 0 ..< objectSlotCount(o):
+    if (shapeSlotKind(ctx, sid, i) and 8) == 0:
+      return boolValue(false)
+  boolValue(true)
+
+proc implSysObjIsExtensible*(ctx: Runtime, exception: ptr Value,
+    o: Value): Value =
+  if not isObjectValue(o):
+    return boolValue(false)
+  boolValue(not objectIsSealed(ctx, o))
 
 proc implsysArrayFrom*(ctx: Runtime, exception: ptr Value, x: Value): Value =
   if isEmpty(x) or isNullOrUndefined(x):
@@ -933,15 +1190,40 @@ bridge.init proc(module: bridge.Module) =
 
     module.registerFn sysObjDefineProperty(o: Value, k: Value, d: Value):
       ## Object.defineProperty(obj, key, descriptor) -> obj
-      implsysObjDefineProperty(ctx, exception, o, k, d)
+      implsysObjDefineProperty(module.ctx.process, ctx, exception, o, k, d)
 
     module.registerFn sysObjGetOwnPropertyDescriptor(o: Value, k: Value):
       ## Object.getOwnPropertyDescriptor(obj, key) -> descriptor | undefined
-      implsysObjGetOwnPropertyDescriptor(ctx, exception, o, k)
+      implsysObjGetOwnPropertyDescriptor(module.ctx.process, ctx,
+        exception, o, k)
 
     module.registerFn sysObjCreate(proto: Value, props: Value):
       ## Object.create(proto[, descriptors]) -> object
-      implsysObjCreate(ctx, exception, proto, props)
+      implsysObjCreate(module.ctx.process, ctx, exception, proto, props)
+
+    module.registerFn sysObjFreeze(o: Value):
+      ## Object.freeze(obj) -> obj
+      implsysObjFreeze(ctx, exception, o)
+
+    module.registerFn sysObjSeal(o: Value):
+      ## Object.seal(obj) -> obj
+      implsysObjSeal(ctx, exception, o)
+
+    module.registerFn sysObjPreventExtensions(o: Value):
+      ## Object.preventExtensions(obj) -> obj
+      implsysObjPreventExtensions(ctx, exception, o)
+
+    module.registerFn sysObjIsFrozen(o: Value):
+      ## Object.isFrozen(obj) -> boolean
+      implsysObjIsFrozen(ctx, exception, o)
+
+    module.registerFn sysObjIsSealed(o: Value):
+      ## Object.isSealed(obj) -> boolean
+      implsysObjIsSealed(ctx, exception, o)
+
+    module.registerFn sysObjIsExtensible(o: Value):
+      ## Object.isExtensible(obj) -> boolean
+      implsysObjIsExtensible(ctx, exception, o)
 
     module.registerFn sysNumIsInteger(v: Value):
       ## Number.isInteger(value) -> boolean
@@ -1031,7 +1313,13 @@ const __sysObjectObj = {
   fromEntries: function(a) { return __native_sysObjFromEntries(a); },
   defineProperty: function(o, k, d) { return __native_sysObjDefineProperty(o, k, d); },
   getOwnPropertyDescriptor: function(o, k) { return __native_sysObjGetOwnPropertyDescriptor(o, k); },
-  create: function(o, p) { return __native_sysObjCreate(o, p); }
+  create: function(o, p) { return __native_sysObjCreate(o, p); },
+  freeze: function(o) { return __native_sysObjFreeze(o); },
+  seal: function(o) { return __native_sysObjSeal(o); },
+  preventExtensions: function(o) { return __native_sysObjPreventExtensions(o); },
+  isFrozen: function(o) { return __native_sysObjIsFrozen(o); },
+  isSealed: function(o) { return __native_sysObjIsSealed(o); },
+  isExtensible: function(o) { return __native_sysObjIsExtensible(o); }
 };
 const __sysArrayObj = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newArray(arguments); };
 __sysArrayObj.isArray = function(v) { return __native_sysArrayIsArray(v); };
@@ -1129,6 +1417,8 @@ exports.Process = __sysProcessObj;
       "sysObjValues", "sysObjEntries", "sysObjAssign", "sysObjHasOwn",
       "sysObjFromEntries", "sysObjDefineProperty",
       "sysObjGetOwnPropertyDescriptor", "sysObjCreate",
+      "sysObjFreeze", "sysObjSeal", "sysObjPreventExtensions",
+      "sysObjIsFrozen", "sysObjIsSealed", "sysObjIsExtensible",
       "sysArrayIsArray", "sysArrayFrom", "sysObjIs", "sysStrFromCharCode", "sysStrFromCodePoint", "sysNumIsInteger", "sysNumIsSafeInteger", "sysNumIsFinite", "sysNumIsNaN", "sysMathAtan"]:
     module.addWrapperLine("delete exports." & internal & ";\n")
 
@@ -1394,30 +1684,166 @@ proc cellObjIs(ctx: pointer, rt: Runtime, thisValue: Value,
 proc cellObjDefineProperty(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
+  let p = cast[ProcessState](ctx)
   let o = valueArg(args, argc, 0)
   let k = valueArg(args, argc, 1)
   let d = valueArg(args, argc, 2)
   callImpl(rt, outValue,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
-      implSysObjDefineProperty(c, ex, o, k, d))
+      implSysObjDefineProperty(p, c, ex, o, k, d))
 
 proc cellObjGetOwnPropertyDescriptor(ctx: pointer, rt: Runtime,
     thisValue: Value, args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
+  let p = cast[ProcessState](ctx)
   let o = valueArg(args, argc, 0)
   let k = valueArg(args, argc, 1)
   callImpl(rt, outValue,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
-      implSysObjGetOwnPropertyDescriptor(c, ex, o, k))
+      implSysObjGetOwnPropertyDescriptor(p, c, ex, o, k))
 
 proc cellObjCreate(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
+  let p = cast[ProcessState](ctx)
   let proto = valueArg(args, argc, 0)
   let props = valueArg(args, argc, 1)
   callImpl(rt, outValue,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
-      implSysObjCreate(c, ex, proto, props))
+      implSysObjCreate(p, c, ex, proto, props))
+
+proc cellParseInt(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  outValue[] = doubleValue(implSysParseIntValue(rt,
+    valueArg(args, argc, 0), valueArg(args, argc, 1)))
+  hostCallHandled
+
+proc cellParseFloat(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  outValue[] = doubleValue(implSysParseFloatValue(rt,
+    valueArg(args, argc, 0)))
+  hostCallHandled
+
+proc cellIsNaN(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let d = jsToNumberValue(valueArg(args, argc, 0))
+  outValue[] = boolValue(d != d)
+  hostCallHandled
+
+proc cellIsFinite(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let d = jsToNumberValue(valueArg(args, argc, 0))
+  outValue[] = boolValue(d == d and d != Inf and d != -Inf)
+  hostCallHandled
+
+proc cellEncodeURI(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysUriEncode(c, ex, v, false))
+
+proc cellEncodeURIComponent(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysUriEncode(c, ex, v, true))
+
+proc cellDecodeURI(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysUriDecode(c, ex, v, false))
+
+proc cellDecodeURIComponent(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let v = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysUriDecode(c, ex, v, true))
+
+proc conversionCell*(p: ProcessState, rt: Runtime, name: string): Value =
+  ## Host cell for a global conversion function (parseInt family),
+  ## installed by the loader as a real-name module global variable
+  ## binding: values, `typeof`, and direct calls all resolve
+  ## through the ordinary global, with user bindings shadowing it
+  ## per JS single-binding semantics.
+  if rt == nil:
+    return emptyValue()
+  let (cellFn, len) = case name
+    of "parseInt": (cast[pointer](cellParseInt), 2'i32)
+    of "parseFloat": (cast[pointer](cellParseFloat), 1'i32)
+    of "isNaN": (cast[pointer](cellIsNaN), 1'i32)
+    of "isFinite": (cast[pointer](cellIsFinite), 1'i32)
+    of "encodeURI": (cast[pointer](cellEncodeURI), 1'i32)
+    of "encodeURIComponent": (cast[pointer](cellEncodeURIComponent), 1'i32)
+    of "decodeURI": (cast[pointer](cellDecodeURI), 1'i32)
+    of "decodeURIComponent": (cast[pointer](cellDecodeURIComponent), 1'i32)
+    else: (cast[pointer](nil), 0'i32)
+  if cellFn == nil:
+    return emptyValue()
+  result = newHostFunctionValue(rt, nil, cellFn)
+  if p != nil and not isEmpty(result):
+    fnPropSet(p, rt, result, "name", newStringValueZ(rt, name.cstring))
+    fnPropSet(p, rt, result, "length", int32Value(len))
+
+proc cellObjFreeze(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let o = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjFreeze(c, ex, o))
+
+proc cellObjSeal(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let o = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjSeal(c, ex, o))
+
+proc cellObjPreventExtensions(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let o = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjPreventExtensions(c, ex, o))
+
+proc cellObjIsFrozen(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let o = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjIsFrozen(c, ex, o))
+
+proc cellObjIsSealed(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let o = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjIsSealed(c, ex, o))
+
+proc cellObjIsExtensible(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let o = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjIsExtensible(c, ex, o))
 
 proc cellArrayIsArray(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
@@ -1537,7 +1963,8 @@ proc patchSysCells*(p: ProcessState, rt: Runtime, obj: Value, kind: string) =
   if rt == nil or isEmpty(obj):
     return
   proc install(name: string, cellFn: MathCellProc, len: int32) =
-    let cell = newHostFunctionValue(rt, nil, cast[pointer](cellFn))
+    let cell = newHostFunctionValue(rt, cast[pointer](p),
+      cast[pointer](cellFn))
     if isEmpty(cell):
       return
     if isObjectValue(obj):
@@ -1566,6 +1993,12 @@ proc patchSysCells*(p: ProcessState, rt: Runtime, obj: Value, kind: string) =
     install("getOwnPropertyDescriptor",
       cellObjGetOwnPropertyDescriptor, 2)
     install("create", cellObjCreate, 1)
+    install("freeze", cellObjFreeze, 1)
+    install("seal", cellObjSeal, 1)
+    install("preventExtensions", cellObjPreventExtensions, 1)
+    install("isFrozen", cellObjIsFrozen, 1)
+    install("isSealed", cellObjIsSealed, 1)
+    install("isExtensible", cellObjIsExtensible, 1)
   of "Array":
     install("isArray", cellArrayIsArray, 1)
     install("from", cellArrayFrom, 1)
@@ -1626,7 +2059,6 @@ proc makeSysJsonProcs*(p: ProcessState):
 
 proc makeSysObjectProcs*(p: ProcessState):
     seq[tuple[name: string, arity: int, impl: HostProcImpl]] =
-  discard p
   proc v1(f: proc (ctx: Runtime, ex: ptr Value, a: Value): Value {.closure.}):
       HostProcImpl =
     result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
@@ -1664,10 +2096,41 @@ proc makeSysObjectProcs*(p: ProcessState):
     ("__native_sysObjHasOwn", 2, v2(implSysObjHasOwn)),
     ("__native_sysObjFromEntries", 1, v1(implSysObjFromEntries)),
     ("__native_sysObjIs", 2, v2(implSysObjIs)),
-    ("__native_sysObjDefineProperty", 3, v3(implSysObjDefineProperty)),
+    ("__native_sysObjDefineProperty", 3,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let a = valueArg(args, argc, 0)
+        let b = valueArg(args, argc, 1)
+        let c = valueArg(args, argc, 2)
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysObjDefineProperty(p, ctx, ex, a, b, c))),
     ("__native_sysObjGetOwnPropertyDescriptor", 2,
-      v2(implSysObjGetOwnPropertyDescriptor)),
-    ("__native_sysObjCreate", 2, v2(implSysObjCreate)),
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let a = valueArg(args, argc, 0)
+        let b = valueArg(args, argc, 1)
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysObjGetOwnPropertyDescriptor(p, ctx, ex, a, b))),
+    ("__native_sysObjCreate", 2,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let a = valueArg(args, argc, 0)
+        let b = valueArg(args, argc, 1)
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysObjCreate(p, ctx, ex, a, b))),
+    ("__native_sysObjFreeze", 1, v1(implSysObjFreeze)),
+    ("__native_sysObjSeal", 1, v1(implSysObjSeal)),
+    ("__native_sysObjPreventExtensions", 1,
+      v1(implSysObjPreventExtensions)),
+    ("__native_sysObjIsFrozen", 1, v1(implSysObjIsFrozen)),
+    ("__native_sysObjIsSealed", 1, v1(implSysObjIsSealed)),
+    ("__native_sysObjIsExtensible", 1, v1(implSysObjIsExtensible)),
     ("__native_sysObjAssign", 2,
       proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
           outValue: ptr Value): cint {.closure.} =
@@ -1814,85 +2277,16 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
   proc parseFloatImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =
     let rt = cast[Runtime](rtPtr)
-    let s = valueStringArg(rt,
-      if argc > 0 and args != nil: args[0]
-      else: undefinedValue()).strip()
-    var i = 0
-    if i < s.len and s[i] in {'+', '-'}:
-      inc i
-    var digits = 0
-    while i < s.len and s[i] in {'0'..'9'}:
-      inc i
-      inc digits
-    if i < s.len and s[i] == '.':
-      inc i
-      while i < s.len and s[i] in {'0'..'9'}:
-        inc i
-        inc digits
-    if digits == 0:
-      outValue[] = doubleValue(0.0 / 0.0)
-      return hostCallHandled
-    if i < s.len and s[i] in {'e', 'E'}:
-      var j = i + 1
-      if j < s.len and s[j] in {'+', '-'}:
-        inc j
-      var expDigits = 0
-      while j < s.len and s[j] in {'0'..'9'}:
-        inc j
-        inc expDigits
-      if expDigits > 0:
-        i = j
-    try:
-      outValue[] = doubleValue(parseFloat(s[0 ..< i]))
-    except CatchableError:
-      outValue[] = doubleValue(0.0 / 0.0)
+    outValue[] = doubleValue(implSysParseFloatValue(rt,
+      if argc > 0 and args != nil: args[0] else: undefinedValue()))
     hostCallHandled
 
   proc parseIntImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =
     let rt = cast[Runtime](rtPtr)
-    let s = valueStringArg(rt,
-      if argc > 0 and args != nil: args[0]
-      else: undefinedValue()).strip()
-    var i = 0
-    var sign = 1.0
-    if i < s.len and s[i] in {'+', '-'}:
-      if s[i] == '-': sign = -1.0
-      inc i
-    var radix = if argc > 1 and args != nil and
-        not (isEmpty(args[1]) or isNull(args[1]) or
-          isUndefined(args[1])):
-      toIntIndex(args[1]) else: 0
-    if radix == 0:
-      if i + 1 < s.len and s[i] == '0' and s[i + 1] in {'x', 'X'}:
-        radix = 16
-        i += 2
-      else:
-        radix = 10
-    elif radix == 16 and i + 1 < s.len and s[i] == '0' and
-        s[i + 1] in {'x', 'X'}:
-      i += 2
-    if radix < 2 or radix > 36:
-      outValue[] = doubleValue(0.0 / 0.0)
-      return hostCallHandled
-    var value = 0.0
-    var any = false
-    while i < s.len:
-      let c = s[i]
-      var digit = -1
-      if c in {'0'..'9'}:
-        digit = ord(c) - ord('0')
-      elif c in {'a'..'z'}:
-        digit = ord(c) - ord('a') + 10
-      elif c in {'A'..'Z'}:
-        digit = ord(c) - ord('A') + 10
-      if digit < 0 or digit >= radix:
-        break
-      value = value * float64(radix) + float64(digit)
-      any = true
-      inc i
-    outValue[] = if any: doubleValue(sign * value)
-      else: doubleValue(0.0 / 0.0)
+    outValue[] = doubleValue(implSysParseIntValue(rt,
+      if argc > 0 and args != nil: args[0] else: undefinedValue(),
+      if argc > 1 and args != nil: args[1] else: undefinedValue()))
     hostCallHandled
 
   result.add(("__sysNumberConv", numberConv))
@@ -3120,6 +3514,11 @@ proc deletePropImpl(p: ProcessState, rt: Runtime,
   if isObjectValue(target):
     let k = internKeyZ(rt, key.cstring)
     let off = objectOffsetOfKey(rt, target, k)
+    if off >= 0 and
+        (shapeSlotKind(rt, objectShapeId(target), off) and 8) != 0:
+      # Non-configurable property: delete fails (returns false).
+      outValue[] = boolValue(false)
+      return 1
     if off >= 0:
       # Deleting clears the accessor/hidden slot-kind bits too, so a
       # later assignment recreates a plain enumerable data property.
@@ -4607,6 +5006,19 @@ proc jsGetMethodImpl*(p: ProcessState, rt: Runtime,
         fnPrototype(p, rt, args[0], true) else: undefinedValue()
       return 1
     if p != nil:
+      let acc = fnAccessorGet(p, args[0], keyName)
+      if acc.found:
+        if isUndefined(acc.get) or isEmpty(acc.get):
+          outValue[] = undefinedValue()
+          return 1
+        let (res, status) = callFunction(rt, acc.get, @[], args[0])
+        if status == runUncaughtThrow:
+          outValue[] = res
+          return hostCallThrow
+        if isRunOk(status):
+          outValue[] = res
+          return 1
+        return 0
       let (found, v) = fnPropGet(p, args[0], keyName)
       if found:
         outValue[] = v

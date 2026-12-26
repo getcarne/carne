@@ -3057,17 +3057,6 @@ proc desugarCall(callee: Node, args: seq[Node]): Node =
       return result
     else:
       discard
-  if callee.kind == nkIdent and callee.ident in ["parseInt",
-      "parseFloat", "isNaN", "isFinite", "encodeURI",
-      "encodeURIComponent", "decodeURI", "decodeURIComponent"]:
-    # Global conversion functions live in libsystem now (declared
-    # per module like the timer procs).
-    result = ast.newTree(nkCall, ast.newIdent("__sys" &
-      callee.ident[0].toUpperAscii() & callee.ident[1 .. ^1]))
-    result.add(if args.len > 0: args[0] else: ast.newNil())
-    if callee.ident == "parseInt":
-      result.add(if args.len > 1: args[1] else: ast.newNil())
-    return result
   if callee.kind == nkIdent and callee.ident == "String":
     if args.len == 0:
       return ast.newStringLit("")

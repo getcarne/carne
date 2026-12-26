@@ -689,3 +689,76 @@ test "vancode js adapter: URI globals, function length, arguments extras":
     }
     outer();
   """).output == "3"
+
+test "vancode js adapter: real-name conversion globals":
+  # parseInt family are ordinary module globals now (host cells in
+  # variable bindings): direct calls, typeof, and value positions
+  # all resolve without parser rewrites.
+  check runJsVanCode("""
+    parseInt("42") + ":" + parseInt("ff", 16) + ":" + parseFloat("1.5x") +
+      ":" + isNaN("x") + ":" + isFinite(3);
+  """).output == "42:255:1.5:true:true"
+  check runJsVanCode("typeof parseInt + \":\" + typeof encodeURIComponent;").output ==
+    "function:function"
+  check runJsVanCode("""
+    var enc = encodeURIComponent;
+    enc("a b") + ":" + enc.name + ":" + enc.length;
+  """).output == "a%20b:encodeURIComponent:1"
+  check runJsVanCode("""
+    function shadowTest() {
+      let parseInt = function (s) { return 99; };
+      return parseInt("12");
+    }
+    shadowTest();
+  """).output == "99"
+  check runJsVanCode("""
+    function parseInt(x) { return 99; }
+    parseInt("12");
+  """).output == "99"
+
+test "vancode js adapter: defineProperty on functions and attributes":
+  check runJsVanCode("""
+    function f() { return 1; }
+    Object.defineProperty(f, "x", {
+      get: function () { return 42; },
+      set: function (v) { this._sx = v; }
+    });
+    f.x = 7;
+    f.x + ":" + f._sx + ":" + f["x"];
+  """).output == "42:7:42"
+  check runJsVanCode("""
+    var o = {x: 1};
+    Object.defineProperty(o, "x", {writable: false});
+    o.x = 9;
+    o.x;
+  """).output == "1"
+  check runJsVanCode("""
+    var o = {};
+    Object.defineProperty(o, "x",
+      {value: 1, writable: false, configurable: false, enumerable: true});
+    var msg = "";
+    try { Object.defineProperty(o, "x", {value: 2}); }
+    catch (e) { msg = e.name; }
+    msg + ":" + (delete o.x) + ":" + o.x;
+  """).output == "TypeError:false:1"
+  check runJsVanCode("""
+    var o = {a: 1};
+    Object.freeze(o);
+    o.a = 9; o.b = 2;
+    o.a + ":" + o.b + ":" + Object.isFrozen(o) + ":" +
+      Object.isExtensible(o) + ":" + Object.isSealed(o);
+  """).output == "1:undefined:true:false:true"
+  check runJsVanCode("""
+    var o = {a: 1};
+    Object.seal(o);
+    o.a = 5; o.b = 2;
+    o.a + ":" + o.b + ":" + Object.isSealed(o) + ":" + Object.isFrozen(o);
+  """).output == "5:undefined:true:false"
+  check runJsVanCode("""
+    var o = {};
+    Object.preventExtensions(o);
+    var msg = "";
+    try { Object.defineProperty(o, "z", {value: 1}); }
+    catch (e) { msg = e.name; }
+    msg + ":" + Object.isExtensible(o);
+  """).output == "TypeError:false"

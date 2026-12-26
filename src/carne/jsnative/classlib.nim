@@ -268,6 +268,12 @@ proc staticHostCall*(cls, jsName: string): tuple[hostName: string,
     of "defineProperty": result = ("__native_sysObjDefineProperty", 0, 3)
     of "getOwnPropertyDescriptor": result = ("__native_sysObjGetOwnPropertyDescriptor", 0, 2)
     of "create": result = ("__native_sysObjCreate", 0, 2)
+    of "freeze": result = ("__native_sysObjFreeze", 0, 1)
+    of "seal": result = ("__native_sysObjSeal", 0, 1)
+    of "preventExtensions": result = ("__native_sysObjPreventExtensions", 0, 1)
+    of "isFrozen": result = ("__native_sysObjIsFrozen", 0, 1)
+    of "isSealed": result = ("__native_sysObjIsSealed", 0, 1)
+    of "isExtensible": result = ("__native_sysObjIsExtensible", 0, 1)
     else: result = ("", 0, 0)
   of "Array":
     case jsName
@@ -356,6 +362,18 @@ const
       kind: skCall, constVal: 0.0, ret: retUnknown),
     (jsName: "create", impl: "objCreate", params: @["o", "p"], retTy: ttyAny, arity: 2,
       kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "freeze", impl: "objFreeze", params: @["o"], retTy: ttyAny, arity: 1,
+      kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "seal", impl: "objSeal", params: @["o"], retTy: ttyAny, arity: 1,
+      kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "preventExtensions", impl: "objPreventExtensions", params: @["o"], retTy: ttyAny, arity: 1,
+      kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "isFrozen", impl: "objIsFrozen", params: @["o"], retTy: ttyBool, arity: 1,
+      kind: skCall, constVal: 0.0, ret: retBool),
+    (jsName: "isSealed", impl: "objIsSealed", params: @["o"], retTy: ttyBool, arity: 1,
+      kind: skCall, constVal: 0.0, ret: retBool),
+    (jsName: "isExtensible", impl: "objIsExtensible", params: @["o"], retTy: ttyBool, arity: 1,
+      kind: skCall, constVal: 0.0, ret: retBool),
   ]
 
   JsArrayStatics*: seq[JsStatic] = @[

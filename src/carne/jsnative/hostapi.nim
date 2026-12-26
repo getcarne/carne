@@ -208,6 +208,12 @@ type
       ## function cells have no own-property storage in the heap
       ## layout, so `F.prototype` and expando props live here.
     fnPropsReady*: bool
+    fnAccessors*: Table[string, tuple[get: Value, set: Value]]
+      ## Function-cell accessor side table (key: fn bits + name):
+      ## defineProperty accessors on function cells, which have no
+      ## heap object storage; invoked by the adapter read/write
+      ## paths ahead of the data side table.
+    fnAccessorsReady*: bool
     arrProps*: Table[string, Value]
       ## Array-cell expando side table (key: array bits + name):
       ## array cells have no property storage, so props like a
@@ -1147,6 +1153,58 @@ proc fnPropSet*(p: ProcessState, rt: Runtime, fn: Value, key: string,
   p.fnProps[fnPropKey(fn, key)] = v
   if rt != nil and not isEmpty(v):
     rootAsyncValue(p, rt, v)
+
+proc fnPropClear*(p: ProcessState, fn: Value, key: string): bool =
+  ## Remove a function-cell data property (accessor conversion).
+  if p == nil or not p.fnPropsReady:
+    return false
+  let k = fnPropKey(fn, key)
+  if p.fnProps.hasKey(k):
+    p.fnProps.del(k)
+    true
+  else:
+    false
+
+proc ensureFnAccessors(p: ProcessState) =
+  if not p.fnAccessorsReady:
+    p.fnAccessors = initTable[string, tuple[get: Value, set: Value]]()
+    p.fnAccessorsReady = true
+
+proc fnAccessorGet*(p: ProcessState, fn: Value,
+    key: string): tuple[found: bool, get: Value, set: Value] =
+  ## Function-cell accessor descriptor read.
+  if p == nil or not p.fnAccessorsReady:
+    return (false, emptyValue(), emptyValue())
+  let k = fnPropKey(fn, key)
+  if p.fnAccessors.hasKey(k):
+    let d = p.fnAccessors[k]
+    (true, d.get, d.set)
+  else:
+    (false, emptyValue(), emptyValue())
+
+proc fnAccessorSet*(p: ProcessState, rt: Runtime, fn: Value, key: string,
+    getter: Value, setter: Value) =
+  ## Function-cell accessor write; sides rooted for the run.
+  if p == nil:
+    return
+  ensureFnAccessors(p)
+  p.fnAccessors[fnPropKey(fn, key)] = (getter, setter)
+  if rt != nil:
+    if not isEmpty(getter):
+      rootAsyncValue(p, rt, getter)
+    if not isEmpty(setter):
+      rootAsyncValue(p, rt, setter)
+
+proc fnAccessorClear*(p: ProcessState, fn: Value, key: string): bool =
+  ## Remove a function-cell accessor (data conversion).
+  if p == nil or not p.fnAccessorsReady:
+    return false
+  let k = fnPropKey(fn, key)
+  if p.fnAccessors.hasKey(k):
+    p.fnAccessors.del(k)
+    true
+  else:
+    false
 
 proc fnPrototype*(p: ProcessState, rt: Runtime, fn: Value,
     create: bool): Value =

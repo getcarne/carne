@@ -87,6 +87,44 @@ proc processStateOf(hookCtx: pointer): ProcessState =
     return nil
   cast[ProcessState](hookCtx)
 
+proc fnAccessorGetInvoke(runtime: Runtime, p: ProcessState, base: Value,
+    keyName: string, outValue: ptr Value): tuple[handled: bool, code: cint] =
+  ## Function-cell accessor read (defineProperty targets are cells
+  ## with side-table storage): handled=false when no accessor is
+  ## registered, so callers fall through to the data side table.
+  let acc = fnAccessorGet(p, base, keyName)
+  if not acc.found:
+    return (false, 0)
+  if isUndefined(acc.get) or isEmpty(acc.get):
+    outValue[] = undefinedValue()
+    return (true, 1)
+  let (res, status) = callFunction(runtime, acc.get, @[], base)
+  if status == runUncaughtThrow:
+    outValue[] = res
+    return (true, hostCallThrow)
+  if isRunOk(status):
+    outValue[] = res
+    return (true, 1)
+  (true, 0)
+
+proc fnAccessorSetInvoke(runtime: Runtime, p: ProcessState, base: Value,
+    keyName: string, value: Value,
+    outValue: ptr Value): tuple[handled: bool, code: cint] =
+  ## Function-cell accessor write; a missing setter drops the write
+  ## (sloppy semantics, matching the object-cell paths).
+  let acc = fnAccessorGet(p, base, keyName)
+  if not acc.found:
+    return (false, 0)
+  if isUndefined(acc.set) or isEmpty(acc.set):
+    return (true, 1)
+  let (res, status) = callFunction(runtime, acc.set, [value], base)
+  if status == runUncaughtThrow:
+    outValue[] = res
+    return (true, hostCallThrow)
+  if isRunOk(status):
+    return (true, 1)
+  (true, 0)
+
 proc jsResolveHostCall(hookCtx: pointer, rt: Runtime, callee: Value,
     argc: int32): HostFastProc {.cdecl.} =
   discard hookCtx
@@ -548,6 +586,10 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           fnPrototype(p, runtime, base, true) else: undefinedValue()
         return 1
       if p != nil:
+        let accRes = fnAccessorGetInvoke(runtime, p, base, keyName,
+          outValue)
+        if accRes.handled:
+          return accRes.code
         let (found, v) = fnPropGet(p, base, keyName)
         if found:
           outValue[] = v
@@ -693,6 +735,10 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           fnPrototype(p, runtime, base, true) else: undefinedValue()
         return 1
       if p != nil:
+        let accRes = fnAccessorGetInvoke(runtime, p, base, keyName,
+          outValue)
+        if accRes.handled:
+          return accRes.code
         let (found, v) = fnPropGet(p, base, keyName)
         if found:
           outValue[] = v
@@ -835,6 +881,10 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
         if isRunOk(status):
           return 1
         return 0
+      let lk = objectLookupSlotKind(runtime, base, key)
+      if lk >= 0 and (lk and 1) == 0 and (lk and 4) != 0:
+        # Non-writable data slot: bracket write dropped (sloppy).
+        return 1
       discard objectAddProperty(runtime, base, key, slot(instr.dst))
       return 1
     if isArrayValue(base):
@@ -893,8 +943,12 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       let p = processStateOf(hookCtx)
       if p == nil:
         return 0
-      fnPropSet(p, runtime, base, jsDisplayString(runtime, index),
-        slot(instr.dst))
+      let keyName = jsDisplayString(runtime, index)
+      let accRes = fnAccessorSetInvoke(runtime, p, base, keyName,
+        slot(instr.dst), outValue)
+      if accRes.handled:
+        return accRes.code
+      fnPropSet(p, runtime, base, keyName, slot(instr.dst))
       return 1
     return 0
   of opSetProperty:
@@ -906,8 +960,12 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       let p = processStateOf(hookCtx)
       if p == nil:
         return 0
-      fnPropSet(p, runtime, base, keyString(runtime, instr.key),
-        slot(instr.dst))
+      let keyName = keyString(runtime, instr.key)
+      let accRes = fnAccessorSetInvoke(runtime, p, base, keyName,
+        slot(instr.dst), outValue)
+      if accRes.handled:
+        return accRes.code
+      fnPropSet(p, runtime, base, keyName, slot(instr.dst))
       return 1
     if isArrayValue(base):
       let pArr4 = processStateOf(hookCtx)
