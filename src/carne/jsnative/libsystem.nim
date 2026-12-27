@@ -15,6 +15,7 @@
 import std/[math, random, strutils, tables, times]
 
 import pkg/openparser/json as ojson
+import bigints
 
 import vancode/abi/value
 import vancode/abi/types
@@ -24,6 +25,7 @@ from vancode/frontend/symbols import HostProcImpl, paramDef, ttyAny,
 import vancode/ffi/client
 
 import ./hostapi
+import ./promises as jsPromises
 import ../bridge
 import pkg/openparser/regex/[parser, compiler, vm]
 
@@ -35,6 +37,10 @@ proc implsysJsonParse*(ctx: Runtime, exception: ptr Value, s: string): Value =
       "SyntaxError")
 
 proc implsysJsonStringify*(ctx: Runtime, exception: ptr Value, v: Value): Value =
+  if isBigIntValue(ctx, v):
+    return throwError(ctx,
+      "JSON.stringify: Do not know how to serialize a BigInt", exception,
+      "TypeError")
   var stack: seq[uint64] = @[]
   try:
     let node = valueToJsonNode(ctx, v, stack, 0, exception)
@@ -1483,6 +1489,201 @@ proc buildDateSingleton*(p: ProcessState, rt: Runtime): Value =
   p.dateProto = proto
   ctor
 
+# --- BigInt (host layer; brand helpers live in hostapi) -------------------
+
+proc implSysBigIntLit*(ctx: Runtime, exception: ptr Value,
+    textVal: Value, proto: Value): Value =
+  ## Parser-lowered BigInt literal text -> branded value (the lexer
+  ## already validated the digits; this canonicalizes via the package).
+  let text = if isCell(textVal) and kindOfCell(textVal) == cellString:
+      asString(ctx, textVal)
+    else:
+      jsDisplayString(ctx, textVal)
+  let (okParse, decStr) = parseBigIntText(text)
+  if not okParse:
+    return throwError(ctx, "Cannot convert " & text & " to a BigInt",
+      exception, "SyntaxError")
+  newBigIntValue(ctx, decStr, proto)
+
+proc expandExponentDecimal(s: string): string =
+  ## `formatJsNumber` exponent form (`1.5e+21`) expanded to plain digits
+  ## (fractional results keep a `.` so the BigInt parse rejects them).
+  let epos = s.find('e')
+  if epos < 0:
+    return s
+  var mant = s[0 ..< epos]
+  let exp = parseInt(s[epos + 1 ..< s.len])
+  var neg = false
+  if mant.startsWith("-"):
+    neg = true
+    mant = mant[1 ..< mant.len]
+  elif mant.startsWith("+"):
+    mant = mant[1 ..< mant.len]
+  let dot = mant.find('.')
+  let digits = mant.replace(".", "")
+  let intDigits = if dot >= 0: dot else: mant.len
+  let point = intDigits + exp
+  var outp = digits
+  if point >= digits.len:
+    outp &= "0".repeat(point - digits.len)
+  elif point > 0:
+    outp = digits[0 ..< point] & "." & digits[point ..< digits.len]
+  else:
+    outp = "0." & "0".repeat(-point) & digits
+  if neg: "-" & outp else: outp
+
+proc bigIntFromValueRt(rt: Runtime, proto: Value, v: Value,
+    outValue: ptr Value): bool =
+  ## `BigInt(v)` conversion; on failure `outValue` holds the JS error
+  ## value and the result is false (caller returns hostCallThrow).
+  let mint = proc (dec: string): Value {.closure.} =
+    newBigIntValue(rt, dec, proto)
+  let (foundBig, _) = bigIntDecOf(rt, v)
+  if foundBig:
+    outValue[] = v
+    return true
+  if isBool(v):
+    outValue[] = mint(if asBool(v): "1" else: "0")
+    return true
+  if isNumber(v):
+    let f = asNumber(v)
+    if f != f or f == Inf or f == -Inf or f != trunc(f):
+      outValue[] = makeJsErrorValue(rt, "RangeError",
+        "The number cannot be converted to a BigInt because it is not an integer")
+      return false
+    if f >= -9223372036854775808.0 and f < 9223372036854775808.0:
+      outValue[] = mint(toString(initBigInt(int64(f))))
+      return true
+    try:
+      let (okParse, decStr) =
+        parseBigIntText(expandExponentDecimal(formatJsNumber(f)))
+      if okParse:
+        outValue[] = mint(decStr)
+        return true
+    except CatchableError:
+      discard
+    outValue[] = makeJsErrorValue(rt, "RangeError",
+      "The number cannot be converted to a BigInt because it is not an integer")
+    return false
+  if isCell(v) and kindOfCell(v) == cellString:
+    let s = asString(rt, v)
+    let (okParse, decStr) = parseBigIntText(s)
+    if okParse:
+      outValue[] = mint(decStr)
+      return true
+    outValue[] = makeJsErrorValue(rt, "SyntaxError",
+      "Cannot convert " & s & " to a BigInt")
+    return false
+  if isNull(v):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Cannot convert null to a BigInt")
+    return false
+  if isUndefined(v) or isEmpty(v):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Cannot convert undefined to a BigInt")
+    return false
+  outValue[] = makeJsErrorValue(rt, "TypeError",
+    "Cannot convert object to a BigInt")
+  false
+
+proc bigIntCallCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `BigInt` constructor cell (`ctx` = ProcessState): plain calls
+  ## convert; under `__jsNew` (this carries BigInt.prototype) throws
+  ## TypeError, matching JS.
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  if p != nil and isObjectValue(thisValue) and
+      not isEmpty(p.bigIntProto):
+    let parent = shapePrototype(rt, objectShapeId(thisValue))
+    if bitsOf(parent) == bitsOf(p.bigIntProto):
+      outValue[] = makeJsErrorValue(rt, "TypeError",
+        "BigInt is not a constructor")
+      return hostCallThrow
+  if argc < 1 or args == nil:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Cannot convert undefined to a BigInt")
+    return hostCallThrow
+  if bigIntFromValueRt(rt,
+      if p != nil: p.bigIntProto else: emptyValue(), args[0], outValue):
+    hostCallHandled
+  else:
+    hostCallThrow
+
+proc bigToStringCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `BigInt.prototype.toString([radix])` (package radix conversion).
+  discard ctx
+  let (foundBig, decBig) = bigIntDecOf(rt, thisValue)
+  if not foundBig:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "BigInt.prototype.toString requires a BigInt receiver")
+    return hostCallThrow
+  var radix: range[2..36] = 10
+  if argc >= 1 and args != nil and not isEmpty(args[0]) and
+      not isNullOrUndefined(args[0]):
+    if isBigIntValue(rt, args[0]):
+      outValue[] = makeJsErrorValue(rt, "TypeError",
+        "Cannot convert a BigInt value to a number")
+      return hostCallThrow
+    let rnum = jsToNumberValue(args[0])
+    if rnum != rnum or trunc(rnum) < 2 or trunc(rnum) > 36:
+      outValue[] = makeJsErrorValue(rt, "RangeError",
+        "toString() radix must be between 2 and 36")
+      return hostCallThrow
+    radix = range[2..36](int(trunc(rnum)))
+  outValue[] = hostStringValue(rt, toString(initBigInt(decBig), radix))
+  hostCallHandled
+
+proc bigValueOfCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `BigInt.prototype.valueOf()`: the receiver itself.
+  discard ctx
+  discard args
+  discard argc
+  if isBigIntValue(rt, thisValue):
+    outValue[] = thisValue
+    hostCallHandled
+  else:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "BigInt.prototype.valueOf requires a BigInt receiver")
+    hostCallThrow
+
+proc buildBigIntSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Build (once per run) and cache the `BigInt` constructor cell:
+  ## a host function cell named "BigInt" with length 1, whose
+  ## prototype carries toString/valueOf for branded instances.
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.bigIntCtor):
+    return p.bigIntCtor
+  let ctor = newHostFunctionValue(rt, cast[pointer](p),
+    cast[pointer](bigIntCallCell))
+  if isEmpty(ctor):
+    return emptyValue()
+  discard pushRoot(rt, ctor)
+  let proto = fnPrototype(p, rt, ctor, true)
+  if isObjectValue(proto):
+    for (mname, mfn) in [
+        ("toString", bigToStringCell),
+        ("valueOf", bigValueOfCell)]:
+      let cell = newHostFunctionValue(rt, cast[pointer](p),
+        cast[pointer](mfn))
+      if not isEmpty(cell):
+        setProp(rt, proto, mname, cell)
+        fnPropSet(p, rt, cell, "name",
+          newStringValueZ(rt, mname.cstring))
+        fnPropSet(p, rt, cell, "length", int32Value(0))
+  fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, "BigInt".cstring))
+  fnPropSet(p, rt, ctor, "length", int32Value(1))
+  discard popRoot(rt)
+  rootAsyncValue(p, rt, ctor)
+  p.bigIntCtor = ctor
+  p.bigIntProto = proto
+  ctor
+
 proc implSysObjCreate*(p: ProcessState, ctx: Runtime,
     exception: ptr Value, proto: Value, props: Value): Value =
   ## Object.create(proto[, descriptors]): a fresh object with the
@@ -1690,6 +1891,1361 @@ proc privInvokeAccessor(ctx: Runtime, exception: ptr Value, recv: Value,
     if isRunOk(st): res else: undefinedValue()
   else:
     v
+
+proc superBaseMeta(ctx: Runtime, exception: ptr Value,
+    base: Value): Value =
+  ## Validate a dynamic-super base meta argument (callers pass the
+  ## class meta's `base` field value, or a directly evaluated base
+  ## ident for unresolved plain-name bases).
+  if not isObjectValue(base):
+    return throwError(ctx, "'super' is only valid in a derived class",
+      exception, "TypeError")
+  base
+
+proc implSysSuperGet*(ctx: Runtime, exception: ptr Value,
+    clsMeta, keyVal, receiver: Value): Value =
+  ## `super.m` / `super[k]` read: base-meta methods lookup (accessor
+  ## aware, receiver-threaded), receiver fallback for fields.
+  let base = superBaseMeta(ctx, exception, clsMeta)
+  if isEmpty(base):
+    return emptyValue()
+  let keyName = jsDisplayString(ctx, keyVal)
+  let key = internKeyZ(ctx, keyName.cstring)
+  let methods = getProp(ctx, base, "methods")
+  if isObjectValue(methods):
+    let acc = objectLookupAccessor(ctx, methods, key)
+    if acc.code == 2:
+      if isUndefined(acc.get) or isEmpty(acc.get):
+        return undefinedValue()
+      return privInvokeAccessor(ctx, exception, receiver, acc.get,
+        acc.set, undefinedValue(), true)
+    let hit = objectLookupOwn(ctx, methods, key)
+    if hit.found:
+      return hit.value
+  if isObjectValue(receiver):
+    let racc = objectLookupAccessor(ctx, receiver, key)
+    if racc.code == 2:
+      if isUndefined(racc.get) or isEmpty(racc.get):
+        return undefinedValue()
+      return privInvokeAccessor(ctx, exception, receiver, racc.get,
+        racc.set, undefinedValue(), true)
+    let rhit = objectLookup(ctx, receiver, key)
+    if rhit.found:
+      return rhit.value
+  undefinedValue()
+
+proc superPackedArgs(ctx: Runtime, arr: Value): seq[Value] =
+  ## Unpack a parser-packed argument array for super calls.
+  discard ctx
+  if isArrayValue(arr):
+    for i in 0 ..< arrayLength(arr):
+      result.add(arrayGet(arr, i))
+
+proc implSysSuperCall*(ctx: Runtime, exception: ptr Value,
+    clsMeta, keyVal, receiver, argsArr: Value): Value =
+  ## `super.m(args...)` dynamic form: look up, then call with receiver.
+  let fn = implSysSuperGet(ctx, exception, clsMeta, keyVal, receiver)
+  if not isEmpty(exception[]):
+    return emptyValue()
+  let (res, st) = callFunction(ctx, fn, superPackedArgs(ctx, argsArr),
+    receiver)
+  if st == runUncaughtThrow:
+    exception[] = res
+    return emptyValue()
+  if isRunOk(st):
+    return res
+  throwError(ctx, "super method is not callable", exception, "TypeError")
+
+proc implSysSuperCtorCall*(ctx: Runtime, exception: ptr Value,
+    clsMeta, thisValue, argsArr: Value): Value =
+  ## Derived `super(args...)` dynamic form: the base meta's ctor proc
+  ## called with the new instance as `this` (result discarded by the
+  ## statement lowering, like the direct path).
+  let base = superBaseMeta(ctx, exception, clsMeta)
+  if isEmpty(base):
+    return emptyValue()
+  let ctorFn = getProp(ctx, base, "ctor")
+  # Member ctor procs take the hidden `__this` as first parameter
+  # (the direct emitSuperCall path packs it the same way).
+  var ctorArgs: seq[Value] = @[thisValue]
+  for a in superPackedArgs(ctx, argsArr):
+    ctorArgs.add(a)
+  let (res, st) = callFunction(ctx, ctorFn, ctorArgs, thisValue)
+  if st == runUncaughtThrow:
+    exception[] = res
+    return emptyValue()
+  if isRunOk(st):
+    return res
+  throwError(ctx, "base constructor is not callable", exception,
+    "TypeError")
+
+proc implSysPrivIn*(ctx: Runtime, exception: ptr Value,
+    meta, nameVal, recv: Value): Value =
+  ## `#x in obj`: true when the receiver carries this class's brand
+  ## for the named private element (declared field/method/accessor).
+  if isNullOrUndefined(recv) or isEmpty(recv):
+    return throwError(ctx,
+      "cannot use 'in' operator to search for a private member in " &
+      "null or undefined", exception, "TypeError")
+  if not (isObjectValue(recv) or
+      (isCell(recv) and kindOfCell(recv) in {cellFunction, cellArray})):
+    return boolValue(false)
+  if not privBrandOk(ctx, recv, meta):
+    return boolValue(false)
+  let key = privMangledKey(ctx, meta, nameVal)
+  if objectLookupOwn(ctx, recv, key).found:
+    return boolValue(true)
+  var curMeta = meta
+  var guard = 0
+  while isClassMeta(ctx, curMeta) and guard < 10000:
+    inc guard
+    for holderName in ["methods", "statics"]:
+      let holder = getProp(ctx, curMeta, holderName)
+      if isObjectValue(holder):
+        if objectAccessorOwn(ctx, holder, key).code == 2:
+          return boolValue(true)
+        if objectLookupOwn(ctx, holder, key).found:
+          return boolValue(true)
+    let nxt = objectLookupOwn(ctx, curMeta,
+      internKeyZ(ctx, "base".cstring))
+    if not nxt.found:
+      break
+    curMeta = nxt.value
+  boolValue(false)
+
+proc valueArg(args: ptr UncheckedArray[Value], argc: int32, idx: int): Value
+proc genStateOf(rt: Runtime, obj: Value): tuple[found: bool, st: int32]
+proc genIsAsyncGen(rt: Runtime, obj: Value): bool
+
+# --- Iterable materialization, Set/Map, iterators -------------------------
+# The protocol key is the legacy "@@iterator" string (no Symbol global
+# in the subset yet): host materialization and user `@@iterator`
+# methods share it. Set/Map store entries in hidden array slots (the
+# BigInt/Date brand pattern); iterators snapshot their items at
+# creation (live-view iteration during mutation is a deviation).
+
+proc iterStateKey(rt: Runtime): KeyId =
+  let s = "\x01carneIterState"
+  internKey(rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
+proc setItemsKey(rt: Runtime): KeyId =
+  let s = "\x01carneSetItems"
+  internKey(rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
+proc mapItemsKey(rt: Runtime): KeyId =
+  let s = "\x01carneMapItems"
+  internKey(rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
+proc lookupMethodValue(ctx: Runtime, exception: ptr Value, obj: Value,
+    keyName: string): Value =
+  ## Property read with accessor invocation (protocol method lookup:
+  ## `@@iterator`, `next`); undefined when absent or not object-like.
+  if not (isObjectValue(obj) or
+      (isCell(obj) and kindOfCell(obj) in {cellFunction, cellArray})):
+    return undefinedValue()
+  let key = internKeyZ(ctx, keyName.cstring)
+  let acc = objectLookupAccessor(ctx, obj, key)
+  if acc.code == 2:
+    if isUndefined(acc.get) or isEmpty(acc.get):
+      return undefinedValue()
+    return privInvokeAccessor(ctx, exception, obj, acc.get, acc.set,
+      undefinedValue(), true)
+  let hit = objectLookup(ctx, obj, key)
+  if hit.found:
+    return hit.value
+  undefinedValue()
+
+proc implSysIterableToArray*(ctx: Runtime, exception: ptr Value,
+    v: Value): Value =
+  ## Materialize an iterable into an array for of-loops: arrays pass
+  ## through by identity (live length reads in the desugar), strings
+  ## by rune, protocol iterables by `@@iterator`/`next` consumption.
+  ## Non-iterables throw TypeError.
+  if isArrayValue(v):
+    return v
+  if genIsAsyncGen(ctx, v):
+    # Async generators are not sync-iterable (the for-await desugar
+    # drives them through the iterator branch instead). Sync
+    # generators fall through to protocol consumption below (their
+    # @@iterator returns themselves); the for-of desugar branches
+    # on __sysIsGenerator before ever materializing them, so
+    # infinite generators are not exhausted upfront there.
+    return throwError(ctx, "value is not iterable", exception,
+      "TypeError")
+  if isStringCellValue(v):
+    let arr = newArrayValue(ctx, 0)
+    discard pushRoot(ctx, arr)
+    for i in 0 ..< stringLength(v):
+      let ch = stringCharAt(ctx, v, int64(i))
+      discard pushRoot(ctx, ch)
+      arrayPush(arr, ch)
+      discard popRoot(ctx)
+    discard popRoot(ctx)
+    return arr
+  let iterFn = lookupMethodValue(ctx, exception, v, "@@iterator")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if not (isCell(iterFn) and kindOfCell(iterFn) == cellFunction):
+    return throwError(ctx, "value is not iterable", exception, "TypeError")
+  let (iterRes, iterSt) = callFunction(ctx, iterFn, @[], v)
+  if iterSt == runUncaughtThrow:
+    exception[] = iterRes
+    return emptyValue()
+  if not isRunOk(iterSt):
+    return throwError(ctx, "value is not iterable", exception, "TypeError")
+  let arr = newArrayValue(ctx, 0)
+  discard pushRoot(ctx, arr)
+  discard pushRoot(ctx, iterRes)
+  while true:
+    let nextFn = lookupMethodValue(ctx, exception, iterRes, "next")
+    if not isEmpty(exception[]):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return emptyValue()
+    if not (isCell(nextFn) and kindOfCell(nextFn) == cellFunction):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return throwError(ctx, "iterator.next is not a function",
+        exception, "TypeError")
+    let (step, stepSt) = callFunction(ctx, nextFn, @[], iterRes)
+    if stepSt == runUncaughtThrow:
+      exception[] = step
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return emptyValue()
+    if not isRunOk(stepSt):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return throwError(ctx, "iterator.next is not a function",
+        exception, "TypeError")
+    let doneV = getProp(ctx, step, "done")
+    if isTruthyValue(doneV):
+      break
+    let valV = getProp(ctx, step, "value")
+    discard pushRoot(ctx, valV)
+    discard pushRoot(ctx, step)
+    arrayPush(arr, valV)
+    discard popRoot(ctx)
+    discard popRoot(ctx)
+  discard popRoot(ctx)
+  discard popRoot(ctx)
+  arr
+
+proc tryIterableToArray(rt: Runtime, v: Value,
+    outValue: ptr Value): tuple[ok: bool, arr: Value] =
+  ## Direct-call variant of the iterable materializer for host cells
+  ## not running under `callImpl`: HostThrow from the impl layer
+  ## becomes the exception value in `outValue`.
+  var ex = emptyValue()
+  try:
+    let arr = implSysIterableToArray(rt, addr ex, v)
+    if not isEmpty(ex):
+      outValue[] = ex
+      return (false, emptyValue())
+    (true, arr)
+  except HostThrow as e:
+    outValue[] = e.value
+    (false, emptyValue())
+
+proc brandedItems(rt: Runtime, obj: Value, key: KeyId): Value =
+  ## Hidden items array of a branded object (empty sentinel when the
+  ## receiver is not branded there).
+  if not isObjectValue(obj):
+    return emptyValue()
+  let found = objectLookupOwn(rt, obj, key)
+  if found.found and isArrayValue(found.value):
+    found.value
+  else:
+    emptyValue()
+
+proc stampBrandedItems(rt: Runtime, obj: Value, key: KeyId, items: Value) =
+  discard pushRoot(rt, obj)
+  discard pushRoot(rt, items)
+  discard objectAddProperty(rt, obj, key, items)
+  discard objectSetSlotHidden(rt, obj, key, true)
+  discard popRoot(rt)
+  discard popRoot(rt)
+
+proc strictValueEq(rt: Runtime, a, b: Value): bool =
+  ## Set/Map key equality: SameValueZero (NaN matches NaN) over the
+  ## strict-equality rules (BigInt by value).
+  if isNumber(a) and isNumber(b):
+    let fa = asNumber(a)
+    let fb = asNumber(b)
+    if fa != fa and fb != fb:
+      return true
+  let (bigH, bigEq) = jsBigIntStrictEq(rt, a, b)
+  if bigH:
+    return bigEq
+  jsStrictEqValue(a, b)
+
+proc setHasItem(rt: Runtime, items, v: Value): bool =
+  for i in 0 ..< arrayLength(items):
+    if strictValueEq(rt, arrayGet(items, i), v):
+      return true
+  false
+
+proc setAddItem(rt: Runtime, items, v: Value) =
+  if not setHasItem(rt, items, v):
+    arrayPush(items, v)
+
+proc setDeleteItem(rt: Runtime, items, v: Value): bool =
+  for i in 0 ..< arrayLength(items):
+    if strictValueEq(rt, arrayGet(items, i), v):
+      for j in i ..< arrayLength(items) - 1:
+        arraySet(items, j, arrayGet(items, j + 1))
+      arraySetLength(items, arrayLength(items) - 1)
+      return true
+  false
+
+proc mapFindIdx(rt: Runtime, items, k: Value): int =
+  for i in 0 ..< arrayLength(items):
+    let pair = arrayGet(items, i)
+    if isArrayValue(pair) and arrayLength(pair) >= 2 and
+        strictValueEq(rt, arrayGet(pair, 0), k):
+      return i
+  -1
+
+proc mapSetItem(rt: Runtime, items, k, v: Value) =
+  let idx = mapFindIdx(rt, items, k)
+  if idx >= 0:
+    arraySet(arrayGet(items, idx), 1, v)
+    return
+  let pair = newArrayValue(rt, 0)
+  discard pushRoot(rt, pair)
+  discard pushRoot(rt, k)
+  discard pushRoot(rt, v)
+  arrayPush(pair, k)
+  arrayPush(pair, v)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  arrayPush(items, pair)
+  discard popRoot(rt)
+
+proc snapshotArray(rt: Runtime, src: Value): Value =
+  ## Shallow copy of an array value (iterator snapshots).
+  let arr = newArrayValue(rt, 0)
+  discard pushRoot(rt, arr)
+  if isArrayValue(src):
+    for i in 0 ..< arrayLength(src):
+      let el = arrayGet(src, i)
+      discard pushRoot(rt, el)
+      arrayPush(arr, el)
+      discard popRoot(rt)
+  discard popRoot(rt)
+  arr
+
+proc iterNextCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Iterator `next()`: shared-prototype cell over [items, index]
+  ## state arrays (Set/Map/generator iteration snapshots).
+  discard ctx
+  discard args
+  discard argc
+  let state = brandedItems(rt, thisValue, iterStateKey(rt))
+  if isEmpty(state):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Iterator.prototype.next called on incompatible receiver")
+    return hostCallThrow
+  let items = arrayGet(state, 0)
+  let idx = int(jsToNumberValue(arrayGet(state, 1)))
+  var val = undefinedValue()
+  var done = true
+  if idx < arrayLength(items):
+    val = arrayGet(items, idx)
+    arraySet(state, 1, int32Value(int32(idx + 1)))
+    done = false
+  let res = newObjectValue(rt)
+  discard pushRoot(rt, res)
+  discard pushRoot(rt, val)
+  setProp(rt, res, "value", val)
+  setProp(rt, res, "done", boolValue(done))
+  discard popRoot(rt)
+  discard popRoot(rt)
+  outValue[] = res
+  hostCallHandled
+
+proc iterSelfCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Iterator `@@iterator()`: returns the receiver itself.
+  discard ctx
+  discard args
+  discard argc
+  if isEmpty(brandedItems(rt, thisValue, iterStateKey(rt))):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Iterator.prototype called on incompatible receiver")
+    return hostCallThrow
+  outValue[] = thisValue
+  hostCallHandled
+
+proc iterProtoOf(p: ProcessState, rt: Runtime): Value =
+  ## Shared iterator prototype (next + @@iterator cells), built once
+  ## per run and rooted through the ProcessState field.
+  if p != nil and not isEmpty(p.iterProto):
+    return p.iterProto
+  let proto = newObjectValue(rt)
+  if isEmpty(proto):
+    return emptyValue()
+  discard pushRoot(rt, proto)
+  let nextCell = newHostFunctionValue(rt, nil,
+    cast[pointer](iterNextCell))
+  if not isEmpty(nextCell):
+    setProp(rt, proto, "next", nextCell)
+    if p != nil:
+      fnPropSet(p, rt, nextCell, "name",
+        newStringValueZ(rt, "next".cstring))
+      fnPropSet(p, rt, nextCell, "length", int32Value(0))
+  let selfCell = newHostFunctionValue(rt, nil,
+    cast[pointer](iterSelfCell))
+  if not isEmpty(selfCell):
+    setProp(rt, proto, "@@iterator", selfCell)
+  discard popRoot(rt)
+  if p != nil:
+    rootAsyncValue(p, rt, proto)
+    p.iterProto = proto
+  proto
+
+proc makeIterator(p: ProcessState, rt: Runtime, items: Value): Value =
+  ## Branded iterator over a snapshot items array ([items, index]
+  ## state in one hidden slot).
+  let proto = iterProtoOf(p, rt)
+  let it = if isObjectValue(proto): newObjectWithPrototype(rt, proto)
+    else: newObjectValue(rt)
+  let state = newArrayValue(rt, 0)
+  discard pushRoot(rt, it)
+  discard pushRoot(rt, state)
+  discard pushRoot(rt, items)
+  arrayPush(state, items)
+  arrayPush(state, int32Value(0))
+  discard popRoot(rt)
+  discard objectAddProperty(rt, it, iterStateKey(rt), state)
+  discard objectSetSlotHidden(rt, it, iterStateKey(rt), true)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  it
+
+proc brandedReceiver(rt: Runtime, outValue: ptr Value, thisValue: Value,
+    key: KeyId, who: string): Value =
+  ## Items array of a branded receiver; empty with the TypeError
+  ## already in `outValue` (caller returns hostCallThrow).
+  let items = brandedItems(rt, thisValue, key)
+  if isEmpty(items):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      who & " called on incompatible receiver")
+  items
+
+proc setCtorCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `new Set([iterable])` body (host cell; plain calls throw).
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  if p == nil or isEmpty(p.setProto) or not isObjectValue(thisValue) or
+      bitsOf(shapePrototype(rt, objectShapeId(thisValue))) !=
+        bitsOf(p.setProto):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Constructor Set requires 'new'")
+    return hostCallThrow
+  let items = newArrayValue(rt, 0)
+  stampBrandedItems(rt, thisValue, setItemsKey(rt), items)
+  if argc >= 1 and args != nil and not isNullOrUndefined(args[0]) and
+      not isEmpty(args[0]):
+    let (iterOk, arr) = tryIterableToArray(rt, args[0], outValue)
+    if not iterOk:
+      return hostCallThrow
+    for i in 0 ..< arrayLength(arr):
+      setAddItem(rt, items, arrayGet(arr, i))
+  outValue[] = thisValue
+  hostCallHandled
+
+proc mapCtorCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `new Map([entries])` body (host cell; plain calls throw).
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  if p == nil or isEmpty(p.mapProto) or not isObjectValue(thisValue) or
+      bitsOf(shapePrototype(rt, objectShapeId(thisValue))) !=
+        bitsOf(p.mapProto):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Constructor Map requires 'new'")
+    return hostCallThrow
+  let items = newArrayValue(rt, 0)
+  stampBrandedItems(rt, thisValue, mapItemsKey(rt), items)
+  if argc >= 1 and args != nil and not isNullOrUndefined(args[0]) and
+      not isEmpty(args[0]):
+    let (iterOk, arr) = tryIterableToArray(rt, args[0], outValue)
+    if not iterOk:
+      return hostCallThrow
+    for i in 0 ..< arrayLength(arr):
+      let pair = arrayGet(arr, i)
+      if not isArrayValue(pair) or arrayLength(pair) < 2:
+        outValue[] = makeJsErrorValue(rt, "TypeError",
+          "Iterator value is not an entry object")
+        return hostCallThrow
+      mapSetItem(rt, items, arrayGet(pair, 0), arrayGet(pair, 1))
+  outValue[] = thisValue
+  hostCallHandled
+
+proc setAddCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  let items = brandedReceiver(rt, outValue, thisValue, setItemsKey(rt),
+    "Set.prototype.add")
+  if isEmpty(items):
+    return hostCallThrow
+  setAddItem(rt, items, valueArg(args, argc, 0))
+  outValue[] = thisValue
+  hostCallHandled
+
+proc setHasCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  let items = brandedReceiver(rt, outValue, thisValue, setItemsKey(rt),
+    "Set.prototype.has")
+  if isEmpty(items):
+    return hostCallThrow
+  outValue[] = boolValue(setHasItem(rt, items, valueArg(args, argc, 0)))
+  hostCallHandled
+
+proc setDeleteCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  let items = brandedReceiver(rt, outValue, thisValue, setItemsKey(rt),
+    "Set.prototype.delete")
+  if isEmpty(items):
+    return hostCallThrow
+  outValue[] = boolValue(setDeleteItem(rt, items,
+    valueArg(args, argc, 0)))
+  hostCallHandled
+
+proc setClearCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard args
+  discard argc
+  let items = brandedReceiver(rt, outValue, thisValue, setItemsKey(rt),
+    "Set.prototype.clear")
+  if isEmpty(items):
+    return hostCallThrow
+  arraySetLength(items, 0)
+  outValue[] = undefinedValue()
+  hostCallHandled
+
+proc setForEachCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  let items = brandedReceiver(rt, outValue, thisValue, setItemsKey(rt),
+    "Set.prototype.forEach")
+  if isEmpty(items):
+    return hostCallThrow
+  let cb = valueArg(args, argc, 0)
+  if not (isCell(cb) and kindOfCell(cb) == cellFunction):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Set.prototype.forEach callback is not a function")
+    return hostCallThrow
+  let thisArg = valueArg(args, argc, 1)
+  let snap = snapshotArray(rt, items)
+  for i in 0 ..< arrayLength(snap):
+    let v = arrayGet(snap, i)
+    let (res, st) = callFunction(rt, cb, @[v, v, thisValue], thisArg)
+    discard p
+    if st == runUncaughtThrow:
+      outValue[] = res
+      return hostCallThrow
+    if not isRunOk(st):
+      outValue[] = makeJsErrorValue(rt, "TypeError",
+        "Set.prototype.forEach callback invocation failed")
+      return hostCallThrow
+  outValue[] = undefinedValue()
+  hostCallHandled
+
+proc setValuesCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard args
+  discard argc
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  let items = brandedReceiver(rt, outValue, thisValue, setItemsKey(rt),
+    "Set.prototype.values")
+  if isEmpty(items):
+    return hostCallThrow
+  outValue[] = makeIterator(p, rt, snapshotArray(rt, items))
+  hostCallHandled
+
+proc setEntriesCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard args
+  discard argc
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  let items = brandedReceiver(rt, outValue, thisValue, setItemsKey(rt),
+    "Set.prototype.entries")
+  if isEmpty(items):
+    return hostCallThrow
+  let snap = newArrayValue(rt, 0)
+  discard pushRoot(rt, snap)
+  for i in 0 ..< arrayLength(items):
+    let v = arrayGet(items, i)
+    let pair = newArrayValue(rt, 0)
+    discard pushRoot(rt, pair)
+    discard pushRoot(rt, v)
+    arrayPush(pair, v)
+    arrayPush(pair, v)
+    discard popRoot(rt)
+    arrayPush(snap, pair)
+    discard popRoot(rt)
+  outValue[] = makeIterator(p, rt, snap)
+  discard popRoot(rt)
+  hostCallHandled
+
+proc mapGetCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.get")
+  if isEmpty(items):
+    return hostCallThrow
+  let idx = mapFindIdx(rt, items, valueArg(args, argc, 0))
+  outValue[] = if idx >= 0: arrayGet(arrayGet(items, idx), 1)
+    else: undefinedValue()
+  hostCallHandled
+
+proc mapSetCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.set")
+  if isEmpty(items):
+    return hostCallThrow
+  mapSetItem(rt, items, valueArg(args, argc, 0), valueArg(args, argc, 1))
+  outValue[] = thisValue
+  hostCallHandled
+
+proc mapHasCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.has")
+  if isEmpty(items):
+    return hostCallThrow
+  outValue[] = boolValue(mapFindIdx(rt, items,
+    valueArg(args, argc, 0)) >= 0)
+  hostCallHandled
+
+proc mapDeleteCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.delete")
+  if isEmpty(items):
+    return hostCallThrow
+  let idx = mapFindIdx(rt, items, valueArg(args, argc, 0))
+  if idx < 0:
+    outValue[] = boolValue(false)
+    return hostCallHandled
+  for j in idx ..< arrayLength(items) - 1:
+    arraySet(items, j, arrayGet(items, j + 1))
+  arraySetLength(items, arrayLength(items) - 1)
+  outValue[] = boolValue(true)
+  hostCallHandled
+
+proc mapClearCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard args
+  discard argc
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.clear")
+  if isEmpty(items):
+    return hostCallThrow
+  arraySetLength(items, 0)
+  outValue[] = undefinedValue()
+  hostCallHandled
+
+proc mapForEachCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.forEach")
+  if isEmpty(items):
+    return hostCallThrow
+  let cb = valueArg(args, argc, 0)
+  if not (isCell(cb) and kindOfCell(cb) == cellFunction):
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "Map.prototype.forEach callback is not a function")
+    return hostCallThrow
+  let thisArg = valueArg(args, argc, 1)
+  let snap = snapshotArray(rt, items)
+  for i in 0 ..< arrayLength(snap):
+    let pair = arrayGet(snap, i)
+    let (res, st) = callFunction(rt, cb,
+      @[arrayGet(pair, 1), arrayGet(pair, 0), thisValue], thisArg)
+    if st == runUncaughtThrow:
+      outValue[] = res
+      return hostCallThrow
+    if not isRunOk(st):
+      outValue[] = makeJsErrorValue(rt, "TypeError",
+        "Map.prototype.forEach callback invocation failed")
+      return hostCallThrow
+  outValue[] = undefinedValue()
+  hostCallHandled
+
+proc mapEntriesCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard args
+  discard argc
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.entries")
+  if isEmpty(items):
+    return hostCallThrow
+  outValue[] = makeIterator(p, rt, snapshotArray(rt, items))
+  hostCallHandled
+
+proc mapKeysCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard args
+  discard argc
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.keys")
+  if isEmpty(items):
+    return hostCallThrow
+  let snap = newArrayValue(rt, 0)
+  discard pushRoot(rt, snap)
+  for i in 0 ..< arrayLength(items):
+    let kv = arrayGet(arrayGet(items, i), 0)
+    discard pushRoot(rt, kv)
+    arrayPush(snap, kv)
+    discard popRoot(rt)
+  outValue[] = makeIterator(p, rt, snap)
+  discard popRoot(rt)
+  hostCallHandled
+
+proc mapValuesCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard args
+  discard argc
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  let items = brandedReceiver(rt, outValue, thisValue, mapItemsKey(rt),
+    "Map.prototype.values")
+  if isEmpty(items):
+    return hostCallThrow
+  let snap = newArrayValue(rt, 0)
+  discard pushRoot(rt, snap)
+  for i in 0 ..< arrayLength(items):
+    let vv = arrayGet(arrayGet(items, i), 1)
+    discard pushRoot(rt, vv)
+    arrayPush(snap, vv)
+    discard popRoot(rt)
+  outValue[] = makeIterator(p, rt, snap)
+  discard popRoot(rt)
+  hostCallHandled
+
+proc sizeGetCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `size` accessor body (`ctx` kind: 0 = Set, 1 = Map).
+  discard args
+  discard argc
+  let isMap = cast[int](ctx) != 0
+  let key = if isMap: mapItemsKey(rt) else: setItemsKey(rt)
+  let who = if isMap: "Map.prototype.size" else: "Set.prototype.size"
+  let items = brandedReceiver(rt, outValue, thisValue, key, who)
+  if isEmpty(items):
+    return hostCallThrow
+  outValue[] = int32Value(int32(arrayLength(items)))
+  hostCallHandled
+
+proc buildSetSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Cached `Set` constructor cell with prototype methods (Date
+  ## pattern): instances are branded plain objects (hidden items).
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.setCtor):
+    return p.setCtor
+  let ctor = newHostFunctionValue(rt, cast[pointer](p),
+    cast[pointer](setCtorCell))
+  if isEmpty(ctor):
+    return emptyValue()
+  discard pushRoot(rt, ctor)
+  let proto = fnPrototype(p, rt, ctor, true)
+  if isObjectValue(proto):
+    let valuesCell = newHostFunctionValue(rt, cast[pointer](p),
+      cast[pointer](setValuesCell))
+    for (mname, mfn) in [
+        ("add", setAddCell), ("has", setHasCell),
+        ("delete", setDeleteCell), ("clear", setClearCell),
+        ("forEach", setForEachCell),
+        ("entries", setEntriesCell)]:
+      let cell = newHostFunctionValue(rt, cast[pointer](p),
+        cast[pointer](mfn))
+      if not isEmpty(cell):
+        setProp(rt, proto, mname, cell)
+        fnPropSet(p, rt, cell, "name", newStringValueZ(rt, mname.cstring))
+        fnPropSet(p, rt, cell, "length", int32Value(1))
+    if not isEmpty(valuesCell):
+      setProp(rt, proto, "values", valuesCell)
+      setProp(rt, proto, "keys", valuesCell)
+      setProp(rt, proto, "@@iterator", valuesCell)
+      fnPropSet(p, rt, valuesCell, "name",
+        newStringValueZ(rt, "values".cstring))
+      fnPropSet(p, rt, valuesCell, "length", int32Value(0))
+    let sizeCell = newHostFunctionValue(rt, cast[pointer](0),
+      cast[pointer](sizeGetCell))
+    if not isEmpty(sizeCell):
+      discard objectDefineAccessor(rt, proto,
+        internKeyZ(rt, "size".cstring), sizeCell, undefinedValue())
+  fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, "Set".cstring))
+  fnPropSet(p, rt, ctor, "length", int32Value(0))
+  discard popRoot(rt)
+  rootAsyncValue(p, rt, ctor)
+  p.setCtor = ctor
+  p.setProto = proto
+  ctor
+
+proc buildMapSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Cached `Map` constructor cell with prototype methods (Date
+  ## pattern): instances are branded plain objects (hidden pairs).
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.mapCtor):
+    return p.mapCtor
+  let ctor = newHostFunctionValue(rt, cast[pointer](p),
+    cast[pointer](mapCtorCell))
+  if isEmpty(ctor):
+    return emptyValue()
+  discard pushRoot(rt, ctor)
+  let proto = fnPrototype(p, rt, ctor, true)
+  if isObjectValue(proto):
+    for (mname, mfn) in [
+        ("get", mapGetCell), ("set", mapSetCell),
+        ("has", mapHasCell), ("delete", mapDeleteCell),
+        ("clear", mapClearCell), ("forEach", mapForEachCell),
+        ("entries", mapEntriesCell), ("keys", mapKeysCell),
+        ("values", mapValuesCell)]:
+      let cell = newHostFunctionValue(rt, cast[pointer](p),
+        cast[pointer](mfn))
+      if not isEmpty(cell):
+        setProp(rt, proto, mname, cell)
+        fnPropSet(p, rt, cell, "name", newStringValueZ(rt, mname.cstring))
+        fnPropSet(p, rt, cell, "length", int32Value(1))
+    let entriesCell = getProp(rt, proto, "entries")
+    if isObjectValue(proto) and not isEmpty(entriesCell):
+      setProp(rt, proto, "@@iterator", entriesCell)
+    let sizeCell = newHostFunctionValue(rt, cast[pointer](1),
+      cast[pointer](sizeGetCell))
+    if not isEmpty(sizeCell):
+      discard objectDefineAccessor(rt, proto,
+        internKeyZ(rt, "size".cstring), sizeCell, undefinedValue())
+  fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, "Map".cstring))
+  fnPropSet(p, rt, ctor, "length", int32Value(0))
+  discard popRoot(rt)
+  rootAsyncValue(p, rt, ctor)
+  p.mapCtor = ctor
+  p.mapProto = proto
+  ctor
+
+# --- Generators -------------------------------------------------------------
+# Generator objects are branded plain objects (hidden fn/args/this/
+# handle/state slots) on a shared prototype (next/return/throw +
+# @@iterator). Bodies compile as plain procs whose `yield` suspends
+# via jsOpYield; the driver starts them lazily through the loader
+# starter (executeFunctionSuspended) and resumes through the
+# resumer (mode 0 sent value, 1 throw, 2 return completion). The
+# yielded value rides the promises yieldedValues table by handle.
+
+proc genKey(rt: Runtime, suffix: string): KeyId =
+  let s = "\x01carneGen" & suffix
+  internKey(rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
+proc genSlotOf(rt: Runtime, obj: Value, suffix: string):
+    tuple[found: bool, val: Value] =
+  if not isObjectValue(obj):
+    return (false, emptyValue())
+  let found = objectLookupOwn(rt, obj, genKey(rt, suffix))
+  if found.found: (true, found.value) else: (false, emptyValue())
+
+proc stampGenSlot(rt: Runtime, obj: Value, suffix: string, val: Value) =
+  discard pushRoot(rt, obj)
+  discard pushRoot(rt, val)
+  let key = genKey(rt, suffix)
+  discard objectAddProperty(rt, obj, key, val)
+  discard objectSetSlotHidden(rt, obj, key, true)
+  discard popRoot(rt)
+  discard popRoot(rt)
+
+proc genResultObj(rt: Runtime, v: Value, done: bool): Value =
+  result = newObjectValue(rt)
+  discard pushRoot(rt, result)
+  discard pushRoot(rt, v)
+  setProp(rt, result, "value", v)
+  setProp(rt, result, "done", boolValue(done))
+  discard popRoot(rt)
+  discard popRoot(rt)
+
+proc genStateOf(rt: Runtime, obj: Value): tuple[found: bool, st: int32] =
+  let (found, val) = genSlotOf(rt, obj, "State")
+  if not found:
+    return (false, 0'i32)
+  (true, int32(jsToNumberValue(val)))
+
+proc genSettledValue(p: ProcessState, promise: Value):
+    tuple[found: bool, rejected: bool, v: Value] =
+  ## Settled value of a host promise entry (generator bodies run as
+  ## coroutines, so terminal driver results arrive as the minted
+  ## orphan promise rather than the body's return value).
+  if p == nil:
+    return (false, false, emptyValue())
+  let (id, ok) = jsPromises.entryByValue(p, promise)
+  if not ok or id notin p.promises:
+    return (false, false, emptyValue())
+  let e = p.promises[id]
+  (true, e.state == psRejected, e.value)
+
+proc genDriveSync(p: ProcessState, rt: Runtime, thisValue: Value, mode: int32,
+    sent: Value, outValue: ptr Value): cint =
+  ## Shared next/throw/return driver (mode 0/1/2): state machine
+  ## created -> suspended <-> running -> completed over the parked
+  ## context handle.
+  let (foundState, st) = genStateOf(rt, thisValue)
+  if not foundState:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "generator method called on incompatible receiver")
+    return hostCallThrow
+  if st == 2:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "generator is already running")
+    return hostCallThrow
+  if st == 3:
+    if mode == 1:
+      outValue[] = sent
+      return hostCallThrow
+    outValue[] = genResultObj(rt,
+      if mode == 2: sent else: undefinedValue(), true)
+    return hostCallHandled
+  if st == 0:
+    if mode == 1:
+      stampGenSlot(rt, thisValue, "State", int32Value(3))
+      outValue[] = sent
+      return hostCallThrow
+    if mode == 2:
+      stampGenSlot(rt, thisValue, "State", int32Value(3))
+      outValue[] = genResultObj(rt, sent, true)
+      return hostCallHandled
+  if p == nil or p.starter == nil or p.resumer == nil:
+    outValue[] = makeJsErrorValue(rt, "Error",
+      "generator driver unavailable")
+    return hostCallThrow
+  stampGenSlot(rt, thisValue, "State", int32Value(2))
+  var res: tuple[result: Value, status: int32, handle: uint64]
+  var oldHandle = 0'u64
+  if st == 0:
+    let fnVal = genSlotOf(rt, thisValue, "Fn").val
+    let thisVal = genSlotOf(rt, thisValue, "This").val
+    let arrV = genSlotOf(rt, thisValue, "Args").val
+    var items: seq[Value] = @[]
+    if genSlotOf(rt, thisValue, "Kind").val == int32Value(1):
+      # Class-method bodies: (__this, userArgs...) slot convention.
+      items.add(thisVal)
+      if isArrayValue(arrV):
+        for i in 0 ..< arrayLength(arrV):
+          items.add(arrayGet(arrV, i))
+    else:
+      # Function bodies: (__genThis, __genArgsArray) convention.
+      items.add(thisVal)
+      items.add(arrV)
+    res = p.starter(fnVal, items, thisVal)
+  else:
+    oldHandle = uint64(jsToNumberValue(
+      genSlotOf(rt, thisValue, "Handle").val))
+    res = p.resumer(oldHandle, mode, sent)
+  if res.status == runSuspended:
+    stampGenSlot(rt, thisValue, "State", int32Value(1))
+    stampGenSlot(rt, thisValue, "Handle", doubleValue(float64(res.handle)))
+    var yielded = undefinedValue()
+    if res.handle in p.yieldedValues:
+      yielded = p.yieldedValues[res.handle]
+      p.yieldedValues.del(res.handle)
+    outValue[] = genResultObj(rt, yielded, false)
+    return hostCallHandled
+  stampGenSlot(rt, thisValue, "State", int32Value(3))
+  let termHandle = if oldHandle != 0: oldHandle else: res.handle
+  if termHandle != 0 and termHandle in p.suspendedTasks:
+    p.suspendedTasks.del(termHandle)
+  if res.status == runUncaughtThrow:
+    var thrown = res.result
+    if jsPromises.isPromiseValue(p, thrown):
+      let (fFound, _, fVal) = genSettledValue(p, thrown)
+      if fFound:
+        thrown = fVal
+    outValue[] = thrown
+    return hostCallThrow
+  if res.status == runReturn or res.status == runDone:
+    var retVal = res.result
+    if jsPromises.isPromiseValue(p, retVal):
+      let (fFound, fRej, fVal) = genSettledValue(p, retVal)
+      if fFound and not fRej:
+        retVal = fVal
+    outValue[] = genResultObj(rt, retVal, true)
+    return hostCallHandled
+  outValue[] = makeJsErrorValue(rt, "Error",
+    "generator execution failed (status " & $res.status & ")")
+  hostCallThrow
+
+proc genIsAsyncGen(rt: Runtime, obj: Value): bool =
+  ## Whether a branded generator object is an async generator.
+  let (found, val) = genSlotOf(rt, obj, "Async")
+  found and val == int32Value(1)
+
+proc genUnwrapTerminal(p: ProcessState, resVal: Value): Value =
+  ## Coroutine terminal results arrive as the orphan promise; read
+  ## back its settled value.
+  if jsPromises.isPromiseValue(p, resVal):
+    let (fFound, _, fVal) = genSettledValue(p, resVal)
+    if fFound:
+      return fVal
+  resVal
+
+proc genSettlePending(p: ProcessState, rt: Runtime, genObj: Value,
+    rejected: bool, v: Value) =
+  ## Settle the pending consumer promise of an async generator.
+  let (found, pendVal) = genSlotOf(rt, genObj, "Pending")
+  if not found or isEmpty(pendVal):
+    return
+  stampGenSlot(rt, genObj, "Pending", emptyValue())
+  jsPromises.settlePromise(p, rt, pendVal, rejected, v)
+
+proc genSegmentOutcome(p: ProcessState, rt: Runtime, genObj: Value,
+    res: tuple[result: Value, status: int32, handle: uint64],
+    oldHandle: uint64): bool =
+  ## Segment-end handling (shared by the synchronous pump and the
+  ## resume hook): stamps state, settles the pending consumer
+  ## promise on yield/completion. Returns true when settled.
+  if res.status == runSuspended:
+    stampGenSlot(rt, genObj, "State", int32Value(1))
+    stampGenSlot(rt, genObj, "Handle",
+      doubleValue(float64(res.handle)))
+    p.genByHandle[res.handle] = genObj
+    if res.handle in p.yieldedValues:
+      let yielded = p.yieldedValues[res.handle]
+      p.yieldedValues.del(res.handle)
+      genSettlePending(p, rt, genObj, false,
+        genResultObj(rt, yielded, false))
+      return true
+    return false
+  stampGenSlot(rt, genObj, "State", int32Value(3))
+  let termHandle = if oldHandle != 0: oldHandle else: res.handle
+  if termHandle != 0 and termHandle in p.suspendedTasks:
+    p.suspendedTasks.del(termHandle)
+  if termHandle != 0 and termHandle in p.genByHandle:
+    p.genByHandle.del(termHandle)
+  stampGenSlot(rt, genObj, "Handle", emptyValue())
+  if res.status == runUncaughtThrow:
+    genSettlePending(p, rt, genObj, true,
+      genUnwrapTerminal(p, res.result))
+  elif res.status == runReturn or res.status == runDone:
+    genSettlePending(p, rt, genObj, false,
+      genResultObj(rt, genUnwrapTerminal(p, res.result), true))
+  else:
+    genSettlePending(p, rt, genObj, true, makeJsErrorValue(rt, "Error",
+      "generator execution failed (status " & $res.status & ")"))
+  true
+
+proc genDriveSegment(p: ProcessState, rt: Runtime, genObj: Value,
+    mode: int32, sent: Value): bool =
+  ## One synchronous segment for an async-generator request (the
+  ## pending consumer promise was already stamped by the caller).
+  let (foundState, st) = genStateOf(rt, genObj)
+  discard foundState
+  stampGenSlot(rt, genObj, "State", int32Value(2))
+  var res: tuple[result: Value, status: int32, handle: uint64]
+  var oldHandle = 0'u64
+  if st == 0:
+    let fnVal = genSlotOf(rt, genObj, "Fn").val
+    let thisVal = genSlotOf(rt, genObj, "This").val
+    let arrV = genSlotOf(rt, genObj, "Args").val
+    var items: seq[Value] = @[]
+    if genSlotOf(rt, genObj, "Kind").val == int32Value(1):
+      items.add(thisVal)
+      if isArrayValue(arrV):
+        for i in 0 ..< arrayLength(arrV):
+          items.add(arrayGet(arrV, i))
+    else:
+      items.add(thisVal)
+      items.add(arrV)
+    res = p.starter(fnVal, items, thisVal)
+  else:
+    oldHandle = uint64(jsToNumberValue(
+      genSlotOf(rt, genObj, "Handle").val))
+    res = p.resumer(oldHandle, mode, sent)
+  genSegmentOutcome(p, rt, genObj, res, oldHandle)
+
+proc genPumpQueue(p: ProcessState, rt: Runtime, genObj: Value) =
+  ## Drive queued async-generator requests while each settles
+  ## synchronously (loop, not recursion, for long queues).
+  while true:
+    let (foundQ, qArr) = genSlotOf(rt, genObj, "Queue")
+    if not foundQ or not isArrayValue(qArr) or arrayLength(qArr) == 0:
+      return
+    let req = arrayGet(qArr, 0)
+    for j in 0 ..< arrayLength(qArr) - 1:
+      arraySet(qArr, j, arrayGet(qArr, j + 1))
+    arraySetLength(qArr, arrayLength(qArr) - 1)
+    let mode = int32(jsToNumberValue(arrayGet(req, 0)))
+    let sent = arrayGet(req, 1)
+    let promObj = arrayGet(req, 2)
+    stampGenSlot(rt, genObj, "Pending", promObj)
+    if not genDriveSegment(p, rt, genObj, mode, sent):
+      return
+
+proc genAfterSegment(p: ProcessState, rt: Runtime, handle: uint64,
+    result: Value, status: int32) =
+  ## `genResumeHook` body: a parked async segment ended (yield,
+  ## await-park, completion, or throw) under the promise resumer.
+  if p == nil or handle notin p.genByHandle:
+    return
+  let genObj = p.genByHandle[handle]
+  let settled = genSegmentOutcome(p, rt, genObj,
+    (result: result, status: status, handle: handle), handle)
+  if settled:
+    genPumpQueue(p, rt, genObj)
+
+proc genDriveAsync(p: ProcessState, rt: Runtime, thisValue: Value,
+    mode: int32, sent: Value, outValue: ptr Value): cint =
+  ## Async-generator next/throw/return: every request returns a
+  ## promise settling at the next yield/completion; requests made
+  ## while one is in flight queue in order.
+  let (foundState, st) = genStateOf(rt, thisValue)
+  if not foundState:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "generator method called on incompatible receiver")
+    return hostCallThrow
+  if p != nil and p.genResumeHook == nil:
+    p.genResumeHook = genAfterSegment
+  let promObj = jsPromises.newPendingPromise(p, rt)
+  if st == 3:
+    if mode == 1:
+      jsPromises.settlePromise(p, rt, promObj, true, sent)
+    else:
+      jsPromises.settlePromise(p, rt, promObj, false,
+        genResultObj(rt, if mode == 2: sent else: undefinedValue(),
+          true))
+    outValue[] = promObj
+    return hostCallHandled
+  if st == 0 and mode != 0:
+    stampGenSlot(rt, thisValue, "State", int32Value(3))
+    if mode == 1:
+      jsPromises.settlePromise(p, rt, promObj, true, sent)
+    else:
+      jsPromises.settlePromise(p, rt, promObj, false,
+        genResultObj(rt, sent, true))
+    outValue[] = promObj
+    return hostCallHandled
+  let (pendFound, pendVal) = genSlotOf(rt, thisValue, "Pending")
+  if pendFound and not isEmpty(pendVal):
+    var qArr = genSlotOf(rt, thisValue, "Queue").val
+    if not isArrayValue(qArr):
+      qArr = newArrayValue(rt, 0)
+      stampGenSlot(rt, thisValue, "Queue", qArr)
+    let req = newArrayValue(rt, 0)
+    discard pushRoot(rt, req)
+    discard pushRoot(rt, qArr)
+    discard pushRoot(rt, promObj)
+    arrayPush(req, int32Value(mode))
+    arrayPush(req, sent)
+    arrayPush(req, promObj)
+    arrayPush(qArr, req)
+    discard popRoot(rt)
+    discard popRoot(rt)
+    discard popRoot(rt)
+    outValue[] = promObj
+    return hostCallHandled
+  if p == nil or p.starter == nil or p.resumer == nil:
+    jsPromises.settlePromise(p, rt, promObj, true,
+      makeJsErrorValue(rt, "Error", "generator driver unavailable"))
+    outValue[] = promObj
+    return hostCallHandled
+  stampGenSlot(rt, thisValue, "Pending", promObj)
+  discard genDriveSegment(p, rt, thisValue, mode, sent)
+  genPumpQueue(p, rt, thisValue)
+  outValue[] = promObj
+  hostCallHandled
+
+proc genDrive(p: ProcessState, rt: Runtime, thisValue: Value, mode: int32,
+    sent: Value, outValue: ptr Value): cint =
+  ## next/throw/return dispatch: sync generators drive inline,
+  ## async generators return per-request promises.
+  if genIsAsyncGen(rt, thisValue):
+    genDriveAsync(p, rt, thisValue, mode, sent, outValue)
+  else:
+    genDriveSync(p, rt, thisValue, mode, sent, outValue)
+
+proc genNextCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  genDrive(cast[ProcessState](ctx), rt, thisValue, 0,
+    valueArg(args, argc, 0), outValue)
+
+proc genThrowCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  genDrive(cast[ProcessState](ctx), rt, thisValue, 1,
+    valueArg(args, argc, 0), outValue)
+
+proc genReturnCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  genDrive(cast[ProcessState](ctx), rt, thisValue, 2,
+    valueArg(args, argc, 0), outValue)
+
+proc genSelfCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard args
+  discard argc
+  if not genStateOf(rt, thisValue).found:
+    outValue[] = makeJsErrorValue(rt, "TypeError",
+      "generator @@iterator called on incompatible receiver")
+    return hostCallThrow
+  outValue[] = thisValue
+  hostCallHandled
+
+proc genProtoOf(p: ProcessState, rt: Runtime): Value =
+  ## Shared generator prototype (next/return/throw + @@iterator),
+  ## built once per run and rooted on the ProcessState.
+  if p != nil and not isEmpty(p.genProto):
+    return p.genProto
+  let proto = newObjectValue(rt)
+  if isEmpty(proto):
+    return emptyValue()
+  discard pushRoot(rt, proto)
+  for (mname, mfn, mlen) in [
+      ("next", genNextCell, 0'i32), ("return", genReturnCell, 1'i32),
+      ("throw", genThrowCell, 1'i32)]:
+    let cell = newHostFunctionValue(rt, cast[pointer](p),
+      cast[pointer](mfn))
+    if not isEmpty(cell):
+      setProp(rt, proto, mname, cell)
+      if p != nil:
+        fnPropSet(p, rt, cell, "name", newStringValueZ(rt, mname.cstring))
+        fnPropSet(p, rt, cell, "length", int32Value(mlen))
+  let selfCell = newHostFunctionValue(rt, nil,
+    cast[pointer](genSelfCell))
+  if not isEmpty(selfCell):
+    setProp(rt, proto, "@@iterator", selfCell)
+  discard popRoot(rt)
+  if p != nil:
+    rootAsyncValue(p, rt, proto)
+    p.genProto = proto
+  proto
+
+proc implSysGenCreate*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, fnVal, thisVal, argsArr: Value,
+    kind: int32 = 0, isAsyncGen: bool = false): Value =
+  ## Factory target for generator functions (kind 0: body proc takes
+  ## `__genThis` + raw args array) and class generator methods
+  ## (kind 1: member proc takes `__this` + user args). Mints the
+  ## branded generator object in `created` state (body starts on
+  ## first `next()` through the starter).
+  let proto = genProtoOf(p, ctx)
+  let obj = if isObjectValue(proto): newObjectWithPrototype(ctx, proto)
+    else: newObjectValue(ctx)
+  if isEmpty(obj):
+    return throwError(ctx, "generator allocation failed", exception,
+      "Error")
+  stampGenSlot(ctx, obj, "Fn", fnVal)
+  stampGenSlot(ctx, obj, "Args", argsArr)
+  stampGenSlot(ctx, obj, "This", thisVal)
+  stampGenSlot(ctx, obj, "State", int32Value(0))
+  stampGenSlot(ctx, obj, "Kind", int32Value(kind))
+  stampGenSlot(ctx, obj, "Async",
+    int32Value(if isAsyncGen: 1 else: 0))
+  obj
+
+proc implSysIteratorOf*(ctx: Runtime, exception: ptr Value,
+    v: Value): Value =
+  ## `yield*` operand: the value itself when it is an iterator
+  ## (has a callable `next`), else its `@@iterator` result.
+  let nextFn = lookupMethodValue(ctx, exception, v, "next")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if isCell(nextFn) and kindOfCell(nextFn) == cellFunction:
+    return v
+  let iterFn = lookupMethodValue(ctx, exception, v, "@@iterator")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if not (isCell(iterFn) and kindOfCell(iterFn) == cellFunction):
+    return throwError(ctx, "value is not iterable", exception,
+      "TypeError")
+  let (res, st) = callFunction(ctx, iterFn, @[], v)
+  if st == runUncaughtThrow:
+    exception[] = res
+    return emptyValue()
+  if not isRunOk(st):
+    return throwError(ctx, "iterator.next is not a function",
+      exception, "TypeError")
+  res
+
+proc implSysIsGenerator*(ctx: Runtime, exception: ptr Value,
+    v: Value): Value =
+  ## Brand test for the for-of desugar branch (generators drive the
+  ## iterator loop; everything else takes the indexed loop).
+  discard exception
+  boolValue(genStateOf(ctx, v).found)
+
+proc implSysIsAsyncGenerator*(ctx: Runtime, exception: ptr Value,
+    v: Value): Value =
+  ## Async brand test for the for-await desugar branch.
+  discard exception
+  boolValue(genIsAsyncGen(ctx, v))
+
+proc implSysIteratorClose*(ctx: Runtime, exception: ptr Value,
+    v: Value): Value =
+  ## Iterator close on abrupt for-of exit: call `return()` when the
+  ## iterator provides one (generator finally blocks run there).
+  let retFn = lookupMethodValue(ctx, exception, v, "return")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if isCell(retFn) and kindOfCell(retFn) == cellFunction:
+    let (res, st) = callFunction(ctx, retFn, @[], v)
+    if st == runUncaughtThrow:
+      exception[] = res
+      return emptyValue()
+    if not isRunOk(st):
+      return throwError(ctx, "iterator return is not callable",
+        exception, "TypeError")
+    return res
+  undefinedValue()
+
+proc implSysTaggedParts*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, cooked, raw: Value): Value =
+  ## Tagged-template strings array: attach `raw` via the array
+  ## expando side table (core property writes ignore expandos on
+  ## array cells; freezing is a documented deviation).
+  discard exception
+  if isArrayValue(cooked) and isArrayValue(raw):
+    if p != nil:
+      arrPropSet(p, ctx, cooked, "raw", raw)
+    else:
+      setProp(ctx, cooked, "raw", raw)
+  cooked
 
 proc implSysPrivGet*(ctx: Runtime, exception: ptr Value,
     recv: Value, meta: Value, nameVal: Value): Value =
@@ -2536,14 +4092,14 @@ proc cellParseFloat(ctx: pointer, rt: Runtime, thisValue: Value,
 proc cellIsNaN(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
-  let d = jsToNumberValue(valueArg(args, argc, 0))
+  let d = jsToNumberWithBigInt(rt, valueArg(args, argc, 0))
   outValue[] = boolValue(d != d)
   hostCallHandled
 
 proc cellIsFinite(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
-  let d = jsToNumberValue(valueArg(args, argc, 0))
+  let d = jsToNumberWithBigInt(rt, valueArg(args, argc, 0))
   outValue[] = boolValue(d == d and d != Inf and d != -Inf)
   hostCallHandled
 
@@ -2583,7 +4139,8 @@ proc cellNumberConv(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
   ## `Number(x)` conversion body for the callable Number global.
-  outValue[] = doubleValue(jsToNumberValue(valueArg(args, argc, 0)))
+  outValue[] = doubleValue(jsToNumberWithBigInt(rt,
+    valueArg(args, argc, 0)))
   hostCallHandled
 
 proc cellBooleanConv(ctx: pointer, rt: Runtime, thisValue: Value,
@@ -3101,11 +4658,11 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
 
   proc numberConv(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =
-    discard rtPtr
+    let rt = cast[Runtime](rtPtr)
     if argc < 1 or args == nil:
       outValue[] = doubleValue(0.0)
     else:
-      outValue[] = doubleValue(jsToNumberValue(args[0]))
+      outValue[] = doubleValue(jsToNumberWithBigInt(rt, args[0]))
     hostCallHandled
 
   proc booleanConv(rtPtr: pointer, args: ptr UncheckedArray[Value],
@@ -3117,21 +4674,21 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
 
   proc isNaNImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =
-    discard rtPtr
+    let rt = cast[Runtime](rtPtr)
     if argc < 1 or args == nil:
       outValue[] = boolValue(true)
     else:
-      let d = jsToNumberValue(args[0])
+      let d = jsToNumberWithBigInt(rt, args[0])
       outValue[] = boolValue(d != d)
     hostCallHandled
 
   proc isFiniteImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =
-    discard rtPtr
+    let rt = cast[Runtime](rtPtr)
     if argc < 1 or args == nil:
       outValue[] = boolValue(false)
     else:
-      let d = jsToNumberValue(args[0])
+      let d = jsToNumberWithBigInt(rt, args[0])
       outValue[] = boolValue(d == d and d != Inf and d != -Inf)
     hostCallHandled
 
@@ -3156,6 +4713,143 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
   result.add(("__sysIsFinite", isFiniteImpl))
   result.add(("__sysParseFloat", parseFloatImpl))
   result.add(("__sysParseInt", parseIntImpl))
+
+  proc bigIntLitImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let t = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysBigIntLit(ctx, ex, t,
+          if p != nil: p.bigIntProto else: emptyValue()))
+
+  result.add(("__sysBigInt", bigIntLitImpl))
+
+  proc packRestImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    ## `__sysPackRest(arguments, fromIndex)`: trailing-arguments array
+    ## for rest parameters (parser prologue). Non-array receivers pack
+    ## as empty (the wires always materialize a real array).
+    let rt = cast[Runtime](rtPtr)
+    let arr = valueArg(args, argc, 0)
+    let fromIdx = int(jsToNumberValue(valueArg(args, argc, 1)))
+    var items: seq[Value] = @[]
+    if isArrayValue(arr):
+      for i in max(fromIdx, 0) ..< arrayLength(arr):
+        items.add(arrayGet(arr, i))
+    outValue[] = jsArray(rt, items)
+    hostCallHandled
+
+  result.add(("__sysPackRest", packRestImpl))
+
+  proc iterableToArrayImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysIterableToArray(ctx, ex, v))
+
+  result.add(("__sysIterableToArray", iterableToArrayImpl))
+
+  proc genCreateImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let fnVal = valueArg(args, argc, 0)
+    let thisVal = valueArg(args, argc, 1)
+    let argsArr = valueArg(args, argc, 2)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysGenCreate(p, ctx, ex, fnVal, thisVal, argsArr))
+
+  result.add(("__sysGenCreate", genCreateImpl))
+
+  proc genCreateMImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let fnVal = valueArg(args, argc, 0)
+    let thisVal = valueArg(args, argc, 1)
+    let argsArr = valueArg(args, argc, 2)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysGenCreate(p, ctx, ex, fnVal, thisVal, argsArr, 1))
+
+  result.add(("__sysGenCreateM", genCreateMImpl))
+
+  proc genCreateAImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let fnVal = valueArg(args, argc, 0)
+    let thisVal = valueArg(args, argc, 1)
+    let argsArr = valueArg(args, argc, 2)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysGenCreate(p, ctx, ex, fnVal, thisVal, argsArr, 0, true))
+
+  result.add(("__sysGenCreateA", genCreateAImpl))
+
+  proc genCreateMAImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let fnVal = valueArg(args, argc, 0)
+    let thisVal = valueArg(args, argc, 1)
+    let argsArr = valueArg(args, argc, 2)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysGenCreate(p, ctx, ex, fnVal, thisVal, argsArr, 1, true))
+
+  result.add(("__sysGenCreateMA", genCreateMAImpl))
+
+  proc iteratorOfImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysIteratorOf(ctx, ex, v))
+
+  result.add(("__sysIteratorOf", iteratorOfImpl))
+
+  proc taggedPartsImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let cooked = valueArg(args, argc, 0)
+    let raw = valueArg(args, argc, 1)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysTaggedParts(p, ctx, ex, cooked, raw))
+
+  result.add(("__sysTaggedParts", taggedPartsImpl))
+
+  proc isGeneratorImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysIsGenerator(ctx, ex, v))
+
+  result.add(("__sysIsGenerator", isGeneratorImpl))
+
+  proc isAsyncGeneratorImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysIsAsyncGenerator(ctx, ex, v))
+
+  result.add(("__sysIsAsyncGenerator", isAsyncGeneratorImpl))
+
+  proc iteratorCloseImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysIteratorClose(ctx, ex, v))
+
+  result.add(("__sysIteratorClose", iteratorCloseImpl))
 
   # User-class runtime procs (called by generated code under their
   # real names; registered per module like the __sys* globals).
@@ -3200,6 +4894,20 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
   result.add(("jsLinkClass", linkClassImpl))
   result.add(("jsPrivGet", privGetImpl))
   result.add(("jsPrivSet", privSetImpl))
+
+  proc privInImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let meta = valueArg(args, argc, 0)
+    let nv = valueArg(args, argc, 1)
+    let recv = valueArg(args, argc, 2)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysPrivIn(ctx, ex, meta, nv, recv))
+
+  result.add(("jsPrivIn", privInImpl))
+  # Dynamic-super host procs dispatch by name via the builtin table
+  # (superGetBuiltinImpl etc.), not this registry.
 
   proc uriEncodeProc(component: bool): HostProcImpl =
     result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
@@ -4235,8 +5943,11 @@ proc patRootArrImpl(p: ProcessState, rt: Runtime,
   if isArrayValue(src) or isStringCellValue(src):
     outValue[] = src
     return 1
-  return throwJsError(rt, outValue, "TypeError",
-    "array pattern is not iterable")
+  let (matOk, mat) = tryIterableToArray(rt, src, outValue)
+  if not matOk:
+    return hostCallThrow
+  outValue[] = mat
+  return 1
 
 proc isArrayImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
@@ -4287,7 +5998,22 @@ proc arrSpreadImpl(p: ProcessState, rt: Runtime,
     discard popRoot(rt)
     outValue[] = arr
     return 1
-  return throwJsError(rt, outValue, "TypeError", "value is not iterable")
+  let (matOk, mat) = tryIterableToArray(rt, src, outValue)
+  if not matOk:
+    return hostCallThrow
+  let arr = newArrayValue(rt, arrayLength(mat))
+  discard pushRoot(rt, arr)
+  discard pushRoot(rt, mat)
+  for i in 0 ..< arrayLength(mat):
+    let e = arrayGet(mat, i)
+    if isEmpty(e) or isDeleted(e):
+      arrayPush(arr, undefinedValue())
+    else:
+      arrayPush(arr, e)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  outValue[] = arr
+  return 1
 
 proc arrConcatImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
@@ -5562,7 +7288,38 @@ import ./classlib
 
 # Fixed (name, impl) pairs for the builtin table; built once at
 # startup (module-level let), iterated by `buildBuiltinTable` below.
-let builtinPairs: array[70, tuple[name: string, impl: BuiltinImpl]] = [
+proc superGetBuiltinImpl(p: ProcessState, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint =
+  ## By-name host dispatch (`__jsSuperGet` via the builtin table).
+  discard p
+  callImpl(rt, outValue,
+    proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysSuperGet(ctx, ex, valueArg(args, argc, 0),
+        valueArg(args, argc, 1), valueArg(args, argc, 2)))
+
+proc superCallBuiltinImpl(p: ProcessState, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint =
+  ## By-name host dispatch (`__jsSuperCall` via the builtin table).
+  discard p
+  callImpl(rt, outValue,
+    proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysSuperCall(ctx, ex, valueArg(args, argc, 0),
+        valueArg(args, argc, 1), valueArg(args, argc, 2),
+        valueArg(args, argc, 3)))
+
+proc superCtorCallBuiltinImpl(p: ProcessState, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint =
+  ## By-name host dispatch (`__jsSuperCtorCall` via the builtin table).
+  discard p
+  callImpl(rt, outValue,
+    proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysSuperCtorCall(ctx, ex, valueArg(args, argc, 0),
+        valueArg(args, argc, 1), valueArg(args, argc, 2)))
+
+let builtinPairs: array[73, tuple[name: string, impl: BuiltinImpl]] = [
   ("arrPush", arrPushImpl),
   ("arrPop", arrPopImpl),
   ("arrJoin", arrJoinImpl),
@@ -5632,7 +7389,10 @@ let builtinPairs: array[70, tuple[name: string, impl: BuiltinImpl]] = [
   ("dvSetInt32", dvSetImpl(4, false)),
   ("dvSetUint32", dvSetImpl(4, false)),
   ("dvSetFloat32", dvSetImpl(4, true)),
-  ("dvSetFloat64", dvSetImpl(8, true))]
+  ("dvSetFloat64", dvSetImpl(8, true)),
+  ("__jsSuperGet", superGetBuiltinImpl),
+  ("__jsSuperCall", superCallBuiltinImpl),
+  ("__jsSuperCtorCall", superCtorCallBuiltinImpl)]
 proc buildBuiltinTable(): TrieMap[string, BuiltinImpl] =
   result = initTrieMap[string, BuiltinImpl]()
   for (name, impl) in builtinPairs:

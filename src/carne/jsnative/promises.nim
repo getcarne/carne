@@ -34,6 +34,8 @@ proc ensureTables(p: ProcessState) =
     p.promises = initTable[int, PromiseEntry]()
     p.promiseByBits = initTable[uint64, int]()
     p.suspendedTasks = initTable[uint64, SuspendedTask]()
+    p.yieldedValues = initTable[uint64, Value]()
+    p.genByHandle = initTable[uint64, Value]()
     p.nextPromiseId = 1
 
 proc callJsValue(p: ProcessState, rt: Runtime, fn: Value,
@@ -267,6 +269,8 @@ proc doResume(p: ProcessState, rt: Runtime,
           promiseId: reaction.asyncPromiseId, promise: task.promise)
     elif not isRunOkOrThrow(status):
       noteInfra(p, status)
+    if p.genResumeHook != nil:
+      p.genResumeHook(p, rt, handle, res, status)
     discard res
   else:
     discard popRoot(rt)
@@ -277,6 +281,8 @@ proc doResume(p: ProcessState, rt: Runtime,
         "vancode: await outside async function"))
     elif not isRunOkOrThrow(status):
       noteInfra(p, status)
+    if p.genResumeHook != nil:
+      p.genResumeHook(p, rt, handle, res, status)
     discard res
 
 proc execReaction(p: ProcessState, sourceId: int,
@@ -448,7 +454,9 @@ proc registerSuspendedTask*(p: ProcessState, rt: Runtime,
   if isEmpty(promise):
     p.suspendedTasks[handle] = SuspendedTask(promiseId: 0,
       promise: emptyValue())
-    if rt != nil:
+    if rt != nil and handle notin p.yieldedValues:
+      # Generator parks (jsOpYield) have no minted promise by design;
+      # only true await-outside-async roots are loud here.
       recordThrown(p, makeError(rt, "Error",
         "vancode: await outside async function"))
     return
@@ -485,6 +493,18 @@ proc awaitOperand*(p: ProcessState, rt: Runtime, ctxPtr: pointer,
       let (tmpId, _) = createEntry(p, rt)
       settleById(p, rt, tmpId, false, operand)
       addReaction(p, rt, tmpId, reaction)
+  discard suspendContext(ctxPtr, dstSlot)
+
+proc yieldOperand*(p: ProcessState, rt: Runtime, ctxPtr: pointer,
+    value: Value, dstSlot: int32) =
+  ## Adapter `jsOpYield` body: park the yielded value for the
+  ## synchronous generator driver, root it for the run, then suspend
+  ## the context (resume delivers the sent value into `dstSlot`).
+  if p == nil or ctxPtr == nil:
+    return
+  ensureTables(p)
+  p.yieldedValues[cast[uint64](ctxPtr)] = value
+  rootAsyncValue(p, rt, value)
   discard suspendContext(ctxPtr, dstSlot)
 
 proc promiseResolve*(p: ProcessState, rt: Runtime, v: Value): Value =

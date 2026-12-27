@@ -14,6 +14,7 @@ binDir        = "bin"
 requires "nim >= 2.2.12"
 requires "datpkgr >= 0.1.13"
 requires "vancode >= 0.1.0"
+requires "bigints >= 1.1.0"
 
 requires "nimcypher >= 0.2.5"
 requires "openparser >= 0.4.1"

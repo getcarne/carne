@@ -41,6 +41,12 @@ block extendVanCodeForJs:
       # [baseIdent|empty, args...]
     nkJsSuperMethod
       # [baseIdent|empty, nameIdent, args...]
+    nkJsSuperCtorDyn
+      # [clsIdent|empty, args...] (expression-base `super(...)`)
+    nkJsSuperMethodDyn
+      # [clsIdent|empty, nameIdent|nkBracket, args...]
+    nkJsSuperGet
+      # [clsIdent|empty, nameIdent|nkBracket] (dynamic super read)
 
   extendModule VanCodeCodegenModule:
     const
@@ -60,6 +66,10 @@ block extendVanCodeForJs:
       jsOpArguments* = OpcodeId(2013)
         ## Materializes the `arguments` array from the current frame
         ## (length from the call's actual argc).
+      jsOpYield* = OpcodeId(2016)
+        ## Generator yield: suspends the current context delivering
+        ## the operand value to the driver (adapter-side parking;
+        ## resume delivers the sent value into dst).
       ## (`this` reads emit `opCustom` keyed "this", bound to the
       ## generic ckEntryThis kind at runtime boot; the env check
       ## in jsExprGuard still routes class-lowered `this` consts.)
@@ -208,6 +218,11 @@ block extendVanCodeForJs:
       storeNew()
       let endPatch = gen.emit(opJump, -1, -1, -1, -1)
       gen.patchJump(fallbackPatch, gen.instrs.len)
+      # NOTE: this fallback shape is load-bearing for the optimizing
+      # tier's layout on plain-counter loops (measured 259ms vs
+      # ~355ms on fizzbuzz_count for any variant with extra blocks
+      # or ops here), so BigInt `++`/`--` intentionally take the
+      # ToNumber throw below instead of a BigInt-aware step.
       gen.emit(jsOpToNumber, int32(numSlot), int32(oldSlot), -1)
       gen.emit(arithOp, int32(newSlot), int32(numSlot), int32(oneSlot))
       storeNew()
@@ -234,7 +249,7 @@ block extendVanCodeForJs:
       if op in ["++", "--"]:
         return gen.jsUpdateOp(op, operand, false)
       let ext = case op
-        of "typeof": opTypeof
+        of "typeof": jsOpTypeof
         of "!", "not": opNot
         of "-": opNegNumber
         of "+": jsOpToNumber
@@ -455,9 +470,22 @@ block extendVanCodeForJs:
             "JavaScriptCore)")
         body[0] = ast.newIdent(baseName)
         sawSuper = true
-      of nkJsSuperMethod:
+      of nkJsSuperCtorDyn:
+        if body.len == 0 or body[0].kind != nkEmpty:
+          return # already bound (nested lowering ran first)
+        if not inCtor:
+          unsupported(body, "`super()` is only valid in a constructor " &
+            "in the vancode engine (run without --vancode to use " &
+            "JavaScriptCore)")
+        if baseName.len == 0:
+          unsupported(body, "'super' is only valid in a derived class " &
+            "in the vancode engine (run without --vancode to use " &
+            "JavaScriptCore)")
+        body[0] = ast.newIdent(clsName)
+        sawSuper = true
+      of nkJsSuperMethod, nkJsSuperMethodDyn, nkJsSuperGet:
         if body.len < 2 or body[0].kind != nkEmpty or
-            body[1].kind != nkIdent:
+            body[1].kind notin {nkIdent, nkBracket}:
           return # already bound or malformed (leave for codegen)
         if inStatic:
           unsupported(body, "`super.` in static members is not " &
@@ -467,9 +495,18 @@ block extendVanCodeForJs:
           unsupported(body, "'super' is only valid in a derived class " &
             "in the vancode engine (run without --vancode to use " &
             "JavaScriptCore)")
-        body[0] = ast.newIdent(baseName)
+        body[0] = ast.newIdent(
+          if body.kind == nkJsSuperMethod: baseName else: clsName)
       of nkCall:
         if body.len == 4 and body[0].kind == nkIdent and
+            body[0].ident == "jsPrivIn" and body[1].kind == nkEmpty:
+          # `#x in obj` placeholder: bind the class, then walk the
+          # receiver expression for nested placeholders.
+          body[1] = ast.newIdent(clsName)
+          for i in 3 ..< body.len:
+            jsBindRefs(body[i], clsName, baseName, inCtor, inStatic,
+              sawSuper)
+        elif body.len == 4 and body[0].kind == nkIdent and
             body[0].ident == "jsPrivGet" and body[2].kind == nkEmpty:
           # `.#x` placeholder: bind the class; the host brand-checks the
           # receiver at runtime (same-class instances may access each
@@ -494,7 +531,8 @@ block extendVanCodeForJs:
             sawSuper)
 
     proc jsClassMemberProc(gen: VanCodeCodeGen, params: Node, body: Node,
-        procName: string, scriptLevel: bool) =
+        procName: string, scriptLevel: bool, isAsync: bool = false,
+        isGen: bool = false) =
       ## Lower one class member to a proc: hidden `__this` first
       ## parameter, then the member's own params, and a `const this`
       ## binding at the top of the body (arrows inherit it through
@@ -510,8 +548,9 @@ block extendVanCodeForJs:
           ast.newIdent("__this")))))
       for s in body:
         blk.add(s)
-      let procNode = ast.newTree(nkProc, ast.newIdent(procName),
-        ast.newEmpty(), formal, blk)
+      let procNode = ast.newTree(
+        if isAsync or isGen: nkCoroutine else: nkProc,
+        ast.newIdent(procName), ast.newEmpty(), formal, blk)
       gen.preRegisterProc(procNode, scriptLevel)
       gen.compileStmt(procNode, scriptLevel)
 
@@ -545,19 +584,34 @@ block extendVanCodeForJs:
       if m[0].kind == nkBracket: "computed" & $idx else: m[0].ident
 
     proc jsClassMemberWrapper(gen: VanCodeCodeGen, params: Node,
-        memberName, wrapperName: string, scriptLevel: bool) =
+        memberName, wrapperName: string, scriptLevel: bool,
+        isGen: bool = false, isAsync: bool = false) =
       ## `wrapperName(params...) { return memberName(this, params...); }`
       ## Stored in methods/statics objects: dynamic dispatch passes
       ## the receiver as `thisValue`, not as an argument, so the
       ## this-first member procs need this delegating shim (super
       ## calls and the ctor use the member procs directly).
+      ## Generator members turn the wrapper into the factory proc:
+      ## it mints the generator object around the body proc instead
+      ## of calling it (defaults already evaluated by the wrapper
+      ## prologue in that case, a timing deviation from JS).
       var formal = ast.newTree(nkFormalParams, ast.newIdent("any"))
       for i in 1 ..< params.len:
         formal.add(params[i])
-      var call = ast.newTree(nkCall, ast.newIdent(memberName))
-      call.add(ast.newIdent("this"))
-      for i in 1 ..< params.len:
-        call.add(ast.newIdent(params[i][0].ident))
+      var call: Node
+      if isGen:
+        var argArr = ast.newTree(nkArray)
+        for i in 1 ..< params.len:
+          argArr.add(ast.newIdent(params[i][0].ident))
+        call = ast.newTree(nkCall,
+          ast.newIdent(if isAsync: "__sysGenCreateMA"
+            else: "__sysGenCreateM"),
+          ast.newIdent(memberName), ast.newIdent("this"), argArr)
+      else:
+        call = ast.newTree(nkCall, ast.newIdent(memberName))
+        call.add(ast.newIdent("this"))
+        for i in 1 ..< params.len:
+          call.add(ast.newIdent(params[i][0].ident))
       let blk = ast.newTree(nkBlock, ast.newTree(nkReturn, call))
       let procNode = ast.newTree(nkProc, ast.newIdent(wrapperName),
         ast.newEmpty(), formal, blk)
@@ -579,6 +633,9 @@ block extendVanCodeForJs:
         else: "__clsAnon" & $line & "_" & $col
       let metaNameStr = if nameNode.kind == nkIdent: clsName else: ""
       let baseName = if baseNode.kind == nkIdent: baseNode.ident else: ""
+      let baseIsExpr = baseNode.kind notin {nkEmpty, nkIdent}
+      let bindBaseName = if baseNode.kind == nkIdent: baseName
+        elif baseNode.kind == nkEmpty: "" else: clsName
       let cid = jsCid(line, col)
       let base = jsClassBase(line, col)
       var ctorMember: Node = nil
@@ -621,32 +678,32 @@ block extendVanCodeForJs:
       var dummy = false
       if ctorMember != nil:
         for s in ctorMember[1]:
-          jsBindRefs(s, clsName, baseName, true, false, sawSuper)
-        if baseName.len > 0 and not sawSuper:
+          jsBindRefs(s, clsName, bindBaseName, true, false, sawSuper)
+        if bindBaseName.len > 0 and not sawSuper:
           unsupported(node, "derived class constructor must call " &
             "`super()` in the vancode engine (run without --vancode " &
             "to use JavaScriptCore)")
       for m in instanceMethods:
         for s in m[3]:
-          jsBindRefs(s, clsName, baseName, false, false, dummy)
+          jsBindRefs(s, clsName, bindBaseName, false, false, dummy)
       for m in staticMethods:
         for s in m[3]:
-          jsBindRefs(s, clsName, baseName, false, true, dummy)
+          jsBindRefs(s, clsName, bindBaseName, false, true, dummy)
       for a in instanceAccessors:
         for s in a[5]:
-          jsBindRefs(s, clsName, baseName, false, false, dummy)
+          jsBindRefs(s, clsName, bindBaseName, false, false, dummy)
       for a in staticAccessors:
         for s in a[5]:
-          jsBindRefs(s, clsName, baseName, false, true, dummy)
+          jsBindRefs(s, clsName, bindBaseName, false, true, dummy)
       for f in instanceFields:
         if f[3].kind != nkEmpty:
-          jsBindRefs(f[3], clsName, baseName, false, false, dummy)
+          jsBindRefs(f[3], clsName, bindBaseName, false, false, dummy)
       for f in staticFields:
         if f[3].kind != nkEmpty:
-          jsBindRefs(f[3], clsName, baseName, false, true, dummy)
+          jsBindRefs(f[3], clsName, bindBaseName, false, true, dummy)
       for b in staticBlocks:
         for s in b[0]:
-          jsBindRefs(s, clsName, baseName, false, true, dummy)
+          jsBindRefs(s, clsName, bindBaseName, false, true, dummy)
 
       # Instance field initializers: `this.x = init` (private fields go
       # through the brand-checked setter with the raw name; the host
@@ -681,20 +738,30 @@ block extendVanCodeForJs:
       # Fields initialize right after `super()` in derived classes,
       # right at the top otherwise (JS field-init order).
       var ctorBody = ast.newTree(nkBlock)
-      if baseName.len == 0:
+      if baseNode.kind == nkEmpty:
         for s in initStmts: ctorBody.add(s)
         for s in ctorInner: ctorBody.add(s)
       else:
         var superIdx = -1
         for i, s in ctorInner:
-          if s.kind == nkJsSuperCtor:
+          if s.kind in {nkJsSuperCtor, nkJsSuperCtorDyn}:
             superIdx = i
             break
         if superIdx < 0:
-          # No explicit constructor: call the base constructor with no
-          # arguments (the parser only allows this for default ctors,
-          # and requires explicit `super()` otherwise).
-          ctorBody.add(ast.newTree(nkJsSuperCtor, ast.newIdent(baseName)))
+          if baseIsExpr or not jsClassOf(gen, baseName).ok:
+            # Default derived constructor: forward all arguments to
+            # the dynamically-resolved base constructor (expression
+            # heritage, or a plain ident that does not name a declared
+            # class, e.g. a mixin parameter).
+            var dynCall = ast.newTree(nkJsSuperCtorDyn,
+              ast.newIdent(clsName), ast.newIdent("arguments"))
+            ctorBody.add(dynCall)
+          else:
+            # No explicit constructor: call the base constructor with
+            # no arguments (the parser only allows this for default
+            # ctors, and requires explicit `super()` otherwise).
+            ctorBody.add(ast.newTree(nkJsSuperCtor,
+              ast.newIdent(baseName)))
         else:
           for i in 0 .. superIdx:
             ctorBody.add(ctorInner[i])
@@ -711,8 +778,10 @@ block extendVanCodeForJs:
         of nkClassMethod:
           let mpn = jsMemberProcName(line, col, m[1].boolVal,
             jsMemberName(m, i))
-          gen.jsClassMemberProc(m[2], m[3], mpn, scriptLevel)
-          gen.jsClassMemberWrapper(m[2], mpn, mpn & "_w", scriptLevel)
+          gen.jsClassMemberProc(m[2], m[3], mpn, scriptLevel,
+            m.len > 5 and m[5].boolVal, m.len > 6 and m[6].boolVal)
+          gen.jsClassMemberWrapper(m[2], mpn, mpn & "_w", scriptLevel,
+            m.len > 6 and m[6].boolVal, m.len > 5 and m[5].boolVal)
         of nkClassAccessor:
           let mpn = jsAccessorProcName(line, col, m[1].boolVal,
             jsMemberName(m, i), if m[3].boolVal: "g" else: "set")
@@ -758,7 +827,7 @@ block extendVanCodeForJs:
       meta.add(ast.newTree(nkColon, ast.newIdent("cid"),
         ast.newIntLit(cid)))
       meta.add(ast.newTree(nkColon, ast.newIdent("base"),
-        if baseNode.kind == nkIdent: ast.newIdent(baseName) else: ast.newNil()))
+        if baseNode.kind == nkEmpty: ast.newNil() else: baseNode))
       meta.add(ast.newTree(nkColon, ast.newIdent("ctor"),
         ast.newIdent(ctorName)))
       meta.add(ast.newTree(nkColon, ast.newIdent("__new"),
@@ -927,8 +996,16 @@ block extendVanCodeForJs:
       let baseName = jsSuperBaseName(node)
       let (line, col, ok) = jsClassOf(gen, baseName)
       if not ok:
-        unsupported(node, "`super()` needs a user class base in the " &
-          "vancode engine (run without --vancode to use JavaScriptCore)")
+        # Base ident does not name a declared class (mixin parameter,
+        # namespace member): dynamic dispatch through the meta value
+        # the ident evaluates to.
+        var packed = ast.newTree(nkArray)
+        for i in 1 ..< node.len:
+          packed.add(node[i])
+        let dynSlot = gen.jsHostCall("__jsSuperCtorCall",
+          @[node[0], jsMkIdent("this"), packed])
+        gen.freeSlot(dynSlot)
+        return
       let dst = gen.emitSuperCall(node,
         jsClassBase(line, col) & "_ctor", true, 1)
       gen.freeSlot(dst)
@@ -938,13 +1015,73 @@ block extendVanCodeForJs:
       let baseName = jsSuperBaseName(node)
       let (line, col, ok) = jsClassOf(gen, baseName)
       if not ok:
-        unsupported(node, "`super.` needs a user class base in the " &
-          "vancode engine (run without --vancode to use JavaScriptCore)")
+        # Unresolved base ident: dynamic dispatch (see genJsSuperCtor).
+        var packed = ast.newTree(nkArray)
+        for i in 2 ..< node.len:
+          packed.add(node[i])
+        result = gen.jsHostCall("__jsSuperCall",
+          @[node[0], ast.newStringLit(node[1].ident), jsMkIdent("this"),
+            packed])
+        return
       result = gen.emitSuperCall(node,
         jsClassBase(line, col) & "_m_" & node[1].ident, true, 2)
 
+    proc jsSuperKeyArg(node: Node): Node =
+      ## Runtime key expression for a dynamic super node (child 1):
+      ## plain names become string literals, brackets unwrap.
+      if node[1].kind == nkBracket: node[1][0]
+      else: ast.newStringLit(node[1].ident)
+
+    proc jsSuperBaseArg(node: Node): Node =
+      ## Base-meta expression for dynamic super dispatch: the filled
+      ## class binding's `base` field (host procs take the base meta
+      ## directly; unresolved plain idents pass their value instead).
+      ast.newTree(nkDot, node[0], ast.newIdent("base"))
+
+    proc genJsSuperGet(gen: VanCodeCodeGen, node: Node): int =
+      ## `super.m` / `super[k]` read: host lookup on the base meta
+      ## (accessor-aware, receiver-threaded).
+      result = gen.jsHostCall("__jsSuperGet",
+        @[jsSuperBaseArg(node), jsSuperKeyArg(node), jsMkIdent("this")])
+
+    proc genJsSuperMethodDyn(gen: VanCodeCodeGen, node: Node): int =
+      ## `super[k](args...)` / expression-base `super.m(args...)`:
+      ## host lookup + call with packed arguments.
+      var packed = ast.newTree(nkArray)
+      for i in 2 ..< node.len:
+        packed.add(node[i])
+      result = gen.jsHostCall("__jsSuperCall",
+        @[jsSuperBaseArg(node), jsSuperKeyArg(node), jsMkIdent("this"),
+          packed])
+
+    proc genJsSuperCtorDyn(gen: VanCodeCodeGen, node: Node) =
+      ## Derived `super(args...)` with an expression base (or the
+      ## synthesized forwarding call): host call into the base
+      ## meta's constructor proc. The synthesized default-constructor
+      ## call carries a lone `arguments` child: forward the actual
+      ## arguments past the hidden `__this` slot.
+      var packed: Node
+      if node.len == 2 and node[1].kind == nkIdent and
+          node[1].ident == "arguments":
+        packed = ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
+          node[1], ast.newIntLit(1))
+      else:
+        packed = ast.newTree(nkArray)
+        for i in 1 ..< node.len:
+          packed.add(node[i])
+      let slot = gen.jsHostCall("__jsSuperCtorCall",
+        @[jsSuperBaseArg(node), jsMkIdent("this"), packed])
+      gen.freeSlot(slot)
+
     proc jsExprGuard*(gen: VanCodeCodeGen, node: Node):
         tuple[handled: bool, slot: int] =
+      if node.kind == nkWhile:
+        # Statement loops in expression position (generator yield*
+        # delegation desugar): compile as a statement, yield undefined.
+        gen.compileStmt(node, false)
+        let dst = gen.allocSlot()
+        gen.emitLoadConst(dst, undefinedValue())
+        return (true, dst)
       if node.kind == nkIdent and node.ident == "undefined":
         let dst = gen.allocSlot()
         gen.emitLoadConst(dst, undefinedValue())
@@ -969,12 +1106,22 @@ block extendVanCodeForJs:
         for i in 1 ..< node.len:
           argNodes.add(node[i])
         return (true, gen.jsHostCall("__jsNew", argNodes))
+      if node.kind == nkJsSuperGet and node.len >= 2:
+        return (true, gen.genJsSuperGet(node))
+      if node.kind == nkJsSuperMethodDyn and node.len >= 2:
+        return (true, gen.genJsSuperMethodDyn(node))
       if node.kind == nkJsSuperMethod and node.len >= 2:
         return (true, gen.genJsSuperMethod(node))
       if node.kind == nkAwait and node.len >= 1:
         let operandSlot = gen.compileExpr(node[0])
         let dst = gen.allocSlot()
         gen.emit(jsOpAwait, int32(dst), int32(operandSlot), -1)
+        gen.freeSlot(operandSlot)
+        return (true, dst)
+      if node.kind == nkYield and node.len >= 1:
+        let operandSlot = gen.compileExpr(node[0])
+        let dst = gen.allocSlot()
+        gen.emit(jsOpYield, int32(dst), int32(operandSlot), -1)
         gen.freeSlot(operandSlot)
         return (true, dst)
       if node.kind == nkPatOp and node.len >= 1 and
@@ -1030,11 +1177,18 @@ block extendVanCodeForJs:
   extendCaseStmt "vancodeStmtGuard":
     case true
     of true:
+      if node.kind == nkYield:
+        let slot = gen.compileExpr(node)
+        gen.freeSlot(slot)
+        handled = true
       if node.kind == nkClassDef:
         gen.genClassDef(node, scriptLevel)
         handled = true
       if node.kind == nkJsSuperCtor:
         gen.genJsSuperCtor(node)
+        handled = true
+      if node.kind == nkJsSuperCtorDyn:
+        gen.genJsSuperCtorDyn(node)
         handled = true
       if node.kind == nkJsNew:
         # Bare `new F(...)` statement: evaluate via the expr guard,

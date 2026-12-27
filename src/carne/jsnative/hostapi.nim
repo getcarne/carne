@@ -6,7 +6,7 @@
 # values; helpers below cover the sync object/array/string surface needed
 # by the first migrated modules.
 
-import std/[math, monotimes, strutils, tables, times, unicode]
+import std/[math, monotimes, options, strutils, tables, times, unicode]
 
 import powpow/loop
 
@@ -16,6 +16,7 @@ import vancode/abi/instr
 import vancode/frontend/symbols
 import vancode/ffi/client
 import pkg/openparser/json as ojson
+import bigints
 
 type
   JsTimer* = object
@@ -175,6 +176,23 @@ type
       ## empty until first `__sysDate()` access.
     dateProto*: Value
       ## The Date singleton's prototype object (instance brand).
+    bigIntCtor*: Value
+      ## Lazily built `BigInt` singleton constructor cell; empty until
+      ## first `BigInt` global initialization.
+    bigIntProto*: Value
+      ## The BigInt singleton's prototype object (new-detection brand).
+    setCtor*: Value
+      ## Lazily built `Set` singleton constructor cell.
+    setProto*: Value
+      ## The Set singleton's prototype object (instance brand).
+    mapCtor*: Value
+      ## Lazily built `Map` singleton constructor cell.
+    mapProto*: Value
+      ## The Map singleton's prototype object (instance brand).
+    iterProto*: Value
+      ## Shared iterator prototype object (next/@@iterator cells).
+    genProto*: Value
+      ## Generator prototype object (next/return/throw cells).
     closureBoxes*: seq[ClosureBox]
       ## Roots ClosureBox values behind raw hostCtx pointers.
     argv*: seq[string]
@@ -232,6 +250,19 @@ type
     makePromiseCtor*: proc (rt: Runtime): Value {.closure.}
     resumer*: JsResumer
       ## Resume driver for parked roots (installed by the loader).
+    starter*: JsStarter
+      ## Suspended-start driver for generator bodies (installed by
+      ## the loader): first segment plus the parked handle.
+    yieldedValues*: Table[uint64, Value]
+      ## Latest yielded value per parked generator handle (written
+      ## by the yield hook, consumed by the generator driver).
+    genByHandle*: Table[uint64, Value]
+      ## Parked async-generator object by context handle (resume
+      ## hook lookup).
+    genResumeHook*: proc (p: ProcessState, rt: Runtime, handle: uint64,
+        result: Value, status: int32) {.closure.}
+      ## Called by the promise resumer after each segment of a
+      ## parked async generator (installed by libsystem lazily).
     destroyer*: proc (handle: uint64) {.closure.}
       ## Parked-root teardown (installed by the loader).
     topPromiseId*: int
@@ -290,8 +321,16 @@ type
   JsResumer* = proc (handle: uint64, mode: int32, v: Value):
     tuple[result: Value, status: int32, handle: uint64] {.closure.}
     ## Resume driver for parked async roots: `mode` 0 delivers the
-    ## awaited value, 1 unwinds it as the rejection. Installed per
-    ## run by the loader (`session.resumeSuspended`).
+    ## awaited value, 1 unwinds it as the rejection, 2 unwinds it
+    ## as a generator return completion. Installed per run by the
+    ## loader (`session.resumeSuspended`).
+
+  JsStarter* = proc (fn: Value, args: seq[Value], thisValue: Value):
+    tuple[result: Value, status: int32, handle: uint64] {.closure.}
+    ## Suspended-start driver: runs a function value's first segment
+    ## and reports the parked handle when it suspends (generator
+    ## bodies). Installed per run by the loader
+    ## (`session.executeFunctionSuspended`).
 
   HostThrow* = ref object of CatchableError
     ## Raised to throw a JS value from a native body/helper; the
@@ -643,9 +682,94 @@ proc formatJsNumber*(d: float64): string =
     return $int64(d)
   result = $d
 
+# --- BigInt (host layer over the Nim `bigints` package) -------------------
+# No BigInt cell kind in the core: values are plain objects carrying a
+# hidden canonical-decimal string slot (the Date brand pattern in
+# libsystem). The package does the arithmetic (its `div`/`mod` are
+# floor-based; JS BigInt division truncates, handled in jsBigIntBinary).
+# Forgery through the hidden key is a known deviation, as with Date.
+
+proc bigIntKey(rt: Runtime): KeyId =
+  ## Hidden own-property key holding the canonical decimal digits.
+  let s = "\x01carneBigInt"
+  internKey(rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
+proc bigIntDecOf*(rt: Runtime, obj: Value): tuple[found: bool, dec: string] =
+  ## Canonical decimal digits carried by a BigInt-branded object.
+  if not isObjectValue(obj):
+    return (false, "")
+  let found = objectLookupOwn(rt, obj, bigIntKey(rt))
+  if found.found and isCell(found.value) and
+      kindOfCell(found.value) == cellString:
+    (true, asString(rt, found.value))
+  else:
+    (false, "")
+
+proc isBigIntValue*(rt: Runtime, obj: Value): bool {.inline.} =
+  ## Whether `obj` carries BigInt digits (the brand check).
+  bigIntDecOf(rt, obj).found
+
+proc newBigIntValue*(rt: Runtime, dec: string,
+    proto: Value = emptyValue()): Value =
+  ## Mint a BigInt-branded object holding canonical decimal digits
+  ## (produced by `parseBigIntText` or the package `toString`). When
+  ## `proto` is given it becomes the shape prototype (BigInt.prototype,
+  ## carrying toString/valueOf for method dispatch).
+  result = if isObjectValue(proto): newObjectWithPrototype(rt, proto)
+    else: newObjectValue(rt)
+  discard pushRoot(rt, result)
+  let sv = newStringValueZ(rt, dec.cstring)
+  discard pushRoot(rt, sv)
+  let key = bigIntKey(rt)
+  discard objectAddProperty(rt, result, key, sv)
+  discard objectSetSlotHidden(rt, result, key, true)
+  discard popRoot(rt)
+  discard popRoot(rt)
+
+proc parseBigIntText*(s: string): tuple[ok: bool, dec: string] =
+  ## JS StringToBigInt text (also the literal form): trimmed, optional
+  ## sign, `0x`/`0b`/`0o` prefixes; empty text is zero. Separators are
+  ## rejected (literal text arrives pre-stripped by the lexer).
+  var t = s.strip()
+  if t.len == 0:
+    return (true, "0")
+  if '_' in t:
+    return (false, "")
+  var neg = false
+  var rest = t
+  if rest[0] == '-':
+    neg = true
+    rest = rest[1 ..< rest.len]
+  elif rest[0] == '+':
+    rest = rest[1 ..< rest.len]
+  if rest.len == 0:
+    return (false, "")
+  var base: range[2..36] = 10
+  var digits = rest
+  if rest.len > 2 and rest[0] == '0' and rest[1] in {'x', 'X'}:
+    base = 16
+    digits = rest[2 ..< rest.len]
+  elif rest.len > 2 and rest[0] == '0' and rest[1] in {'b', 'B'}:
+    base = 2
+    digits = rest[2 ..< rest.len]
+  elif rest.len > 2 and rest[0] == '0' and rest[1] in {'o', 'O'}:
+    base = 8
+    digits = rest[2 ..< rest.len]
+  if digits.len == 0:
+    return (false, "")
+  try:
+    var v = initBigInt(digits, base)
+    if neg:
+      v = -v
+    (true, toString(v))
+  except CatchableError:
+    (false, "")
+
 proc jsTypeofValue*(rt: Runtime, v: Value): Value =
   let name =
-    if v == emptyValue() or isUndefined(v):
+    if isBigIntValue(rt, v):
+      "bigint"
+    elif v == emptyValue() or isUndefined(v):
       "undefined"
     elif isNull(v):
       "object"
@@ -698,6 +822,19 @@ proc jsToNumberValue*(v: Value): float64 =
     except CatchableError:
       return 0.0 / 0.0
   0.0 / 0.0
+
+proc jsToNumberWithBigInt*(rt: Runtime, v: Value): float64 =
+  ## JS ToNumber with BigInt operands converted by value (the plain
+  ## `jsToNumberValue` sees branded objects as NaN).
+  let (foundBig, decBig) = bigIntDecOf(rt, v)
+  if foundBig:
+    if decBig.len > 400:
+      return if decBig.startsWith("-"): -Inf else: Inf
+    try:
+      return parseFloat(decBig)
+    except CatchableError:
+      return if decBig.startsWith("-"): -Inf else: Inf
+  jsToNumberValue(v)
 
 proc toUint8Value*(v: Value): uint8 =
   ## JS ToUint8: ToNumber, truncate toward zero, modulo 256.
@@ -799,6 +936,10 @@ proc parseRegExpFlags*(s: string): tuple[ok: bool, bits: int,
 proc jsToStringValue*(rt: Runtime, v: Value): Value =
   if isCell(v) and kindOfCell(v) == cellString:
     return v
+  block:
+    let (foundBig, decBig) = bigIntDecOf(rt, v)
+    if foundBig:
+      return hostStringValue(rt, decBig)
   if isUndefined(v) or isEmpty(v):
     return newStringValueZ(rt, "undefined")
   if isNull(v):
@@ -845,6 +986,8 @@ proc jsStrictEqValue*(a, b: Value): bool =
   # `null` and `undefined` literals (nkNil vs __sysUndefined), so
   # no nil-family conflation is needed here; loose equality still
   # treats null == undefined via jsLooseEqValue.
+  if (isEmpty(a) or isUndefined(a)) and (isEmpty(b) or isUndefined(b)):
+    return true
   if isNumber(a) and isNumber(b):
     return asNumber(a) == asNumber(b)
   if isCell(a) and isCell(b) and kindOfCell(a) == cellString and
@@ -857,8 +1000,8 @@ proc jsStrictEqValue*(a, b: Value): bool =
 proc jsLooseEqValue*(a, b: Value): bool =
   if jsStrictEqValue(a, b):
     return true
-  let aNullish = isNull(a) or isUndefined(a)
-  let bNullish = isNull(b) or isUndefined(b)
+  let aNullish = isNull(a) or isUndefined(a) or isEmpty(a)
+  let bNullish = isNull(b) or isUndefined(b) or isEmpty(b)
   if aNullish or bNullish:
     return aNullish and bNullish
   if isNumber(a) and (isStringCellValue(b) or isBool(b)):
@@ -944,6 +1087,178 @@ proc makeJsErrorValue*(rt: Runtime, name, msg: string): Value =
 proc throwJsError*(rt: Runtime, outValue: ptr Value, name, msg: string): cint =
   outValue[] = makeJsErrorValue(rt, name, msg)
   hostCallThrow
+
+proc jsBigIntBinary*(rt: Runtime, proto: Value, op: OpcodeId, a, b: Value,
+    outValue: ptr Value): cint =
+  ## BigInt binary dispatch for the adapter's arithmetic/bitwise cases.
+  ## Returns 0 when neither operand is BigInt (caller falls back to the
+  ## generic conversion), 1 with the minted result in `outValue`, or
+  ## hostCallThrow with a JS error value for mixing/zero errors.
+  let (aFound, aDec) = bigIntDecOf(rt, a)
+  let (bFound, bDec) = bigIntDecOf(rt, b)
+  if not aFound and not bFound:
+    return 0
+  if op == opUShr:
+    return throwJsError(rt, outValue, "TypeError",
+      "BigInt does not support unsigned right shift")
+  if not aFound or not bFound:
+    return throwJsError(rt, outValue, "TypeError",
+      "Cannot mix BigInt and other types, use explicit conversions")
+  let x = initBigInt(aDec)
+  let y = initBigInt(bDec)
+  let zero = initBigInt(0'i64)
+  let mint = proc (dec: string): Value {.closure.} =
+    newBigIntValue(rt, dec, proto)
+  case op
+  of opAddNumber:
+    outValue[] = mint(toString(x + y))
+  of opSubNumber:
+    outValue[] = mint(toString(x - y))
+  of opMulNumber:
+    outValue[] = mint(toString(x * y))
+  of opDivNumber, opModNumber:
+    if y == zero:
+      return throwJsError(rt, outValue, "RangeError", "Division by zero")
+    # JS division truncates toward zero (the package div/mod floor), so
+    # run them on magnitudes and reapply signs: quotient sign is the xor,
+    # remainder takes the dividend's sign.
+    let (qa, ra) = divmod(abs(x), abs(y))
+    if op == opDivNumber:
+      let q = if (x < zero) xor (y < zero): -qa else: qa
+      outValue[] = mint(toString(q))
+    else:
+      let r = if x < zero: -ra else: ra
+      outValue[] = mint(toString(r))
+  of opBitAnd:
+    outValue[] = mint(toString(x and y))
+  of opBitOr:
+    outValue[] = mint(toString(x or y))
+  of opBitXor:
+    outValue[] = mint(toString(x xor y))
+  of opShl, opShr:
+    let cnt = toInt[int64](y)
+    if cnt.isNone:
+      # Astronomical counts: right shift saturates to zero or -1 by
+      # sign; left shift is rejected rather than allocating forever.
+      if op == opShr:
+        outValue[] = mint(if x < zero: "-1" else: "0")
+        return 1
+      return throwJsError(rt, outValue, "RangeError",
+        "BigInt shift count too large")
+    if cnt.get < 0:
+      return throwJsError(rt, outValue, "RangeError",
+        "BigInt shift count cannot be negative")
+    if op == opShl:
+      if cnt.get > 10_000_000:
+        return throwJsError(rt, outValue, "RangeError",
+          "BigInt shift count too large")
+      outValue[] = mint(toString(x shl int(cnt.get)))
+    else:
+      outValue[] = mint(toString(x shr int(cnt.get)))
+  else:
+    return 0
+  1
+
+proc jsBigIntUnary*(rt: Runtime, proto: Value, op: OpcodeId, a: Value,
+    outValue: ptr Value): cint =
+  ## BigInt unary dispatch (`-x`, `~x`); 0 = not BigInt, fall back.
+  let (foundBig, decBig) = bigIntDecOf(rt, a)
+  if not foundBig:
+    return 0
+  let x = initBigInt(decBig)
+  let mint = proc (dec: string): Value {.closure.} =
+    newBigIntValue(rt, dec, proto)
+  case op
+  of opNegNumber:
+    outValue[] = mint(toString(-x))
+  of opBitNot:
+    outValue[] = mint(toString(not x))
+  else:
+    return 0
+  1
+
+proc jsBigIntPow*(rt: Runtime, proto: Value, a, b: Value,
+    outValue: ptr Value): cint =
+  ## `a ** b` for BigInt operands; same return protocol as jsBigIntBinary.
+  let (aFound, aDec) = bigIntDecOf(rt, a)
+  let (bFound, bDec) = bigIntDecOf(rt, b)
+  if not aFound and not bFound:
+    return 0
+  if not aFound or not bFound:
+    return throwJsError(rt, outValue, "TypeError",
+      "Cannot mix BigInt and other types, use explicit conversions")
+  let exp = toInt[int64](initBigInt(bDec))
+  if exp.isNone or exp.get < 0:
+    return throwJsError(rt, outValue, "RangeError",
+      "Exponent must be positive")
+  if exp.get > 10_000_000:
+    return throwJsError(rt, outValue, "RangeError", "Exponent too large")
+  outValue[] = newBigIntValue(rt,
+    toString(pow(initBigInt(aDec), Natural(exp.get))), proto)
+  1
+
+proc bigIntCompareOperand*(rt: Runtime, v: Value):
+    tuple[ok: bool, x: BigInt, fx: float64, isFloat: bool] =
+  ## Comparison operand conversion: BigInt passes through, integral
+  ## in-int64-range numbers convert exactly, other numbers ride the
+  ## float path, strings parse per StringToBigInt, bools become 0/1.
+  ## `ok` is false for incomparable operands (NaN, infinities,
+  ## unparseable strings, objects): relational results are all false.
+  let (foundBig, decBig) = bigIntDecOf(rt, v)
+  if foundBig:
+    return (true, initBigInt(decBig), 0.0, false)
+  if isBool(v):
+    return (true, initBigInt(if asBool(v): 1'i64 else: 0'i64), 0.0, false)
+  if isNumber(v):
+    let f = asNumber(v)
+    if f != f or f == Inf or f == -Inf:
+      return (false, initBigInt(0'i64), 0.0, false)
+    if f == trunc(f) and f >= -9223372036854775808.0 and
+        f < 9223372036854775808.0:
+      return (true, initBigInt(int64(f)), 0.0, false)
+    return (true, initBigInt(0'i64), f, true)
+  if isCell(v) and kindOfCell(v) == cellString:
+    let (okParse, decStr) = parseBigIntText(asString(rt, v))
+    if okParse:
+      return (true, initBigInt(decStr), 0.0, false)
+  (false, initBigInt(0'i64), 0.0, false)
+
+proc jsBigIntCompare*(rt: Runtime, a, b: Value):
+    tuple[handled: bool, cmp: int, unordered: bool] =
+  ## Relational comparison when either operand is BigInt. Mixed
+  ## non-integral/huge numbers compare by float value (documented
+  ## precision caveat for huge mixed comparisons).
+  let (aFound, _) = bigIntDecOf(rt, a)
+  let (bFound, _) = bigIntDecOf(rt, b)
+  if not aFound and not bFound:
+    return (false, 0, false)
+  let oa = bigIntCompareOperand(rt, a)
+  let ob = bigIntCompareOperand(rt, b)
+  if not oa.ok or not ob.ok:
+    return (true, 0, true)
+  if oa.isFloat or ob.isFloat:
+    let fa = if oa.isFloat: oa.fx else: jsToNumberWithBigInt(rt, a)
+    let fb = if ob.isFloat: ob.fx else: jsToNumberWithBigInt(rt, b)
+    return (true, if fa < fb: -1 elif fa > fb: 1 else: 0, false)
+  (true, if oa.x < ob.x: -1 elif ob.x < oa.x: 1 else: 0, false)
+
+proc jsBigIntLooseEq*(rt: Runtime, a, b: Value):
+    tuple[handled: bool, eq: bool] =
+  ## Loose equality with a BigInt operand: mathematical comparison
+  ## against numbers, StringToBigInt against strings, false against
+  ## null/undefined/objects. Unordered comparisons are unequal.
+  let (handled, cmp, unordered) = jsBigIntCompare(rt, a, b)
+  (handled, handled and not unordered and cmp == 0)
+
+proc jsBigIntStrictEq*(rt: Runtime, a, b: Value):
+    tuple[handled: bool, eq: bool] =
+  ## Strict equality with a BigInt operand: both sides BigInt compare
+  ## by canonical decimal value; cross-type is false.
+  let (aFound, aDec) = bigIntDecOf(rt, a)
+  let (bFound, bDec) = bigIntDecOf(rt, b)
+  if not aFound and not bFound:
+    return (false, false)
+  (true, aFound and bFound and aDec == bDec)
 
 proc keyString*(rt: Runtime, key: KeyId): string =
   let n = keyLength(rt, key)
@@ -1061,6 +1376,9 @@ proc valueToJsonNode*(rt: Runtime, v: Value, stack: var seq[uint64],
   ## an exception channel surface the real throw like JS.
   if depth > 512:
     raise newException(CatchableError, "maximum nesting depth exceeded")
+  if isBigIntValue(rt, v):
+    raise newException(CatchableError,
+      "Do not know how to serialize a BigInt")
   if isEmpty(v) or isUndefined(v):
     return nil
   if isNull(v):

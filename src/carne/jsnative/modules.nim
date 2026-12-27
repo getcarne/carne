@@ -446,7 +446,15 @@ proc sysParamsFor(name: string): seq[TempParamDef] =
     @[paramDef("v", ttyAny), paramDef("radix", ttyAny)]
   of "__sysRegExpLit":
     @[paramDef("pat", ttyAny), paramDef("flags", ttyAny)]
-  of "jsPrivGet":
+  of "__sysPackRest":
+    @[paramDef("arr", ttyAny), paramDef("from", ttyAny)]
+  of "__sysTaggedParts":
+    @[paramDef("cooked", ttyAny), paramDef("raw", ttyAny)]
+  of "__sysGenCreate", "__sysGenCreateM", "__sysGenCreateA",
+      "__sysGenCreateMA":
+    @[paramDef("fn", ttyAny), paramDef("this", ttyAny),
+      paramDef("args", ttyAny)]
+  of "jsPrivGet", "jsPrivIn":
     @[paramDef("o", ttyAny), paramDef("m", ttyAny), paramDef("k", ttyAny)]
   of "jsPrivSet":
     @[paramDef("o", ttyAny), paramDef("m", ttyAny), paramDef("k", ttyAny),
@@ -496,7 +504,7 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
     for gname in ["Math", "JSON", "Object", "Array", "String", "Number",
         "Boolean", "console", "process", "globalThis", "Uint8Array",
         "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView", "Date",
-        "Promise", "print", "sleep"]:
+        "BigInt", "Set", "Map", "Promise", "print", "sleep"]:
       let sym = loader.script.declareGlobal(module, gname, ttyAny)
       if sym != nil:
         singSyms.add((gname, sym.varSlot))
@@ -522,6 +530,12 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
         case gname
         of "Date":
           cell = libsystem.buildDateSingleton(loader.process, grt)
+        of "BigInt":
+          cell = libsystem.buildBigIntSingleton(loader.process, grt)
+        of "Set":
+          cell = libsystem.buildSetSingleton(loader.process, grt)
+        of "Map":
+          cell = libsystem.buildMapSingleton(loader.process, grt)
         of "Promise":
           if not loader.process.sysLoading and
               loader.ensurePromiseFactory():
@@ -1006,6 +1020,9 @@ proc newNativeLoader(script: Script, ext: ExtensionProc, host: HostCallProc,
   process.resumer = proc (handle: uint64, mode: int32, v: Value):
       tuple[result: Value, status: int32, handle: uint64] =
     sessionRef.resumeSuspended(handle, mode, v)
+  process.starter = proc (fn: Value, args: seq[Value], thisValue: Value):
+      tuple[result: Value, status: int32, handle: uint64] =
+    sessionRef.executeFunctionSuspended(fn, args, thisValue)
   process.destroyer = proc (handle: uint64) =
     sessionRef.destroySuspended(handle)
   result.installPromiseClosures()

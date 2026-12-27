@@ -515,11 +515,21 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
   template slot(idx: int32): Value =
     (if idx >= 0: slots[int(idx)] else: emptyValue())
 
+  let hookP = processStateOf(hookCtx)
+  let bigProto = if hookP != nil: hookP.bigIntProto else: emptyValue()
+
   case instr.op
   of jsOpAwait:
     let p = cast[ProcessState](hookCtx)
     if p != nil:
       jsPromises.awaitOperand(p, runtime, execCtxPtr,
+        slot(instr.a), instr.dst)
+    outValue[] = emptyValue()
+    return 1
+  of jsOpYield:
+    let p = cast[ProcessState](hookCtx)
+    if p != nil:
+      jsPromises.yieldOperand(p, runtime, execCtxPtr,
         slot(instr.a), instr.dst)
     outValue[] = emptyValue()
     return 1
@@ -558,41 +568,70 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     outValue[] = jsTypeofValue(runtime, slot(instr.a))
     return 1
   of jsOpStrictEq:
-    outValue[] = boolValue(jsStrictEqValue(slot(instr.a), slot(instr.b)))
+    let (bEqH, bEq) = jsBigIntStrictEq(runtime, slot(instr.a),
+      slot(instr.b))
+    outValue[] = boolValue(if bEqH: bEq else:
+      jsStrictEqValue(slot(instr.a), slot(instr.b)))
     return 1
   of jsOpStrictNe:
-    outValue[] = boolValue(not jsStrictEqValue(slot(instr.a), slot(instr.b)))
+    let (bNeH, bNe) = jsBigIntStrictEq(runtime, slot(instr.a),
+      slot(instr.b))
+    outValue[] = boolValue(if bNeH: not bNe else:
+      not jsStrictEqValue(slot(instr.a), slot(instr.b)))
     return 1
   of jsOpLooseEq:
-    outValue[] = boolValue(jsLooseEqValue(slot(instr.a), slot(instr.b)))
+    let (bLoH, bLo) = jsBigIntLooseEq(runtime, slot(instr.a),
+      slot(instr.b))
+    outValue[] = boolValue(if bLoH: bLo else:
+      jsLooseEqValue(slot(instr.a), slot(instr.b)))
     return 1
   of jsOpLooseNe:
-    outValue[] = boolValue(not jsLooseEqValue(slot(instr.a), slot(instr.b)))
+    let (bLnH, bLn) = jsBigIntLooseEq(runtime, slot(instr.a),
+      slot(instr.b))
+    outValue[] = boolValue(if bLnH: not bLn else:
+      not jsLooseEqValue(slot(instr.a), slot(instr.b)))
     return 1
   of jsOpPow:
+    let powSt = jsBigIntPow(runtime, bigProto, slot(instr.a),
+      slot(instr.b), outValue)
+    if powSt != 0:
+      return powSt
     outValue[] = doubleValue(pow(jsToNumberValue(slot(instr.a)),
       jsToNumberValue(slot(instr.b))))
     return 1
   of jsOpNeg, opNegNumber:
     # Non-number negation coercion (core opNegNumber delegates here;
     # numeric operands never reach the hook).
+    let negSt = jsBigIntUnary(runtime, bigProto, instr.op, slot(instr.a), outValue)
+    if negSt != 0:
+      return negSt
     outValue[] = doubleValue(-jsToNumberValue(slot(instr.a)))
     return 1
   of jsOpNot:
     outValue[] = boolValue(not isTruthyValue(slot(instr.a)))
     return 1
   of jsOpToNumber:
+    # Unary `+`: ToNumber on a BigInt is a TypeError in JS (`Number(x)`
+    # takes the libsystem conversion path instead).
+    if isBigIntValue(runtime, slot(instr.a)):
+      return throwJsError(runtime, outValue, "TypeError",
+        "Cannot convert a BigInt value to a number")
     outValue[] = doubleValue(jsToNumberValue(slot(instr.a)))
     return 1
   of jsOpToString:
     outValue[] = jsToStringValue(runtime, slot(instr.a))
     return 1
   of opEq:
-    outValue[] = boolValue(jsStrictEqValue(slot(instr.a), slot(instr.b)))
+    let (bEqH, bEq) = jsBigIntStrictEq(runtime, slot(instr.a),
+      slot(instr.b))
+    outValue[] = boolValue(if bEqH: bEq else:
+      jsStrictEqValue(slot(instr.a), slot(instr.b)))
     return 1
   of opNe:
-    outValue[] = boolValue(not jsStrictEqValue(slot(instr.a),
-      slot(instr.b)))
+    let (bNeH, bNe) = jsBigIntStrictEq(runtime, slot(instr.a),
+      slot(instr.b))
+    outValue[] = boolValue(if bNeH: not bNe else:
+      not jsStrictEqValue(slot(instr.a), slot(instr.b)))
     return 1
   of opCall:
     # The core interpreter reaches the extension hook for opCall only
@@ -1099,12 +1138,24 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       return 1
     return 0
   of opAddNumber:
+    let addSt = jsBigIntBinary(runtime, bigProto, instr.op, slot(instr.a),
+      slot(instr.b), outValue)
+    if addSt != 0:
+      return addSt
     outValue[] = jsAddValues(runtime, slot(instr.a), slot(instr.b))
     return 1
   of opSubNumber, opMulNumber, opDivNumber, opModNumber:
+    let arithSt = jsBigIntBinary(runtime, bigProto, instr.op, slot(instr.a),
+      slot(instr.b), outValue)
+    if arithSt != 0:
+      return arithSt
     outValue[] = jsArithValues(instr.op, slot(instr.a), slot(instr.b))
     return 1
   of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
+    let bitSt = jsBigIntBinary(runtime, bigProto, instr.op, slot(instr.a),
+      slot(instr.b), outValue)
+    if bitSt != 0:
+      return bitSt
     let ia = jsToInt32Value(slot(instr.a))
     let ib = jsToInt32Value(slot(instr.b))
     let sh = uint32(ib) and 31'u32
@@ -1117,13 +1168,22 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       else: doubleValue(float64(cast[uint32](ia) shr sh))
     return 1
   of opBitNot:
+    let notSt = jsBigIntUnary(runtime, bigProto, instr.op, slot(instr.a), outValue)
+    if notSt != 0:
+      return notSt
     outValue[] = int32Value(not jsToInt32Value(slot(instr.a)))
     return 1
   of opLt, opLe, opGt, opGe:
     let a = slot(instr.a)
     let b = slot(instr.b)
     var cmp = 0
-    if isStringCellValue(a) and isStringCellValue(b):
+    let (bCmpH, bCmp, bUnordered) = jsBigIntCompare(runtime, a, b)
+    if bCmpH:
+      if bUnordered:
+        outValue[] = boolValue(false)
+        return 1
+      cmp = bCmp
+    elif isStringCellValue(a) and isStringCellValue(b):
       cmp = cmpNimStr(stringBytes(rt, a), stringBytes(rt, b))
     else:
       let fa = jsToNumberValue(a)
