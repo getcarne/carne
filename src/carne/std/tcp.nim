@@ -181,8 +181,12 @@ proc makeHandle(p: ProcessState, moduleId: uint32, id: int;
     return emptyValue()
   let addrV = hostStringValue(rt, address)
   discard pushRoot(rt, addrV)
+  var argArr: array[3, Value]
+  argArr[0] = int32Value(int32(id))
+  argArr[1] = addrV
+  argArr[2] = int32Value(int32(port))
   let (handle, status) = p.executor(factory,
-    @[int32Value(int32(id)), addrV, int32Value(int32(port))],
+    cast[ptr UncheckedArray[Value]](unsafeAddr argArr[0]), 3,
     undefinedValue())
   discard popRoot(rt)
   if not isRunOk(status) or isEmpty(handle):

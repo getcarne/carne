@@ -691,7 +691,11 @@ proc httpOnRequest(req: HttpRequest; res: HttpResponse) {.gcsafe.} =
       return
     let rt = p.rt
     discard pushRoot(rt, reqVal)
-    let (ret, status) = p.executor(e.handlerFn, @[reqVal], undefinedValue())
+    var argArr: array[1, Value]
+    argArr[0] = reqVal
+    let (ret, status) = p.executor(e.handlerFn,
+      cast[ptr UncheckedArray[Value]](unsafeAddr argArr[0]), 1,
+      undefinedValue())
     discard popRoot(rt)
     # The handler ran: multipart uploads streamed to tmpfiles during
     # parsing; drop them now (handed-out paths stay valid only while

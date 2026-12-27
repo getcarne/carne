@@ -576,7 +576,10 @@ proc makeHandle(p: ProcessState, moduleId: uint32, id: int;
   info["dialect"] = hvString(dialectName)
   let infoV = fromHostValue(rt, hvObject(info))
   discard pushRoot(rt, infoV)
-  let (handle, status) = p.executor(factory, @[infoV],
+  var argArr: array[1, Value]
+  argArr[0] = infoV
+  let (handle, status) = p.executor(factory,
+    cast[ptr UncheckedArray[Value]](unsafeAddr argArr[0]), 1,
     undefinedValue())
   discard popRoot(rt)
   if not isRunOk(status) or isEmpty(handle):

@@ -354,7 +354,9 @@ proc callFactoryFn(loader: NativeLoader, rt: Runtime, fn: Value,
     return (emptyValue(), runError)
   if currentExecContext(rt) != nil:
     return callJsFunction(rt, fn, args, undefinedValue())
-  loader.process.executor(fn, args, undefinedValue())
+  loader.process.executor(fn,
+    if args.len > 0: cast[ptr UncheckedArray[Value]](addr args[0]) else: nil, int32(args.len),
+    undefinedValue())
 
 proc ensurePromiseFactory(loader: NativeLoader): bool =
   ## Compiles the internal promise factory module on first use and
@@ -993,9 +995,10 @@ proc newNativeLoader(script: Script, ext: ExtensionProc, host: HostCallProc,
     return nil
   let sessionRef = result.session
   process.rt = result.session.rt
-  process.executor = proc (fn: Value, args: seq[Value],
-      thisValue: Value): tuple[result: Value, status: int32] =
-    sessionRef.executeFunction(fn, args, thisValue)
+  process.executor = proc (fn: Value, args: ptr UncheckedArray[Value],
+      argc: int32, thisValue: Value):
+        tuple[result: Value, status: int32] =
+    sessionRef.executeFunctionPtr(fn, args, argc, thisValue)
   process.resumer = proc (handle: uint64, mode: int32, v: Value):
       tuple[result: Value, status: int32, handle: uint64] =
     sessionRef.resumeSuspended(handle, mode, v)

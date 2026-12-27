@@ -280,8 +280,9 @@ type
 
   NativeStdFactory* = proc (ctx: NativeStdContext): string {.closure.}
 
-  JsExecutor* = proc (fn: Value, args: seq[Value],
-    thisValue: Value): tuple[result: Value, status: int32] {.closure.}
+  JsExecutor* = proc (fn: Value, args: ptr UncheckedArray[Value],
+    argc: int32, thisValue: Value):
+      tuple[result: Value, status: int32] {.closure.}
     ## Out-of-VM JS invocation used by async providers (sockets,
     ## watchers) from powpow callbacks. Installed per run by the
     ## loader; nil when no session is live.
@@ -1484,7 +1485,8 @@ proc fireJsCallback*(p: ProcessState, fn: Value, args: seq[Value],
   ## `timerRunError`. No-op when no executor is installed.
   if p.executor == nil or isEmpty(fn):
     return
-  let (res, status) = p.executor(fn, args, thisValue)
+  let (res, status) = p.executor(fn,
+    if args.len > 0: cast[ptr UncheckedArray[Value]](addr args[0]) else: nil, int32(args.len), thisValue)
   if p.exitRequested:
     if p.loop != nil:
       p.loop.stop()

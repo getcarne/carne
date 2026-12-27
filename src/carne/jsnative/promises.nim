@@ -48,7 +48,8 @@ proc callJsValue(p: ProcessState, rt: Runtime, fn: Value,
     return (emptyValue(), runError)
   if rt != nil and currentExecContext(rt) != nil:
     return callFunction(rt, fn, args, thisValue)
-  p.executor(fn, args, thisValue)
+  p.executor(fn, if args.len > 0: cast[ptr UncheckedArray[Value]](addr args[0]) else: nil,
+    int32(args.len), thisValue)
 
 proc ensureLoopP(p: ProcessState): Loop =
   if p.loop == nil:
