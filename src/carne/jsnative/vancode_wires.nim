@@ -60,11 +60,9 @@ block extendVanCodeForJs:
       jsOpArguments* = OpcodeId(2013)
         ## Materializes the `arguments` array from the current frame
         ## (length from the call's actual argc).
-      jsOpThis* = OpcodeId(2014)
-        ## Legacy extension-op id kept for the adapter's stale-
-        ## encoding fallback; `this` reads emit the core `opThis`
-        ## (the env check in jsExprGuard still routes class-lowered
-        ## `this` consts).
+      ## (`this` reads emit `opCustom` keyed "this", bound to the
+      ## generic ckEntryThis kind at runtime boot; the env check
+      ## in jsExprGuard still routes class-lowered `this` consts.)
 
     proc jsBuiltinImplForMethod(name: string): string =
       case name
@@ -958,7 +956,8 @@ block extendVanCodeForJs:
       if node.kind == nkIdent and node.ident == "this" and
           not gen.env.hasKey("this"):
         let dst = gen.allocSlot()
-        gen.emit(opThis, int32(dst), -1, -1)
+        gen.emit(opCustom, int32(dst), -1, -1, 0,
+          gen.internName("this"))
         return (true, dst)
       if node.kind == nkJsNew and node.len >= 1:
         # Plain constructor functions: host `__jsNew` builds the

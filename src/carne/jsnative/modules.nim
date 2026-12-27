@@ -995,6 +995,10 @@ proc newNativeLoader(script: Script, ext: ExtensionProc, host: HostCallProc,
     return nil
   let sessionRef = result.session
   process.rt = result.session.rt
+  # Bind the JS `this` identifier to the generic entry-this
+  # custom op (register-once per runtime; workers boot through
+  # this same path and register on their own runtimes).
+  discard registerCustomOp(result.session.rt, "this", ckEntryThis)
   process.executor = proc (fn: Value, args: ptr UncheckedArray[Value],
       argc: int32, thisValue: Value):
         tuple[result: Value, status: int32] =

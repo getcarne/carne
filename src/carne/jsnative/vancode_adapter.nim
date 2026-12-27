@@ -523,11 +523,15 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
         slot(instr.a), instr.dst)
     outValue[] = emptyValue()
     return 1
-  of jsOpThis:
-    # Dead since `this` reads emit the core opThis; kept so any
-    # stale 2014 encoding still resolves through the hook.
-    outValue[] = contextThis(execCtxPtr)
-    return 1
+  of opCustom:
+    # Registered kinds never reach the hook (tiers implement
+    # them inline); this is the unregistered fallback,
+    # resolved by comparing the identifier key.
+    if uint32(instr.key) == uint32(internKeyZ(runtime,
+        "this".cstring)):
+      outValue[] = contextThis(execCtxPtr)
+      return 1
+    return 0
   of jsOpArguments:
     # `arguments`: length is the call's actual argc. Declared params
     # come from frame slots [0, paramCount); extras beyond that are
