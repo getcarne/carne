@@ -524,6 +524,8 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     outValue[] = emptyValue()
     return 1
   of jsOpThis:
+    # Dead since `this` reads emit the core opThis; kept so any
+    # stale 2014 encoding still resolves through the hook.
     outValue[] = contextThis(execCtxPtr)
     return 1
   of jsOpArguments:
