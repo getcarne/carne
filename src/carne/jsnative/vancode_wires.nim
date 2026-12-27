@@ -117,7 +117,7 @@ block extendVanCodeForJs:
       case op
       of "**": result = gen.jsEmitBinary(jsOpPow, left, right)
       of "===": result = gen.jsEmitBinary(opEq, left, right)
-      of "!==": result = gen.jsEmitBinary(jsOpStrictNe, left, right)
+      of "!==": result = gen.jsEmitBinary(opNe, left, right)
       of "==": result = gen.jsEmitBinary(jsOpLooseEq, left, right)
       of "!=": result = gen.jsEmitBinary(jsOpLooseNe, left, right)
       else: result = (false, -1)

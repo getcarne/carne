@@ -590,6 +590,10 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
   of opEq:
     outValue[] = boolValue(jsStrictEqValue(slot(instr.a), slot(instr.b)))
     return 1
+  of opNe:
+    outValue[] = boolValue(not jsStrictEqValue(slot(instr.a),
+      slot(instr.b)))
+    return 1
   of opCall:
     # The core interpreter reaches the extension hook for opCall only
     # when the callee has no script code block and no host entry:
