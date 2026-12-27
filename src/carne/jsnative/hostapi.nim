@@ -685,8 +685,8 @@ proc formatJsNumber*(d: float64): string =
 # --- BigInt (host layer over the Nim `bigints` package) -------------------
 # No BigInt cell kind in the core: values are plain objects carrying a
 # hidden canonical-decimal string slot (the Date brand pattern in
-# libsystem). The package does the arithmetic (its `div`/`mod` are
-# floor-based; JS BigInt division truncates, handled in jsBigIntBinary).
+# libsystem). The vendored package (vendor/bigints) does the
+# arithmetic; JS truncating division uses its `divmodTrunc`.
 # Forgery through the hidden key is a known deviation, as with Date.
 
 proc bigIntKey(rt: Runtime): KeyId =
@@ -757,13 +757,13 @@ proc parseBigIntText*(s: string): tuple[ok: bool, dec: string] =
     digits = rest[2 ..< rest.len]
   if digits.len == 0:
     return (false, "")
-  try:
-    var v = initBigInt(digits, base)
-    if neg:
-      v = -v
-    (true, toString(v))
-  except CatchableError:
-    (false, "")
+  let parsed = tryInitBigInt(digits, base)
+  if parsed.isNone:
+    return (false, "")
+  var v = parsed.get
+  if neg:
+    v = -v
+  (true, toString(v))
 
 proc jsTypeofValue*(rt: Runtime, v: Value): Value =
   let name =
@@ -828,12 +828,13 @@ proc jsToNumberWithBigInt*(rt: Runtime, v: Value): float64 =
   ## `jsToNumberValue` sees branded objects as NaN).
   let (foundBig, decBig) = bigIntDecOf(rt, v)
   if foundBig:
-    if decBig.len > 400:
-      return if decBig.startsWith("-"): -Inf else: Inf
-    try:
-      return parseFloat(decBig)
-    except CatchableError:
-      return if decBig.startsWith("-"): -Inf else: Inf
+    # Correctly rounded conversion (vendored bigints `toFloat`);
+    # replaces the old parseFloat-plus-length-heuristic path. A
+    # forged brand slot holding invalid digits reads as NaN.
+    let parsed = tryInitBigInt(decBig)
+    if parsed.isSome:
+      return toFloat(parsed.get)
+    return 0.0 / 0.0
   jsToNumberValue(v)
 
 proc toUint8Value*(v: Value): uint8 =
@@ -1119,16 +1120,12 @@ proc jsBigIntBinary*(rt: Runtime, proto: Value, op: OpcodeId, a, b: Value,
   of opDivNumber, opModNumber:
     if y == zero:
       return throwJsError(rt, outValue, "RangeError", "Division by zero")
-    # JS division truncates toward zero (the package div/mod floor), so
-    # run them on magnitudes and reapply signs: quotient sign is the xor,
-    # remainder takes the dividend's sign.
-    let (qa, ra) = divmod(abs(x), abs(y))
+    # JS division truncates toward zero (vendored `divmodTrunc`).
+    let (tq, tr) = divmodTrunc(x, y)
     if op == opDivNumber:
-      let q = if (x < zero) xor (y < zero): -qa else: qa
-      outValue[] = mint(toString(q))
+      outValue[] = mint(toString(tq))
     else:
-      let r = if x < zero: -ra else: ra
-      outValue[] = mint(toString(r))
+      outValue[] = mint(toString(tr))
   of opBitAnd:
     outValue[] = mint(toString(x and y))
   of opBitOr:
