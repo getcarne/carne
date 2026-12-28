@@ -4,6 +4,7 @@ switch("path", "../vendor/bigints")
 --define:boogieNoCrashHandlers
 --define:features.nimcypher.nimsimd
 --define:features.nimcypher.nimdynasm
+--define:powpowNtls
 --define:features.vancode.dynamic
 --define:features.vancode.caseSensitive
 
