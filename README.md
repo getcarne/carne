@@ -352,92 +352,51 @@ gates main-only setup, `close(port)` stops every worker, and teardown joins them
 
 Engine shootout (`bench/js`, via `hyperfine --warmup 2 --min-runs 3`,
 macOS, `bench/run.sh` reproduces; node v22.22.1, bun 1.4.4).
-`carne` is the default JavaScriptCore engine, `carne-native` is
-`carne run --native` (pure-Nim VanCode + dynasm JIT, experimental sync
-subset). The second half of the table ports algorithms from the
+`carne` is the current binary (pure-Nim vancode engine, statically
+linked backend). The second half of the table ports algorithms from the
 [Bril benchmark suite](https://capra.cs.cornell.edu/bril/tools/bench.html).
 Every bench asserts identical stdout on all engines before timing
 (node crashes `tail_recursive`, as noted below).
 
-| Benchmark | carne | carne-native | node | bun |
-|-----------|-------|--------------|------|-----|
-| fib_recursive | 11.5 ms ± 0.4 ms | 47.2 ms ± 0.7 ms |
-| nested_loops | 12.5 ms ± 0.6 ms | 13.5 ms ± 0.3 ms |
-| prime_sieve | 12.3 ms ± 0.6 ms | 13.8 ms ± 0.3 ms |
-| string_concat | 14.1 ms ± 0.6 ms | 13.9 ms ± 0.4 ms |
-| tail_recursive | 14.8 ms ± 0.6 ms | 14.2 ms ± 0.4 ms |
-| range_sum | 34.2 ms ± 2.7 ms | 42.7 ms ± 0.4 ms |
-| collatz | 238.7 ms ± 0.7 ms | 55.4 ms ± 0.7 ms |
-| array_sum | 88.5 ms ± 1.3 ms | 18.8 ms ± 0.4 ms |
-| bubble_sort | 251.3 ms ± 4.5 ms | 16.0 ms ± 0.3 ms |
-| object_access | 58.6 ms ± 3.1 ms | 15.8 ms ± 0.4 ms |
-| float_math | 26.4 ms ± 0.6 ms | 17.4 ms ± 0.3 ms |
-| call_overhead | 13.3 ms ± 0.7 ms | 14.8 ms ± 0.3 ms |
-| fizzbuzz_count | 121.4 ms ± 0.6 ms | 47.7 ms ± 0.4 ms |
-| ackermann | 21.4 ms ± 0.4 ms | 108.3 ms ± 0.7 ms | 45.3 ms ± 0.6 ms | 18.3 ms ± 0.5 ms |
-| catalan | 20.9 ms ± 0.7 ms | 196.7 ms ± 1.3 ms | 42.3 ms ± 0.7 ms | 20.2 ms ± 0.4 ms |
-| hanoi_count | 27.5 ms ± 0.5 ms | 720.4 ms ± 1.2 ms | 56.6 ms ± 0.8 ms | 26.2 ms ± 0.5 ms |
-| eight_queens | 18.3 ms ± 0.3 ms | 157.1 ms ± 2.5 ms | 37.5 ms ± 0.5 ms | 16.1 ms ± 0.4 ms |
-| quicksort | 13.9 ms ± 0.3 ms | 30.2 ms ± 0.5 ms | 33.7 ms ± 0.4 ms | 11.5 ms ± 0.3 ms |
-| insertion_sort | 15.4 ms ± 0.3 ms | 245.8 ms ± 3.3 ms | 35.3 ms ± 0.4 ms | 13.7 ms ± 0.6 ms |
-| binary_search | 19.7 ms ± 0.3 ms | 145.1 ms ± 2.6 ms | 39.6 ms ± 0.5 ms | 17.3 ms ± 0.3 ms |
-| sieve | 23.7 ms ± 0.4 ms | 199.6 ms ± 0.9 ms | 47.7 ms ± 1.6 ms | 22.9 ms ± 0.5 ms |
-| gcd_loop | 17.3 ms ± 0.6 ms | 149.6 ms ± 6.1 ms | 36.5 ms ± 0.5 ms | 14.6 ms ± 0.3 ms |
-| graycode | 16.0 ms ± 0.3 ms | 57.8 ms ± 5.3 ms | 35.5 ms ± 0.5 ms | 13.4 ms ± 0.4 ms |
-| fnv1_hash | 21.4 ms ± 0.3 ms | 30.2 ms ± 0.5 ms | 37.0 ms ± 0.9 ms | 16.0 ms ± 1.1 ms |
-| mat_mul | 23.3 ms ± 0.5 ms | 346.0 ms ± 2.0 ms | 40.1 ms ± 1.4 ms | 18.0 ms ± 0.9 ms |
-| leibniz_pi | 23.3 ms ± 0.8 ms | 107.1 ms ± 2.1 ms | 39.5 ms ± 1.2 ms | 16.4 ms ± 0.3 ms |
-| montecarlo_pi | 24.1 ms ± 0.6 ms | 328.2 ms ± 1.7 ms | 41.9 ms ± 0.6 ms | 19.2 ms ± 0.4 ms |
-| rot13 | 110.1 ms ± 10.6 ms | 3.104 s ± 0.068 s | 111.2 ms ± 1.5 ms | 65.6 ms ± 5.5 ms |
+| Benchmark | carne | node | bun |
+|-----------|-------|------|-----|
+| fib_recursive | 103.4 ms ±  24.0 ms | 84.6 ms ±   1.8 ms | 44.4 ms ±   0.8 ms |
+| nested_loops | 14.8 ms ±   0.6 ms | 36.2 ms ±   1.3 ms | 12.1 ms ±   0.4 ms |
+| prime_sieve | 14.5 ms ±   0.5 ms | 35.5 ms ±   1.2 ms | 13.3 ms ±   7.5 ms |
+| string_concat | 14.6 ms ±   0.3 ms | 38.1 ms ±  22.3 ms | 12.1 ms ±   0.4 ms |
+| tail_recursive | 14.2 ms ±   0.3 ms | CRASHED | 11.8 ms ±   0.3 ms |
+| range_sum | 61.6 ms ±   0.3 ms | 41.8 ms ±   1.0 ms | 20.0 ms ±   0.7 ms |
+| collatz | 77.0 ms ±   0.5 ms | 74.7 ms ±  18.9 ms | 52.6 ms ±   0.5 ms |
+| array_sum | 21.6 ms ±   0.5 ms | 40.7 ms ±   1.4 ms | 17.7 ms ±   0.8 ms |
+| bubble_sort | 27.6 ms ±   2.6 ms | 39.6 ms ±   3.6 ms | 16.1 ms ±   2.4 ms |
+| object_access | 27.0 ms ±   0.8 ms | 37.3 ms ±   0.7 ms | 15.4 ms ±   6.7 ms |
+| float_math | 25.8 ms ±   2.7 ms | 40.1 ms ±   1.3 ms | 16.5 ms ±   0.4 ms |
+| call_overhead | 17.3 ms ±   7.3 ms | 35.6 ms ±   0.6 ms | 14.0 ms ±   7.0 ms |
+| fizzbuzz_count | 96.0 ms ±   1.9 ms | 67.4 ms ±   4.5 ms | 39.8 ms ±   2.3 ms |
+| ackermann | 67.8 ms ±   1.0 ms | 47.6 ms ±   2.2 ms | 20.0 ms ±   1.9 ms |
+| catalan | 24.4 ms ±   0.8 ms | 44.2 ms ±   2.1 ms | 22.0 ms ±   2.0 ms |
+| hanoi_count | 51.0 ms ±   0.5 ms | 58.1 ms ±   1.0 ms | 27.3 ms ±   0.4 ms |
+| eight_queens | 34.7 ms ±   1.0 ms | 38.8 ms ±   0.6 ms | 18.3 ms ±   6.5 ms |
+| quicksort | 21.0 ms ±   0.3 ms | 35.4 ms ±   0.5 ms | 11.6 ms ±   7.2 ms |
+| insertion_sort | 26.4 ms ±   0.3 ms | 36.8 ms ±   0.5 ms | 14.8 ms ±   0.5 ms |
+| binary_search | 36.3 ms ±  14.6 ms | 41.2 ms ±   0.8 ms | 18.3 ms ±   0.4 ms |
+| sieve | 36.1 ms ±   0.4 ms | 54.1 ms ±  14.9 ms | 23.2 ms ±   1.5 ms |
+| gcd_loop | 39.4 ms ±   0.6 ms | 37.1 ms ±   0.6 ms | 15.5 ms ±   1.0 ms |
+| graycode | 49.0 ms ±   1.0 ms | 37.4 ms ±   2.0 ms | 13.9 ms ±   0.3 ms |
+| fnv1_hash | 29.0 ms ±  10.9 ms | 37.3 ms ±   0.9 ms | 16.7 ms ±   1.3 ms |
+| mat_mul | 30.6 ms ±   0.9 ms | 42.6 ms ±  10.8 ms | 18.3 ms ±   0.5 ms |
+| leibniz_pi | 36.0 ms ±   0.7 ms | 39.2 ms ±   0.6 ms | 17.1 ms ±   0.3 ms |
+| montecarlo_pi | 79.1 ms ±   7.5 ms | 43.2 ms ±   1.3 ms | 19.8 ms ±   0.5 ms |
+| rot13 | 74.5 ms ±   1.3 ms | 113.4 ms ±   7.7 ms | 64.0 ms ±   4.4 ms |
 
-`carne-native` beats `carne` on `fib_recursive` (guarded dynamic-fib
-detector plus JIT) and matches it on the small startup-dominated loops;
-it trails elsewhere, widest on `rot13` (now rope-backed strings in
-VanCode core, so appends are O(1) instead of quadratic copying; the
-remaining cost is per-character bridge dispatch) and `collatz`
-(per-operator guarded lane resolves in the register backend).
-Per-lap JIT ring compaction (collected over liveness-filtered
-frame slots) keeps string-building loops' memory flat (rot13 peaks at
-~7 MB; it previously retained every intermediate in the rooting
-ring). `montecarlo_pi` and `binary_search` now compile their
-helper loops (inlined `xrand` with hoisted globals; method-
-compiled `bsearch`) but still trail JSC per-call costs. Node crashes
-`tail_recursive` (no proper
-tail calls); carne inherits JSC tail-call support, like bun.
-
-A cold `hello.js` run costs carne ~8.5 ms, so everything near that floor is
-startup-dominated (JSC context + stdlib install), not compute. Node crashes
-`tail_recursive` (no proper tail calls: stack overflow at 10k frames);
-carne inherits JSC's tail-call support, like bun.
-
-### Pure-Nim engine (`--native`) vs JSC
-
-Same suite, `carne run --native` (built-in engine) against plain `carne run`
-(JSC), via `hyperfine --warmup 2 --min-runs 5` on macOS. Every benchmark
-prints byte-identical output on both engines:
-
-| Benchmark | --native | jsc (default) |
-|-----------|----------|---------------|
-| fib_recursive | 11.5 ms ± 0.4 ms | 47.2 ms ± 0.7 ms |
-| nested_loops | 12.5 ms ± 0.6 ms | 13.5 ms ± 0.3 ms |
-| prime_sieve | 12.3 ms ± 0.6 ms | 13.8 ms ± 0.3 ms |
-| string_concat | 14.1 ms ± 0.6 ms | 13.9 ms ± 0.4 ms |
-| tail_recursive | 14.8 ms ± 0.6 ms | 14.2 ms ± 0.4 ms |
-| range_sum | 34.2 ms ± 2.7 ms | 42.7 ms ± 0.4 ms |
-| collatz | 238.7 ms ± 0.7 ms | 55.4 ms ± 0.7 ms |
-| array_sum | 88.5 ms ± 1.3 ms | 18.8 ms ± 0.4 ms |
-| bubble_sort | 251.3 ms ± 4.5 ms | 16.0 ms ± 0.3 ms |
-| object_access | 58.6 ms ± 3.1 ms | 15.8 ms ± 0.4 ms |
-| float_math | 26.4 ms ± 0.6 ms | 17.4 ms ± 0.3 ms |
-| call_overhead | 13.3 ms ± 0.7 ms | 14.8 ms ± 0.3 ms |
-| fizzbuzz_count | 121.4 ms ± 0.6 ms | 47.7 ms ± 0.4 ms |
-
-`fib_recursive` wins on the native side via a guarded iterative fast path;
-the small loop benches sit at or near JSC. The wider gaps (`collatz`,
-`montecarlo_pi`, `call_overhead`) are the current
-optimization backlog: register-direct operator lanes and value
-provenance through calls. All outputs
-match JSC exactly.
+Carne beats node on most loop, array, string, and object benches
+(its startup floor is also lower) and trails on call-heavy numeric
+recursion (`fib_recursive`, `ackermann`, `montecarlo_pi`, `graycode`,
+`fizzbuzz_count`); bun is fastest overall. A cold empty-script run
+costs carne ~12.5 ms, so benches near that floor are
+startup-dominated, not compute. Node crashes `tail_recursive` (no
+proper tail calls: stack overflow); carne has proper tail calls,
+like bun.
 
 ### HTTP hello-world (`wrk`)
 
