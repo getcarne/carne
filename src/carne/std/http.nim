@@ -745,18 +745,69 @@ proc serveOptNum(opts: HostValue; name, key: string;
       (if allowZero: " must be >= 0" else: " must be positive"))
   v
 
-proc parseServeOpts(opts: HostValue; name: string): HttpServerOptions =
-  ## Reads {keepAliveMs?, readTimeoutMs?, maxBodySize?} from defaults.
-  result = defaultHttpServerOptions()
+proc serveOptBool(opts: HostValue; name, key: string): tuple[present: bool, v: bool] =
+  ## One boolean serve opt; absent/undefined means not present.
+  let f = optField(opts, key)
+  if f.kind == hvUndefined:
+    return (false, false)
+  if f.kind != hvBool:
+    raise httpErr(name & ": opts." & key & " must be a boolean")
+  (true, f.boolVal)
+
+proc parseServeOpts(opts: HostValue; name: string): HttpSettings =
+  ## Reads the serve knobs into a powpow `HttpSettings` starting from
+  ## `defaultHttpSettings()` (the const defaults, so absent opts keep
+  ## powpow behavior): numeric timeouts/caps, `compressEnabled` and
+  ## `proxyProtocol` booleans, `compressLevel` 0..9. Garbage types
+  ## raise with the full `name: ...` message.
+  result = defaultHttpSettings()
   let ka = serveOptNum(opts, name, "keepAliveMs", true)
   if ka >= 0:
     result.keepAliveMs = ka
   let rt = serveOptNum(opts, name, "readTimeoutMs", true)
   if rt >= 0:
     result.readTimeoutMs = rt
+  let sw = serveOptNum(opts, name, "timeoutSweepMs", true)
+  if sw >= 0:
+    result.timeoutSweepMs = sw
+  let ws = serveOptNum(opts, name, "wsIdleTimeoutMs", true)
+  if ws >= 0:
+    result.wsIdleTimeoutMs = ws
   let mb = serveOptNum(opts, name, "maxBodySize", false)
   if mb >= 0:
     result.maxBodySize = int64(mb)
+  let msb = serveOptNum(opts, name, "maxStreamBodySize", true)
+  if msb >= 0:
+    result.maxStreamBodySize = int64(msb)
+  let minb = serveOptNum(opts, name, "minStreamBodySize", true)
+  if minb >= 0:
+    result.minStreamBodySize = int64(minb)
+  let mf = serveOptNum(opts, name, "maxFileSize", true)
+  if mf >= 0:
+    result.maxFileSize = int64(mf)
+  let mfd = serveOptNum(opts, name, "maxFieldSize", true)
+  if mfd >= 0:
+    result.maxFieldSize = int64(mfd)
+  let mc = serveOptNum(opts, name, "maxConnections", true)
+  if mc >= 0:
+    result.maxConnections = mc
+  let mp = serveOptNum(opts, name, "maxPipelineDepth", true)
+  if mp >= 0:
+    result.maxPipelineDepth = mp
+  let ce = serveOptBool(opts, name, "compressEnabled")
+  if ce.present:
+    result.compressEnabled = ce.v
+  let cml = serveOptNum(opts, name, "compressMinLen", true)
+  if cml >= 0:
+    result.compressMinLen = cml
+  let cl = serveOptNum(opts, name, "compressLevel", true)
+  if cl >= 0:
+    if cl > 9:
+      raise httpErr(name & ": opts.compressLevel must be 0..9")
+    result.compressLevel = cl
+  let pp = serveOptBool(opts, name, "proxyProtocol")
+  if pp.present:
+    result.proxyProtocol = pp.v
 
 proc serveOptWorkers(opts: HostValue; name: string): int =
   ## Reads opts.workers (1..64, default 1): total serving runtimes
@@ -914,11 +965,14 @@ bridge.init proc(module: bridge.Module) =
     module.registerFn serve(port: int64, second: Value,
         third ?: Value, handler ?: Value):
       ## http.serve(port[, host][, opts], handler) -> {port, host}
+      ## opts are powpow HttpSettings knobs (timeouts, body caps,
+      ## compression, PROXY protocol) plus `workers` (1..64); absent
+      ## opts keep the powpow const defaults.
       if port < 1 or port > 65535:
         return throwError(ctx, "serve: port must be 1..65535", exception)
       let portNum = int(port)
       var host = "127.0.0.1"
-      var sopts = defaultHttpServerOptions()
+      var sopts: HttpSettings
       var haveOpts = false
       var workerCount = 1
       var handlerV = emptyValue()
@@ -979,7 +1033,7 @@ bridge.init proc(module: bridge.Module) =
       let lp = ensureLoop(p)
       var server = newHttpServer(lp, populate = false)
       if haveOpts:
-        server.applyOptions(sopts)
+        server.applySettings(sopts)
       server.handler = httpOnRequest
       try:
         if jsWorkerMode.active:
