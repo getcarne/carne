@@ -97,7 +97,7 @@ proc watcherDispatched(key: pointer; events: set[FileSystemEvent]) =
     vals.add(hvString(n))
   let arr = fromHostValue(rt, hvArray(vals))
   discard pushRoot(rt, arr)
-  fireJsCallback(p, e.onEvent, @[arr])
+  fireJsCallback(p, e.onEvent, [arr])
   discard popRoot(rt)
 
 bridge.init proc(module: bridge.Module) =

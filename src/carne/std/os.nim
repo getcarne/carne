@@ -177,7 +177,7 @@ proc fireSpawnCb(st: SpawnState; fn: Value; chunk: string) =
   if isEmpty(fn):
     return
   let arg = hostStringValue(st.rt, chunk)
-  fireJsCallback(st.process, fn, @[arg])
+  fireJsCallback(st.process, fn, [arg])
 
 proc settleSpawn(st: SpawnState; code: int; errMsg: string) =
   ## Resolves {code, stdout, stderr} or rejects, then releases the
@@ -199,10 +199,10 @@ proc settleSpawn(st: SpawnState; code: int; errMsg: string) =
     obj["stdout"] = hvString(st.outAcc)
     obj["stderr"] = hvString(st.errAcc)
     let resVal = fromHostValue(st.rt, hvObject(obj))
-    fireJsCallback(st.process, st.resolveFn, @[resVal])
+    fireJsCallback(st.process, st.resolveFn, [resVal])
   else:
     let errVal = makeError(st.rt, "Error", errMsg)
-    fireJsCallback(st.process, st.rejectFn, @[errVal])
+    fireJsCallback(st.process, st.rejectFn, [errVal])
   decPendingWork(st.process)
 
 proc drainSpawnStream(st: SpawnState; isOut: bool) =

@@ -130,7 +130,7 @@ proc isFunctionValue(v: Value): bool =
 proc tcpErr(msg: string): ref CatchableError =
   newException(CatchableError, msg)
 
-proc fireTcpCb(p: ProcessState, fn: Value, args: seq[Value]) =
+proc fireTcpCb(p: ProcessState, fn: Value, args: openArray[Value]) =
   ## User-callback invocation tracking callback depth (tcp.close
   ## inside a callback defers the listener close a turn).
   inc tcpFireDepth
@@ -235,9 +235,9 @@ proc tcpOnData(conn: Connection; data: openArray[byte]) {.gcsafe.} =
     let msg = hostStringValue(rt, s)
     discard pushRoot(rt, msg)
     if e.serverKey == nil:
-      fireTcpCb(e.process, e.onData, @[msg])
+      fireTcpCb(e.process, e.onData, [msg])
     else:
-      fireTcpCb(e.process, e.onData, @[e.handle, msg])
+      fireTcpCb(e.process, e.onData, [e.handle, msg])
     discard popRoot(rt)
 
 proc tcpOnClose(conn: Connection) {.gcsafe.} =
@@ -263,7 +263,7 @@ proc tcpOnClose(conn: Connection) {.gcsafe.} =
     if ne.serverKey == nil:
       fireTcpCb(p, ne.onClose, @[])
     else:
-      fireTcpCb(p, ne.onClose, @[ne.handle])
+      fireTcpCb(p, ne.onClose, [ne.handle])
 
 proc failDial(d: TcpDial; msg: string) =
   ## Terminal pre-open failure on the async path. The dial took one
@@ -285,7 +285,7 @@ proc failDial(d: TcpDial; msg: string) =
     evT["message"] = hvString(msg)
     let ev = fromHostValue(p.rt, hvObject(evT))
     discard pushRoot(p.rt, ev)
-    fireTcpCb(p, d.onError, @[ev])
+    fireTcpCb(p, d.onError, [ev])
     discard popRoot(p.rt)
   elif isEmpty(d.promise) and not p.hasTimerThrown and
       not p.hasAsyncThrown:
@@ -321,7 +321,7 @@ proc tlsPollFired(key: pointer) =
     if e.serverKey == nil:
       fireTcpCb(e.process, e.onOpen, @[])
     else:
-      fireTcpCb(e.process, e.onOpen, @[e.handle])
+      fireTcpCb(e.process, e.onOpen, [e.handle])
     return
   let ms = int(inMilliseconds(getMonoTime() - e.since))
   if e.conn.state == Closed or ms >= TlsHandshakeTimeoutMs:
@@ -345,9 +345,9 @@ proc tlsPollFired(key: pointer) =
       let ev = fromHostValue(p.rt, hvObject(evT))
       discard pushRoot(p.rt, ev)
       if sk == nil:
-        fireTcpCb(p, oe, @[ev])
+        fireTcpCb(p, oe, [ev])
       else:
-        fireTcpCb(p, oe, @[h, ev])
+        fireTcpCb(p, oe, [h, ev])
       discard popRoot(p.rt)
     cleanupConn(key)
     try:
@@ -514,7 +514,7 @@ bridge.init proc(module: bridge.Module) =
                     hvString("tls handshake failed: " & e.msg)
                   let ev = fromHostValue(p.rt, hvObject(evT))
                   discard pushRoot(p.rt, ev)
-                  fireTcpCb(p, se.onError, @[ev])
+                  fireTcpCb(p, se.onError, [ev])
                   discard popRoot(p.rt)
                 return
             var address = ""
@@ -537,7 +537,7 @@ bridge.init proc(module: bridge.Module) =
               # the connection (fires onOpen) or drops it on failure.
               armTlsPoll(cast[pointer](conn))
             else:
-              fireTcpCb(p, se.onOpen, @[handle]),
+              fireTcpCb(p, se.onOpen, [handle]),
         onClose = tcpOnClose)
       let tserver = tcell
       let skey = cast[pointer](tserver)

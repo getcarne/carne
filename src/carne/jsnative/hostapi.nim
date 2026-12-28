@@ -361,48 +361,17 @@ proc isArrayValue*(v: Value): bool {.inline.} =
 proc isObjectValue*(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellObject
 
-proc decodeStringBytes*(v: Value): string =
-  ## Flat UTF-8 decode of a string cell (surrogates become U+FFFD).
-  ## Pre-sized once; ASCII units copy as single bytes.
-  if not isStringValue(v):
-    return ""
-  let len = stringLength(v)
-  result = newStringOfCap(len)
-  var i = 0
-  while i < len:
-    let u = stringUnitAt(v, i)
-    if u >= 0xD800 and u <= 0xDBFF and i + 1 < len:
-      let lo = stringUnitAt(v, i + 1)
-      if lo >= 0xDC00 and lo <= 0xDFFF:
-        result.add(toUTF8(Rune(0x10000 + ((u - 0xD800) shl 10) +
-          (lo - 0xDC00))))
-        i += 2
-        continue
-    if u >= 0 and u < 128:
-      result.add(char(u))
-    elif u < 0 or (u >= 0xD800 and u <= 0xDFFF):
-      result.add(toUTF8(Rune(0xFFFD)))
-    else:
-      result.add(toUTF8(Rune(u)))
-    inc i
+proc decodeStringBytes*(rt: Runtime, v: Value): string {.inline.} =
+  ## Flat UTF-8 decode of a string cell in one backend pass
+  ## (surrogates become U+FFFD; ropes flattened backend-side).
+  if isStringValue(v):
+    stringCopyUtf8(rt, v)
+  else:
+    ""
 
 proc asString*(rt: Runtime, v: Value): string =
-  ## Flat UTF-8 text of a string value. ASCII fast path: one
-  ## exact-size allocation and a byte copy when every code unit is
-  ## ASCII; full decode otherwise (identical semantics).
-  if not isStringValue(v):
-    return ""
-  let flat = flattenString(rt, v)
-  let n = stringLength(flat)
-  result = newString(n)
-  if n == 0:
-    return
-  let dst = cast[ptr UncheckedArray[char]](addr result[0])
-  for i in 0 ..< n:
-    let u = stringUnitAt(flat, i)
-    if u < 0 or u >= 128:
-      return decodeStringBytes(flat)
-    dst[i] = char(u)
+  ## Flat UTF-8 text of a string value (one backend copy pass).
+  decodeStringBytes(rt, v)
 
 proc latinStringCopy*(rt: Runtime, v: Value): string =
   ## ASCII fast path for `asString` (now the only path; kept name).
@@ -524,10 +493,8 @@ proc toHostValue*(rt: Runtime, v: Value,
     let n = shapeKeyCount(rt, shapeId)
     for i in 0 ..< n:
       let key = shapeKeyAt(rt, shapeId, i)
-      var name = newString(keyLength(rt, key))
-      for j in 0 ..< name.len:
-        name[j] = keyByteAt(rt, key, j)
-      obj[name] = toHostValue(rt, objectGet(v, i), depth + 1)
+      obj[keyCopyBytes(rt, key)] = toHostValue(rt, objectGet(v, i),
+        depth + 1)
     return hvObject(obj)
   HostValue(kind: hvOther)
 
@@ -801,7 +768,29 @@ proc jsToNumberValue*(v: Value): float64 =
   if isUndefined(v) or isEmpty(v):
     return 0.0 / 0.0
   if isCell(v) and kindOfCell(v) == cellString:
-    let s = decodeStringBytes(v).strip()
+    # No runtime handle here (callers pass only the value): decode
+    # with a local per-unit loop instead of the bulk backend copy.
+    var raw = newStringOfCap(stringLength(v))
+    block:
+      var i = 0
+      let n = stringLength(v)
+      while i < n:
+        let u = stringUnitAt(v, i)
+        if u >= 0xD800 and u <= 0xDBFF and i + 1 < n:
+          let lo = stringUnitAt(v, i + 1)
+          if lo >= 0xDC00 and lo <= 0xDFFF:
+            raw.add(toUTF8(Rune(0x10000 + ((u - 0xD800) shl 10) +
+              (lo - 0xDC00))))
+            i += 2
+            continue
+        if u >= 0 and u < 128:
+          raw.add(char(u))
+        elif u < 0 or (u >= 0xD800 and u <= 0xDFFF):
+          raw.add(toUTF8(Rune(0xFFFD)))
+        else:
+          raw.add(toUTF8(Rune(u)))
+        inc i
+    let s = raw.strip()
     if s.len == 0:
       return 0.0
     if s == "Infinity" or s == "+Infinity":
@@ -1798,7 +1787,7 @@ proc rootAsyncValue*(p: ProcessState, rt: Runtime, v: Value) =
   ensureTimerRoot(p, rt)
   arrayPush(p.timerRoot, v)
 
-proc fireJsCallback*(p: ProcessState, fn: Value, args: seq[Value],
+proc fireJsCallback*(p: ProcessState, fn: Value, args: openArray[Value],
     thisValue: Value = emptyValue()) =
   ## Fires one async JS callback out-of-VM (powpow callbacks, watcher
   ## events). Throws are recorded (first wins) without stopping

@@ -59,7 +59,7 @@ proc isStringCellValue(v: Value): bool {.inline.} =
 
 proc stringBytes(rt: Runtime, v: Value): string =
   if isStringCellValue(v):
-    return decodeStringBytes(flattenString(rt, v))
+    return decodeStringBytes(rt, v)
   ""
 
 proc makeErrorNamed(loader: NativeLoader, rt: Runtime, name,

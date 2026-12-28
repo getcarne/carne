@@ -17,6 +17,7 @@ import pkg/openparser/json as ojson
 
 import ./vancode_wires
 import vancode/abi/value
+import vancode/abi/types
 import vancode/abi/instr
 import vancode/frontend/codegen
 import vancode/ffi/client
@@ -36,7 +37,7 @@ proc stringBytes(rt: Runtime, v: Value): string =
   ## host UTF-8 string, flattening ropes first. Lone surrogates decode
   ## to U+FFFD.
   if isCell(v) and kindOfCell(v) == cellString:
-    return decodeStringBytes(flattenString(rt, v))
+    return decodeStringBytes(rt, v)
   ""
 
 proc fastStrCharCodeAt(rt: Runtime, args: ptr UncheckedArray[Value],
@@ -149,6 +150,37 @@ proc arrAccessorSetInvoke(runtime: Runtime, p: ProcessState, base: Value,
   if isRunOk(status):
     return (true, 1)
   (true, 0)
+
+var internKeysRt {.threadvar.}: pointer
+var internKeyThis, internKeyEmpty, internKeyName, internKeyMessage
+  {.threadvar.}: KeyId
+  ## Per-runtime cache of the hot interned keys below (re-interning
+  ## hashes the name on every hook call otherwise). Keyed by the
+  ## runtime pointer; a new runtime re-interns once.
+
+proc internKeysFor(rt: Runtime) {.inline.} =
+  if internKeysRt != cast[pointer](rt):
+    internKeyThis = internKeyZ(rt, "this".cstring)
+    internKeyEmpty = internKeyZ(rt, "".cstring)
+    internKeyName = internKeyZ(rt, "name".cstring)
+    internKeyMessage = internKeyZ(rt, "message".cstring)
+    internKeysRt = cast[pointer](rt)
+
+proc thisKey(rt: Runtime): KeyId {.inline.} =
+  internKeysFor(rt)
+  internKeyThis
+
+proc emptyKey(rt: Runtime): KeyId {.inline.} =
+  internKeysFor(rt)
+  internKeyEmpty
+
+proc nameKey(rt: Runtime): KeyId {.inline.} =
+  internKeysFor(rt)
+  internKeyName
+
+proc messageKey(rt: Runtime): KeyId {.inline.} =
+  internKeysFor(rt)
+  internKeyMessage
 
 proc jsResolveHostCall(hookCtx: pointer, rt: Runtime, callee: Value,
     argc: int32): HostFastProc {.cdecl.} =
@@ -425,7 +457,7 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
     var present = false
     if isObjectValue(base):
       let key = if keyName.len == 0:
-        internKeyZ(rt, "".cstring)
+        emptyKey(rt)
       else:
         internKey(rt, cast[ptr UncheckedArray[char]](addr keyName[0]),
           keyName.len)
@@ -524,8 +556,7 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     # Registered kinds never reach the hook (tiers implement
     # them inline); this is the unregistered fallback,
     # resolved by comparing the identifier key.
-    if uint32(instr.key) == uint32(internKeyZ(runtime,
-        "this".cstring)):
+    if uint32(instr.key) == uint32(thisKey(runtime)):
       outValue[] = contextThis(execCtxPtr)
       return 1
     return 0
@@ -654,7 +685,7 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     if isObjectValue(base):
       let keyName = jsDisplayString(runtime, index)
       let key = if keyName.len == 0:
-        internKeyZ(runtime, "".cstring)
+        emptyKey(runtime)
       else:
         internKey(runtime, cast[ptr UncheckedArray[char]](addr keyName[0]),
           keyName.len)
@@ -984,7 +1015,7 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     if isObjectValue(base):
       let keyName = jsDisplayString(runtime, index)
       let key = if keyName.len == 0:
-        internKeyZ(runtime, "".cstring)
+        emptyKey(runtime)
       else:
         internKey(runtime, cast[ptr UncheckedArray[char]](addr keyName[0]),
           keyName.len)
@@ -1190,8 +1221,8 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
 
 proc jsFormatThrown(rt: Runtime, v: Value): string =
   if isCell(v) and kindOfCell(v) == cellObject:
-    let nameKey = internKeyZ(rt, "name".cstring)
-    let msgKey = internKeyZ(rt, "message".cstring)
+    let nameKey = nameKey(rt)
+    let msgKey = messageKey(rt)
     let n = objectLookup(rt, v, nameKey)
     let m = objectLookup(rt, v, msgKey)
     if m.found:

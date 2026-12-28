@@ -110,7 +110,7 @@ proc udpDispatched(p: ProcessState, id: int; sender: Sockaddr_storage;
   discard pushRoot(rt, msg)
   let rinfo = fromHostValue(rt, hvObject(rinfoT))
   discard pushRoot(rt, rinfo)
-  fireJsCallback(p, e.onMessage, @[msg, rinfo])
+  fireJsCallback(p, e.onMessage, [msg, rinfo])
   discard popRoot(rt)
   discard popRoot(rt)
 
