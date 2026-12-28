@@ -3425,6 +3425,7 @@ proc implsysStrFromCodePoint*(ctx: Runtime, exception: ptr Value, codes: Value):
       cast[ptr UncheckedArray[uint16]](addr units[0]), units.len)
 
 bridge.init proc(module: bridge.Module) =
+  module.noWrapperLines()
   exportObject:
 
     module.registerFn sysMathFloor(x: float):
@@ -3629,12 +3630,12 @@ bridge.init proc(module: bridge.Module) =
   module.addWrapperLine("""
 const __sysGlobalThisObj = {};
 const __sysMathObj = {
-  floor: function(x) { return __native_sysMathFloor(x); },
-  ceil: function(x) { return __native_sysMathCeil(x); },
-  round: function(x) { return __native_sysMathRound(x); },
-  trunc: function(x) { return __native_sysMathTrunc(x); },
-  abs: function(x) { return __native_sysMathAbs(x); },
-  sqrt: function(x) { return __native_sysMathSqrt(x); },
+  floor: undefined,
+  ceil: undefined,
+  round: undefined,
+  trunc: undefined,
+  abs: undefined,
+  sqrt: undefined,
   cbrt: function(x) { return __native_sysMathCbrt(x); },
   exp: function(x) { return __native_sysMathExp(x); },
   log: function(x) { return __native_sysMathLog(x); },
@@ -3659,45 +3660,36 @@ const __sysMathObj = {
   SQRT2: 1.4142135623730951
 };
 const __sysJSONObj = {
-  parse: function(s) { return __native_sysJsonParse(s); },
-  stringify: function(v) { return __native_sysJsonStringify(v); }
+  parse: undefined,
+  stringify: undefined
 };
 const __sysObjectProtoObj = {
   hasOwnProperty: function(k) { return __native_sysObjHasOwn(this, k); }
 };
 const __sysObjectObj = {
-  keys: function(o) { return __native_sysObjKeys(o); },
-  values: function(o) { return __native_sysObjValues(o); },
-  entries: function(o) { return __native_sysObjEntries(o); },
-  assign: function(t, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysObjAssign(t, arguments); },
-  hasOwn: function(o, k) { return __native_sysObjHasOwn(o, k); },
-  is: function(a, b) { return __native_sysObjIs(a, b); },
+  keys: undefined,
+  values: undefined,
+  entries: undefined,
+  assign: undefined,
+  hasOwn: undefined,
+  is: undefined,
   prototype: __sysObjectProtoObj,
-  fromEntries: function(a) { return __native_sysObjFromEntries(a); },
-  defineProperty: function(o, k, d) { return __native_sysObjDefineProperty(o, k, d); },
-  getOwnPropertyDescriptor: function(o, k) { return __native_sysObjGetOwnPropertyDescriptor(o, k); },
-  create: function(o, p) { return __native_sysObjCreate(o, p); },
-  freeze: function(o) { return __native_sysObjFreeze(o); },
-  seal: function(o) { return __native_sysObjSeal(o); },
-  preventExtensions: function(o) { return __native_sysObjPreventExtensions(o); },
-  isFrozen: function(o) { return __native_sysObjIsFrozen(o); },
-  isSealed: function(o) { return __native_sysObjIsSealed(o); },
-  isExtensible: function(o) { return __native_sysObjIsExtensible(o); }
+  fromEntries: undefined,
+  defineProperty: undefined,
+  getOwnPropertyDescriptor: undefined,
+  create: undefined,
+  freeze: undefined,
+  seal: undefined,
+  preventExtensions: undefined,
+  isFrozen: undefined,
+  isSealed: undefined,
+  isExtensible: undefined,
 };
 const __sysArrayObj = function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_newArray(arguments); };
-__sysArrayObj.isArray = function(v) { return __native_sysArrayIsArray(v); };
-__sysArrayObj.from = function(x) { return __native_sysArrayFrom(x); };
-const __sysStringObj = {
-  fromCharCode: function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysStrFromCharCode(arguments); },
-  fromCodePoint: function(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) { return __native_sysStrFromCodePoint(arguments); }
-};
+const __sysStringObj = {};
 const __sysNumberObj = {
   parseInt: function(s, r) { return __sysParseInt(s, r); },
-  parseFloat: function(s) { return __sysParseFloat(s); },
-  isInteger: function(v) { return __native_sysNumIsInteger(v); },
-  isSafeInteger: function(v) { return __native_sysNumIsSafeInteger(v); },
-  isFinite: function(v) { return __native_sysNumIsFinite(v); },
-  isNaN: function(v) { return __native_sysNumIsNaN(v); }
+  parseFloat: function(s) { return __sysParseFloat(s); }
 };
 const __sysBooleanObj = {};
 const __sysConsoleObj = {
@@ -3771,19 +3763,6 @@ exports.Boolean = __sysBooleanObj;
 exports.Console = __sysConsoleObj;
 exports.Process = __sysProcessObj;
 """)
-  for internal in ["sysMathFloor", "sysMathCeil", "sysMathRound",
-      "sysMathTrunc", "sysMathAbs", "sysMathSqrt", "sysMathCbrt",
-      "sysMathExp", "sysMathLog", "sysMathLog10", "sysMathLog2",
-      "sysMathSin", "sysMathCos", "sysMathTan", "sysMathPow",
-      "sysMathAtan2", "sysMathRandom", "sysMathMax", "sysMathMin",
-      "sysJsonParse", "sysJsonStringify", "sysObjKeys",
-      "sysObjValues", "sysObjEntries", "sysObjAssign", "sysObjHasOwn",
-      "sysObjFromEntries", "sysObjDefineProperty",
-      "sysObjGetOwnPropertyDescriptor", "sysObjCreate",
-      "sysObjFreeze", "sysObjSeal", "sysObjPreventExtensions",
-      "sysObjIsFrozen", "sysObjIsSealed", "sysObjIsExtensible",
-      "sysArrayIsArray", "sysArrayFrom", "sysObjIs", "sysStrFromCharCode", "sysStrFromCodePoint", "sysNumIsInteger", "sysNumIsSafeInteger", "sysNumIsFinite", "sysNumIsNaN", "sysMathAtan"]:
-    module.addWrapperLine("delete exports." & internal & ";\n")
 
 # --- Per-module globals (accessors + conversions) ---------------------
 # Declared on every user module by the loader (declareSystemGlobals).

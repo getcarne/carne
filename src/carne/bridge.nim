@@ -148,6 +148,13 @@ proc addWrapperLine*(module: Module, line: string) =
   if module.source != nil:
     module.source[].add(line)
 
+proc noWrapperLines*(module: Module) =
+  ## Marker for the `init` macro (compile-time only): registerFn
+  ## members after this statement in the init body register their
+  ## host procs without emitting JS wrapper lines into the
+  ## generated source. No runtime effect.
+  discard module
+
 template exportObject*(body: untyped): untyped =
   ## Marker for member declarations inside `init`. Only `init`
   ## understands it; direct expansion is a compile error.
@@ -900,7 +907,7 @@ proc buildHostAdapter*(fname: string; fnBody: NimNode;
   result.add(body)
 
 proc buildRegistration(moduleSym, wrapperSym: NimNode, fname: string,
-    params: seq[ParamSpec]): seq[NimNode] =
+    params: seq[ParamSpec], emitWrapper: bool = true): seq[NimNode] =
   ## `addNativeProc` registration + the generated wrapper line for
   ## one member (no dummy receiver parameter).
   var defs = newNimNode(nnkBracket)
@@ -940,7 +947,8 @@ proc buildRegistration(moduleSym, wrapperSym: NimNode, fname: string,
     "if (typeof __arityExtra !== \"undefined\") throw new TypeError(\"" & fname &
     ": expected " & expected & " argument(s), got more than " & $maxArity &
     "\"); return __native_" & fname & "(" & joined & "); };\n"
-  result.add(newCall("add", copy(wrapperSym), newStrLitNode(line)))
+  if emitWrapper:
+    result.add(newCall("add", copy(wrapperSym), newStrLitNode(line)))
 
 proc buildClassRegistration(moduleSym, wrapperSym: NimNode, fname: string,
     params: seq[ParamSpec]): seq[NimNode] =
@@ -1025,7 +1033,11 @@ macro init*(def: untyped): untyped =
   let wrapperSym = genSym(nskVar, "wrapperSource")
   let ctxId = newIdentNode("ctx")
   let outStmts = newStmtList()
+  var emitWrappers = true
   for stmt in body:
+    if dotCallTarget(stmt, mname, "noWrapperLines"):
+      emitWrappers = false
+      continue
     if stmt.kind in {nnkCommand, nnkCall} and stmt.len > 0 and
         stmt[0].kind == nnkIdent and stmt[0].strVal == "exportObject":
       if stmt.len != 2 or stmt[1].kind != nnkStmtList:
@@ -1043,7 +1055,7 @@ macro init*(def: untyped): untyped =
           outStmts.add(buildHostAdapter(parsed.fname, member[2],
             parsed.params))
           for s in buildRegistration(moduleSym, wrapperSym,
-              parsed.fname, parsed.params):
+              parsed.fname, parsed.params, emitWrappers):
             outStmts.add(s)
         elif dotCallTarget(member, mname, "property"):
           if member.len != 2 or member[1].kind != nnkExprEqExpr:
