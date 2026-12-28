@@ -14,31 +14,29 @@
 
 > [!NOTE]
 > Carne is still experimental: it runs on macOS and Linux
-> (Linux needs `libjavascriptcoregtk-4.1-dev` installed), the `std/*` API
+> on its built-in pure-Nim engine (no system engine dependency), the `std/*` API
 > may change between 0.x releases. Entry scripts support
 > top-level `await`; package `require()` remains synchronous. Not recommended
 > for production yet, but the full test suite passes on both platforms
 > and every example below is covered by it.
 
 ## About
-A JavaScript runtime based on JavaScriptCore and Nim! No drama, no overhype. With a rich
+A JavaScript runtime written in Nim! No drama, no overhype. With a rich
 standard library, so you don't need npm anymore! Still, it ships with an efficient package manager that
 abolishes `node_modules` and keeps dependencies in one shared global store instead.
 
 Carne is not a drop-in replacement for Node.js, Bun or Deno, instead it is a runtime with an opinion: most scripts
 should not need a dependency at all. It trades the npm ocean for a standard library that covers
-everyday work out of the box, starts in ~8 ms on the back of JavaScriptCore, and stays ~6k lines of Nim,
+everyday work out of the box, starts in ~12.5 ms (cold empty script), and stays
 small enough to read in an afternoon. If you want the Node ecosystem, keep Node. If you want a
 script that just runs, take Carne.
 
-Carne also ships a built-in pure-Nim JavaScript engine (VanCode bytecode
-plus a dynasm JIT, experimental, sync subset) that runs without any system
-dependency: `carne run --native script.js`. JavaScriptCore remains the
-default engine.
+Carne's only engine is its built-in pure-Nim JavaScript engine (VanCode
+bytecode plus a dynasm JIT) linked into the binary: no JavaScriptCore or
+other system engine dependency.
 
 ## 😍 Key Features
-- JavaScript runtime powered by JavaScriptCore
-- Built-in pure-Nim JavaScript engine (experimental, sync subset) via `carne run --native`
+- JavaScript runtime on a built-in pure-Nim engine (VanCode bytecode + dynasm JIT), statically linked
 - Powerful Standard Library fully written in Nim lang
 - Cryptographic library via [pkg/nimcypher](https://github.com/nimbase/nimcypher)
 - HTTP/1.1, H/2, UDP, TCP and WebSockets library via [pkg/powpow](https://github.com/openpeeps/powpow)
@@ -243,14 +241,18 @@ Modules built with `init` can export constructors alongside functions and
 properties. The constructor body returns the instance object:
 
 ```nim
-import javascriptcore
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import carne/bridge
 
 init proc(module: Module) =
   exportObject:
     module.exportClass Point(x: int):
-      let point = newObject(ctx)
-      setProp(ctx, point, "x", toJS(ctx, x), exception)
+      let point = newObjectValue(ctx)
+      setProp(ctx, point, "x", toJS(ctx, x))
       point
 ```
 
@@ -325,7 +327,7 @@ so connections assigned to that worker wait while the other workers keep serving
 gates main-only setup, `close(port)` stops every worker, and teardown joins them.
 
 ## Roadmap
-- [x] JSC runtime: console/process/require/timers CLI
+- [x] Runtime CLI: console/process/require/timers
 - [x] Package management (`carne pkg`, manifests)
 - [x] Format std libs (yaml, toml, ical, env, plist, bson, csv, xml, vcard, feed)
 - [x] `std/sql`, `std/crypto`, `std/path`, `std/colors`
@@ -344,7 +346,7 @@ gates main-only setup, `close(port)` stops every worker, and teardown joins them
 - [x] `exportClass` in the module DSL (checked constructor arguments; constructor bodies return JS objects)
 - [x] Public package registry ([getcarne/carnepkgs](https://github.com/getcarne/carnepkgs))
 - [x] `carne pkg publish` (fork + PR flow, `.tokens` auth)
-- [x] Beyond macOS (Linux via JavaScriptCoreGTK 4.1)
+- [x] Beyond macOS (Linux on the pure-Nim engine)
 - [x] `carne gen bundle` (squeezy-backed JS/CSS bundler, minify + mangle, source maps)
 
 
