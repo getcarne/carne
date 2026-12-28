@@ -57,26 +57,6 @@ type
 proc isStringCellValue(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellString
 
-proc decodeStringBytes(v: Value): string =
-  result = ""
-  if isStringCellValue(v):
-    var i = 0
-    let len = stringLength(v)
-    while i < len:
-      let u = stringUnitAt(v, i)
-      if u >= 0xD800 and u <= 0xDBFF and i + 1 < len:
-        let lo = stringUnitAt(v, i + 1)
-        if lo >= 0xDC00 and lo <= 0xDFFF:
-          result &= toUTF8(Rune(0x10000 + ((u - 0xD800) shl 10) +
-            (lo - 0xDC00)))
-          i += 2
-          continue
-      if u >= 0xD800 and u <= 0xDFFF:
-        result &= toUTF8(Rune(0xFFFD))
-      else:
-        result &= toUTF8(Rune(u))
-      inc i
-
 proc stringBytes(rt: Runtime, v: Value): string =
   if isStringCellValue(v):
     return decodeStringBytes(flattenString(rt, v))

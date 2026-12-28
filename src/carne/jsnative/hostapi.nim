@@ -361,35 +361,35 @@ proc isArrayValue*(v: Value): bool {.inline.} =
 proc isObjectValue*(v: Value): bool {.inline.} =
   isCell(v) and kindOfCell(v) == cellObject
 
-proc decodeStringBytes(v: Value): string =
-  result = ""
-  if isStringValue(v):
-    var i = 0
-    let len = stringLength(v)
-    while i < len:
-      let u = stringUnitAt(v, i)
-      if u >= 0xD800 and u <= 0xDBFF and i + 1 < len:
-        let lo = stringUnitAt(v, i + 1)
-        if lo >= 0xDC00 and lo <= 0xDFFF:
-          result &= toUTF8(Rune(0x10000 + ((u - 0xD800) shl 10) +
-            (lo - 0xDC00)))
-          i += 2
-          continue
-      if u >= 0xD800 and u <= 0xDFFF:
-        result &= toUTF8(Rune(0xFFFD))
-      else:
-        result &= toUTF8(Rune(u))
-      inc i
+proc decodeStringBytes*(v: Value): string =
+  ## Flat UTF-8 decode of a string cell (surrogates become U+FFFD).
+  ## Pre-sized once; ASCII units copy as single bytes.
+  if not isStringValue(v):
+    return ""
+  let len = stringLength(v)
+  result = newStringOfCap(len)
+  var i = 0
+  while i < len:
+    let u = stringUnitAt(v, i)
+    if u >= 0xD800 and u <= 0xDBFF and i + 1 < len:
+      let lo = stringUnitAt(v, i + 1)
+      if lo >= 0xDC00 and lo <= 0xDFFF:
+        result.add(toUTF8(Rune(0x10000 + ((u - 0xD800) shl 10) +
+          (lo - 0xDC00))))
+        i += 2
+        continue
+    if u >= 0 and u < 128:
+      result.add(char(u))
+    elif u < 0 or (u >= 0xD800 and u <= 0xDFFF):
+      result.add(toUTF8(Rune(0xFFFD)))
+    else:
+      result.add(toUTF8(Rune(u)))
+    inc i
 
 proc asString*(rt: Runtime, v: Value): string =
-  if isStringValue(v):
-    decodeStringBytes(flattenString(rt, v))
-  else:
-    ""
-
-proc latinStringCopy*(rt: Runtime, v: Value): string =
-  ## ASCII fast path for `asString`: exact-size byte copy when every
-  ## code unit is ASCII, full decode otherwise (identical semantics).
+  ## Flat UTF-8 text of a string value. ASCII fast path: one
+  ## exact-size allocation and a byte copy when every code unit is
+  ## ASCII; full decode otherwise (identical semantics).
   if not isStringValue(v):
     return ""
   let flat = flattenString(rt, v)
@@ -401,8 +401,12 @@ proc latinStringCopy*(rt: Runtime, v: Value): string =
   for i in 0 ..< n:
     let u = stringUnitAt(flat, i)
     if u < 0 or u >= 128:
-      return asString(rt, v)
+      return decodeStringBytes(flat)
     dst[i] = char(u)
+
+proc latinStringCopy*(rt: Runtime, v: Value): string =
+  ## ASCII fast path for `asString` (now the only path; kept name).
+  asString(rt, v)
 
 proc latinStringValue*(rt: Runtime, s: string): Value =
   ## ASCII fast path for `hostStringValue`: direct byte-string cell
@@ -449,17 +453,22 @@ type
 const maxHostValueDepth* = 64
 const maxHostValueArrayLen* = 100_000
 
-proc hvUndefined*(): HostValue = HostValue(kind: hvUndefined)
-proc hvNull*(): HostValue = HostValue(kind: hvNull)
-proc hvBool*(b: bool): HostValue = HostValue(kind: hvBool, boolVal: b)
-proc hvInt*(i: int64): HostValue = HostValue(kind: hvInt, intVal: i)
-proc hvFloat*(f: float64): HostValue = HostValue(kind: hvFloat, floatVal: f)
-proc hvString*(s: string): HostValue = HostValue(kind: hvString, strVal: s)
-proc hvArray*(xs: seq[HostValue]): HostValue =
+proc hvUndefined*(): HostValue {.inline.} =
+  HostValue(kind: hvUndefined)
+proc hvNull*(): HostValue {.inline.} = HostValue(kind: hvNull)
+proc hvBool*(b: bool): HostValue {.inline.} =
+  HostValue(kind: hvBool, boolVal: b)
+proc hvInt*(i: int64): HostValue {.inline.} =
+  HostValue(kind: hvInt, intVal: i)
+proc hvFloat*(f: float64): HostValue {.inline.} =
+  HostValue(kind: hvFloat, floatVal: f)
+proc hvString*(s: string): HostValue {.inline.} =
+  HostValue(kind: hvString, strVal: s)
+proc hvArray*(xs: seq[HostValue]): HostValue {.inline.} =
   HostValue(kind: hvArray, arrVal: xs)
-proc hvObject*(xs: OrderedTable[string, HostValue]): HostValue =
+proc hvObject*(xs: OrderedTable[string, HostValue]): HostValue {.inline.} =
   HostValue(kind: hvObject, objVal: xs)
-proc hvBytes*(s: string): HostValue =
+proc hvBytes*(s: string): HostValue {.inline.} =
   HostValue(kind: hvBytes, strVal: s)
 
 proc hostTypeName*(v: HostValue): string =
@@ -568,7 +577,7 @@ proc fromHostValue*(rt: Runtime, hv: HostValue): Value =
     undefinedValue()
 
 proc argHostValue*(rt: Runtime, args: ptr UncheckedArray[Value],
-    argc: int32, idx: int): HostValue =
+    argc: int32, idx: int): HostValue {.inline.} =
   if idx >= int(argc) or args == nil:
     return hvUndefined()
   toHostValue(rt, args[idx])
@@ -580,31 +589,28 @@ proc registerNativeStd*(spec: string, factory: NativeStdFactory) =
   ## registry at startup.
   nativeFactories[spec] = factory
 
-proc findNativeStd*(spec: string): NativeStdFactory =
-  if spec in nativeFactories:
-    nativeFactories[spec]
-  else:
-    nil
+proc findNativeStd*(spec: string): NativeStdFactory {.inline.} =
+  nativeFactories.getOrDefault(spec)
 
-proc jsString*(rt: Runtime, s: string): Value =
+proc jsString*(rt: Runtime, s: string): Value {.inline.} =
   hostStringValue(rt, s)
 
-proc jsInt*(v: int32): Value =
+proc jsInt*(v: int32): Value {.inline.} =
   int32Value(v)
 
-proc jsNumber*(v: float64): Value =
+proc jsNumber*(v: float64): Value {.inline.} =
   doubleValue(v)
 
-proc jsBool*(v: bool): Value =
+proc jsBool*(v: bool): Value {.inline.} =
   boolValue(v)
 
-proc jsUndefined*(): Value =
+proc jsUndefined*(): Value {.inline.} =
   undefinedValue()
 
-proc jsNull*(): Value =
+proc jsNull*(): Value {.inline.} =
   nullValue()
 
-proc toNumberValue*(v: Value): float64 =
+proc toNumberValue*(v: Value): float64 {.inline.} =
   if isInt32(v) or isDouble(v):
     asNumber(v)
   elif isBool(v):
@@ -612,7 +618,7 @@ proc toNumberValue*(v: Value): float64 =
   else:
     0.0
 
-proc toIntValue*(v: Value): int =
+proc toIntValue*(v: Value): int {.inline.} =
   if isInt32(v):
     int(asInt32(v))
   elif isDouble(v):
@@ -621,7 +627,7 @@ proc toIntValue*(v: Value): int =
   else:
     0
 
-proc toBoolValue*(v: Value): bool =
+proc toBoolValue*(v: Value): bool {.inline.} =
   if isBool(v): asBool(v)
   elif isNullOrUndefined(v): false
   elif isNumber(v): toNumberValue(v) != 0.0 and toNumberValue(v) == toNumberValue(v)

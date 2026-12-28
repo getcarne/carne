@@ -5228,6 +5228,17 @@ proc strCharAtImpl(p: ProcessState, rt: Runtime,
     outValue[] = v
   return 1
 
+proc asciiSliceValue(rt: Runtime, s: string, a, b: int): Value =
+  ## ASCII range of `s` as a string cell without an intermediate
+  ## substring allocation; non-ASCII ranges take the full encode.
+  for i in a ..< b:
+    if s[i] >= '\x80':
+      return hostStringValue(rt, s[a ..< b])
+  if b <= a:
+    return hostStringValue(rt, "")
+  newStringValue(rt, cast[ptr UncheckedArray[char]](unsafeAddr s[a]),
+    b - a)
+
 proc strSubstringImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
@@ -5241,7 +5252,7 @@ proc strSubstringImpl(p: ProcessState, rt: Runtime,
   b = clamp(b, 0, s.len)
   if a > b:
     swap(a, b)
-  outValue[] = hostStringValue(rt, s[a ..< b])
+  outValue[] = asciiSliceValue(rt, s, a, b)
   return 1
 
 proc strSubstrImpl(p: ProcessState, rt: Runtime,
@@ -5257,7 +5268,7 @@ proc strSubstrImpl(p: ProcessState, rt: Runtime,
   var count = s.len - a
   if argc > 2 and not isUndefined(args[2]):
     count = max(0, toIntIndex(args[2]))
-  outValue[] = hostStringValue(rt, s[a ..< min(s.len, a + count)])
+  outValue[] = asciiSliceValue(rt, s, a, min(s.len, a + count))
   return 1
 
 # --- RegExp helpers (openparser/regex engine, JS adapter) -------------
@@ -5813,7 +5824,18 @@ proc strUpperImpl(p: ProcessState, rt: Runtime,
   discard p
   if argc < 1 or not isStringCellValue(args[0]):
     return 0
-  outValue[] = hostStringValue(rt, toUpper(asString(rt, args[0])))
+  var s = asString(rt, args[0])
+  var ascii = true
+  for i in 0 ..< s.len:
+    let c = s[i]
+    if c >= '\x80':
+      ascii = false
+      break
+    if c in 'a' .. 'z':
+      s[i] = char(ord(c) - 32)
+  if not ascii:
+    s = toUpper(asString(rt, args[0]))
+  outValue[] = hostStringValue(rt, s)
   return 1
 
 proc strLowerImpl(p: ProcessState, rt: Runtime,
@@ -5822,7 +5844,18 @@ proc strLowerImpl(p: ProcessState, rt: Runtime,
   discard p
   if argc < 1 or not isStringCellValue(args[0]):
     return 0
-  outValue[] = hostStringValue(rt, toLower(asString(rt, args[0])))
+  var s = asString(rt, args[0])
+  var ascii = true
+  for i in 0 ..< s.len:
+    let c = s[i]
+    if c >= '\x80':
+      ascii = false
+      break
+    if c in 'A' .. 'Z':
+      s[i] = char(ord(c) + 32)
+  if not ascii:
+    s = toLower(asString(rt, args[0]))
+  outValue[] = hostStringValue(rt, s)
   return 1
 
 proc strTrimImpl(p: ProcessState, rt: Runtime,
@@ -5845,7 +5878,9 @@ proc strStartsWithImpl(p: ProcessState, rt: Runtime,
   var pos = if argc > 2 and not isEmpty(args[2]) and
       not isNullOrUndefined(args[2]): toIntIndex(args[2]) else: 0
   pos = clamp(pos, 0, s.len)
-  outValue[] = boolValue(pos + w.len <= s.len and s[pos ..< pos + w.len] == w)
+  outValue[] = boolValue(pos + w.len <= s.len and
+    (w.len == 0 or cmpMem(unsafeAddr s[pos], unsafeAddr w[0],
+      w.len) == 0))
   return 1
 
 proc strEndsWithImpl(p: ProcessState, rt: Runtime,
@@ -5859,7 +5894,9 @@ proc strEndsWithImpl(p: ProcessState, rt: Runtime,
   var endPos = s.len
   if argc > 2 and not isEmpty(args[2]) and not isNullOrUndefined(args[2]):
     endPos = clamp(toIntIndex(args[2]), 0, s.len)
-  outValue[] = boolValue(w.len <= endPos and s[endPos - w.len ..< endPos] == w)
+  outValue[] = boolValue(w.len <= endPos and
+    (w.len == 0 or cmpMem(unsafeAddr s[endPos - w.len], unsafeAddr w[0],
+      w.len) == 0))
   return 1
 
 proc strRepeatImpl(p: ProcessState, rt: Runtime,
@@ -5871,9 +5908,13 @@ proc strRepeatImpl(p: ProcessState, rt: Runtime,
   let count = toIntIndex(args[1])
   if count < 0:
     return 0
-  var s = ""
+  let one = asString(rt, args[0])
+  var s = if count > 0 and one.len * count <= 64 * 1024 * 1024:
+    newStringOfCap(one.len * count)
+  else:
+    ""
   for i in 0 ..< count:
-    s.add(asString(rt, args[0]))
+    s.add(one)
   outValue[] = hostStringValue(rt, s)
   return 1
 
@@ -6347,21 +6388,26 @@ proc findUnits(hayFlat, needleFlat: Value, start: int,
   let needleLen = stringLength(needleFlat)
   if needleLen == 0:
     return clamp(start, 0, hayLen)
-  proc matches(pos: int): bool =
-    for k in 0 ..< needleLen:
-      if stringUnitAt(hayFlat, pos + k) != stringUnitAt(needleFlat, k):
-        return false
-    true
   if backwards:
     var i = min(start, hayLen - needleLen)
     while i >= 0:
-      if matches(i):
+      var ok = true
+      for k in 0 ..< needleLen:
+        if stringUnitAt(hayFlat, i + k) != stringUnitAt(needleFlat, k):
+          ok = false
+          break
+      if ok:
         return i
       dec i
   else:
     var i = max(0, start)
     while i + needleLen <= hayLen:
-      if matches(i):
+      var ok = true
+      for k in 0 ..< needleLen:
+        if stringUnitAt(hayFlat, i + k) != stringUnitAt(needleFlat, k):
+          ok = false
+          break
+      if ok:
         return i
       inc i
   -1
@@ -6393,10 +6439,29 @@ proc jsIndexOfImpl(p: ProcessState, rt: Runtime,
     outValue[] = int32Value(int32(found))
     return 1
   if isStringCellValue(v):
-    let hayFlat = flattenString(rt, v)
-    let needleFlat = flattenString(rt, jsToStringValue(rt, args[1]))
     var start = if argc > 2 and not (isEmpty(args[2]) or isNullOrUndefined(args[2])):
       toIntIndex(args[2]) else: 0
+    # ASCII fast path: byte index == code-unit index, one decode
+    # each and an in-process substring scan (no per-unit FFI).
+    let hay = asString(rt, v)
+    let needle = asString(rt, jsToStringValue(rt, args[1]))
+    var ascii = true
+    for c in hay:
+      if c >= '\x80':
+        ascii = false
+        break
+    if ascii:
+      for c in needle:
+        if c >= '\x80':
+          ascii = false
+          break
+    if ascii:
+      start = clamp(start, 0, hay.len)
+      outValue[] = int32Value(int32(
+        if needle.len == 0: start else: strutils.find(hay, needle, start)))
+      return 1
+    let hayFlat = flattenString(rt, v)
+    let needleFlat = flattenString(rt, jsToStringValue(rt, args[1]))
     start = clamp(start, 0, stringLength(hayFlat))
     outValue[] = int32Value(int32(findUnits(hayFlat, needleFlat, start, false)))
     return 1
