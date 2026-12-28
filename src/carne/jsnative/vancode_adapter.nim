@@ -20,6 +20,12 @@ import vancode/abi/value
 import vancode/abi/instr
 import vancode/frontend/codegen
 import vancode/ffi/client
+when defined(vancodeStaticLink):
+  # Release builds compile the backend in-process; this anchor
+  # import pulls vancode/backend/embed (the C ABI entry points
+  # the FFI client declares) into the program.
+  import vancode/backend/embed
+
 import ./hostapi
 import ./modules as jsModules
 import ./promises as jsPromises

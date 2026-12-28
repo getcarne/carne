@@ -9,3 +9,7 @@ switch("path", "../vendor/bigints")
 
 when defined(release):
   --passC:"-O3"
+  # Release builds link the vancode backend in-process instead of
+  # dlopen'ing dist/libvancode.dylib (see ffi/client.nim); debug
+  # builds keep the dynlib flavor for fast backend iteration.
+  --define:vancodeStaticLink
