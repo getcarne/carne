@@ -86,7 +86,13 @@ proc carneSrcDir*(): string =
   let envSrc =
     if env.len > 0 and dirExists(env): env
     else: ""
-  resolveCarneSrc(envSrc, nimbleCarneDir())
+  var root = nimbleCarneDir()
+  if root.len == 0:
+    # Clue develop checkout (the usual local install shape).
+    let dev = getHomeDir() / ".clue" / "develop" / "carne"
+    if fileExists(dev / "src" / "carne" / "api" / "addon.nim"):
+      root = dev
+  resolveCarneSrc(envSrc, root)
 
 proc checkoutSrcDir*(start: string): string =
   ## Nearest ancestor directory holding `src/carne/api/addon.nim`
@@ -297,6 +303,15 @@ proc closurePaths*(srcFile: string; home = getHomeDir()): seq[string] =
     let cs = carneSrcDir()
     if cs.len > 0 and cs notin result:
       result.add(cs)
+  # The vendored bigints the host build gets from src/carne.nims:
+  # hostapi imports it, and the registry copy lacks newer symbols
+  # (tryInitBigInt), so it must win over resolved package dirs.
+  let cs2 = if co.len > 0: co else: carneSrcDir()
+  var vendoredBigints = ""
+  if cs2.len > 0:
+    let vendored = parentDir(cs2) / "vendor" / "bigints"
+    if dirExists(vendored):
+      vendoredBigints = vendored
   # Nearest project manifest, else nothing further to resolve.
   let root = rootNimbleDir(srcFile)
   if root.len == 0:
@@ -322,6 +337,10 @@ proc closurePaths*(srcFile: string; home = getHomeDir()): seq[string] =
     if name in seen:
       continue
     seen.add(name)
+    if name == "bigints" and vendoredBigints.len > 0:
+      # Vendored copy (added above) provides this package; do not
+      # also resolve a registry copy that would shadow it.
+      continue
     var pkgNimble = ""
     for d in resolvePkgDirs(home, name):
       if d notin result:
@@ -336,6 +355,10 @@ proc closurePaths*(srcFile: string; home = getHomeDir()): seq[string] =
       for dep in nimbleRequires(pkgNimble):
         if dep notin seen:
           queue.add(dep)
+  # Last --path wins in Nim module resolution, so the vendored
+  # bigints goes after every resolved package directory.
+  if vendoredBigints.len > 0 and vendoredBigints notin result:
+    result.add(vendoredBigints)
 
 proc buildCommand*(inFile, outFile: string; release = false): int =
   ## `carne build` entry point. Returns the process exit code.
@@ -358,7 +381,15 @@ proc buildCommand*(inFile, outFile: string; release = false): int =
     displayError("cannot create output directory: " & e.msg)
     return 1
   let rel = if release: " -d:release" else: ""
-  var flags = " --app:lib --threads:on" & rel & " -d:carneAddon"
+  var sl = ""
+  when defined(vancodeStaticLink):
+    # Static host: bind the addon to the in-process backend
+    # (symbols exported by the host binary) instead of dlopen'ing
+    # a second backend instance from the baked dist path.
+    sl = " -d:vancodeStaticLink"
+    when defined(macosx):
+      sl.add(" --passL:-Wl,-undefined,dynamic_lookup")
+  var flags = " --app:lib --threads:on" & rel & sl & " -d:carneAddon"
   let paths = closurePaths(src)
   for p in paths:
     flags.add(" --path:" & quoteShell(p))
