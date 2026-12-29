@@ -156,3 +156,75 @@ test "vancode syntax: BigInt conversions and errors":
   check runJsVanCode("(42n).toString();").output == "42"
   check runJsVanCode("(42n).valueOf();").output == "42"
   check runJsVanCode("function t(f) { try { f(); return 'no'; } catch (e) { return e.name; } } [t(() => 1n + 1), t(() => 1n / 0n), t(() => +1n), t(() => JSON.stringify(1n)), t(() => BigInt(1.5)), t(() => new BigInt(1))].join(',');").output == "TypeError,RangeError,TypeError,TypeError,RangeError,TypeError"
+
+test "vancode syntax: call spread":
+  check runJsVanCode("function f(a, b, c) { return a + b + c; } const xs = [2, 3]; f(1, ...xs);").output == "6"
+  check runJsVanCode("function f(a, b, c) { return a + b + c; } f('a', ...'bc');").output == "abc"
+  check runJsVanCode("function f(a, b) { return a; } f(1, ...[2, 3], 4);").output == "1"
+  check runJsVanCode("Math.max(...[1, 9, 3]) === 9;").output == "true"
+  check runJsVanCode("function wrap(...args) { return Math.max(...args); } wrap(1, 7, 2) === 7;").output == "true"
+  check runJsVanCode("const o = {v: 10, add(x) { return this.v + x; }}; o.add(...[5]);").output == "15"
+  check runJsVanCode("const a = [1, 2]; a.push(...[3, 4]); a.join(',');").output == "1,2,3,4"
+  check runJsVanCode("const o = {m(x) { return x * 2; }}; o['m'](...[21]);").output == "42"
+  check runJsVanCode("const o = null; o?.m(...[1]) === undefined;").output == "true"
+  check runJsVanCode("let log = ''; function t(v) { log += v; return v; } function f(a, b) { return a; } f(t('a'), ...[t('b')]); log;").output == "ab"
+  check runJsVanCode("let log = ''; function getF() { log += 'f'; return function(x) { return x; }; } function t(v) { log += v; return v; } getF()(...[t('x')]); log;").output == "fx"
+  check runJsVanCode("function f(a, b) { return a + b; } function* g() { yield 1; yield 2; } f(...g());").output == "3"
+  check runJsVanCode("function f(a, b) { return a + b; } f(...new Set([4, 5]));").output == "9"
+  check runJsVanCode("String(...[42]);").output == "42"
+  check runJsVanCode("String(...[]);").output == ""
+  check runJsVanCode("try { throw new Error(...['boom']); } catch (e) { e[\"message\"]; }").output == "boom"
+
+test "vancode syntax: new and super spread":
+  check runJsVanCode("function C(x, y) { this.x = x; this.y = y; } const c = new C(...[1, 2]); c.x + c.y;").output == "3"
+  check runJsVanCode("class D { constructor(x, y) { this.s = x + y; } } new D(...[3, 4]).s;").output == "7"
+  check runJsVanCode("function C(x) { this.x = x; } const ns = {C: C}; new ns.C(...[9]).x;").output == "9"
+  check runJsVanCode("class B { constructor(a, b) { this.s = a + b; } } class D extends B { constructor(...a) { super(...a); } } new D(3, 4).s;").output == "7"
+  check runJsVanCode("class B { m(x, y) { return x + y; } } class D extends B { m(...a) { return super.m(...a); } } new D().m(1, 2);").output == "3"
+  check runJsVanCode("class B { constructor(a) { this.s = a; } } class D extends B { constructor(x) { super(...[x * 2]); } } new D(4).s;").output == "8"
+  # Isolation probes: rest params with fixed super calls, and spread
+  # super calls over literal arrays (no rest params involved).
+  check runJsVanCode("class B { constructor(a, b) { this.s = a + b; } } class D extends B { constructor(...a) { super(a[0], a[1]); } } new D(3, 4).s;").output == "7"
+  check runJsVanCode("class B { m(x, y) { return x + y; } } class D extends B { m(...a) { return super.m(a[0], a[1]); } } new D().m(1, 2);").output == "3"
+  check runJsVanCode("class B { constructor(a, b) { this.s = a + b; } } class D extends B { constructor(x) { super(...[x, x + 1]); } } new D(3).s;").output == "7"
+  check runJsVanCode("class B { m(x, y) { return x + y; } } class D extends B { m(x) { return super.m(...[x, x * 2]); } } new D().m(3);").output == "9"
+
+test "vancode syntax: private and static generator methods":
+  check runJsVanCode("class C { #*g() { yield 3; } go() { let s = ''; for (const v of this.#g()) { s += v; } return s; } } new C().go();").output == "3"
+  check runCodeEx("class C { async #*g() { yield 1; yield 2; } async go() { let s = ''; for await (const v of this.#g()) { s += v; } return s; } } await new C().go();").output == "12"
+  check runCodeEx("class C { static async *sg() { yield 4; } static async go() { let s = ''; for await (const v of C.sg()) { s += v; } return s; } } await C.go();").output == "4"
+  check runCodeEx("const o = { async *g() { yield 1; yield 2; } }; let s = ''; for await (const v of o.g()) { s += v; } s;").output == "12"
+
+test "vancode syntax: comma operator":
+  check runJsVanCode("function f() { return 1, 2; } f();").output == "2"
+  check runJsVanCode("let a = 0; a = 1, a = 2; a;").output == "2"
+  check runJsVanCode("let r = ''; if (0, 1) { r = 'yes'; } else { r = 'no'; } r;").output == "yes"
+  check runJsVanCode("let i = 0; let s = ''; while (i < 2, (i = i + 1) <= 2) { s += i; } s;").output == "12"
+
+test "vancode syntax: block and switch labels":
+  check runJsVanCode("let r = ''; L: { r += 'a'; break L; r += 'b'; } r += 'c'; r;").output == "ac"
+  check runJsVanCode("let s = ''; L: { for (let i = 0; i < 3; i++) { if (i === 1) { break L; } s += i; } s += 'x'; } s += 'y'; s;").output == "0y"
+  check runJsVanCode("let r = ''; L: switch (2) { case 1: r += 'a'; break; case 2: r += 'b'; break L; case 3: r += 'c'; break; } r += 'd'; r;").output == "bd"
+  check runJsVanCode("let s = ''; L: for (let i = 0; i < 3; i++) { switch (i) { case 1: break L; default: s += i; } s += '.'; } s;").output == "0."
+  check runJsVanCode("let s = ''; L: for (let i = 0; i < 3; i++) { switch (i) { case 1: continue L; default: s += i; } s += '.'; } s;").output == "0.2."
+
+test "vancode syntax: octal string escapes":
+  check runJsVanCode("\"\\101\\102\";").output == "AB"
+  check runJsVanCode("\"\\01\".charCodeAt(0);").output == "1"
+  check runJsVanCode("\"\\8\\9\";").output == "89"
+  check runJsVanCode("\"\\0\".length;").output == "1"
+
+test "vancode syntax: dynamic import":
+  check runCodeEx("const ns = await import(\"std/uuid\"); typeof ns.uuid1 + ':' + typeof ns.default;").output == "function:object"
+  check runCodeEx("const m = require(\"std/uuid\"); const ns = await import(\"std/uuid\"); ns.default === m;").output == "true"
+  check runCodeEx("let r = ''; try { await import(\"std/does-not-exist-xyz\"); r = 'no'; } catch (e) { r = e.name; } r;").output == "Error"
+  check runCodeEx("let r = ''; try { await import(42); r = 'no'; } catch (e) { r = e.name; } r;").output == "Error"
+  expect JsParseError:
+    discard runJsVanCode("import x from 'y';")
+  expect JsParseError:
+    discard runJsVanCode("const u = import.meta.url;")
+
+test "vancode syntax: class rest forwarding":
+  check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
+  check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
+  check runJsVanCode("class C { *g(...a) { yield a.length; yield a[1]; } } [...new C().g(10, 20, 30)].join(',');").output == "3,20"

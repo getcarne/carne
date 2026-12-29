@@ -685,6 +685,57 @@ proc requireHostProc(loader: NativeLoader, importerDir: string): HostProcImpl =
     let spec = stringBytes(loader.session.rt, args[0])
     loader.requireSpec(importerDir, spec, outValue)
 
+proc dynamicImportHostProc(loader: NativeLoader,
+    importerDir: string): HostProcImpl =
+  ## `import(spec)`: load through the sync CommonJS loader, wrap the
+  ## exports in a module namespace object (`default` plus named own
+  ## keys of object exports), and resolve a promise with it. Load
+  ## failures reject the promise with the loader error (matching
+  ## `import()` async-throw semantics); only a missing runtime is a
+  ## synchronous unhandled result. Function exports contribute only
+  ## `default` (no own-key enumeration for function values yet).
+  result = proc (rt: pointer, args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint =
+    if loader == nil or loader.session == nil or outValue == nil:
+      return hostCallUnhandled
+    let runtime = loader.session.rt
+    let promise = jsPromises.newPendingPromise(loader.process, runtime)
+    proc rejectWith(errVal: Value): cint =
+      jsPromises.settlePromise(loader.process, runtime, promise, true,
+        errVal)
+      outValue[] = promise
+      hostCallHandled
+    if argc != 1 or args == nil or not isStringCellValue(args[0]):
+      var errVal = emptyValue()
+      discard loader.throwJs(addr errVal,
+        "import: expected a string specifier")
+      return rejectWith(errVal)
+    let spec = stringBytes(runtime, args[0])
+    var exportsVal = emptyValue()
+    var status = hostCallHandled
+    try:
+      status = loader.requireSpec(importerDir, spec, addr exportsVal)
+    except CatchableError as e:
+      # Specifier resolution raises for some malformed specs (e.g.
+      # `./...` outside a package); `import()` surfaces those as
+      # rejections like any other load failure.
+      return rejectWith(loader.makeError(e.msg))
+    if status != hostCallHandled:
+      return rejectWith(exportsVal)
+    # Namespace object: named own keys first, `default` (the whole
+    # exports value) last, like Node's CJS interop.
+    let ns = newObjectValue(runtime)
+    discard pushRoot(runtime, ns)
+    discard pushRoot(runtime, exportsVal)
+    for (key, val) in propertyEntries(runtime, exportsVal):
+      setProp(runtime, ns, key, val)
+    setProp(runtime, ns, "default", exportsVal)
+    discard popRoot(runtime)
+    discard popRoot(runtime)
+    jsPromises.settlePromise(loader.process, runtime, promise, false, ns)
+    outValue[] = promise
+    hostCallHandled
+
 proc requireFile(loader: NativeLoader, spec, path, cacheKey: string,
     outValue: ptr Value): cint =
   let key = if cacheKey.len > 0: cacheKey else: normalizedPath(path)
@@ -717,6 +768,9 @@ proc requireFile(loader: NativeLoader, spec, path, cacheKey: string,
   loader.script.addProc(module, "require",
     @[paramDef("spec", ttyString)], ttyAny,
     requireHostProc(loader, importerDir))
+  loader.script.addProc(module, "__sysDynamicImport",
+    @[paramDef("spec", ttyString)], ttyAny,
+    dynamicImportHostProc(loader, importerDir))
   loader.declareErrorCtors(module)
   loader.declareTimers(module)
   loader.declarePromiseGlobals(module)
@@ -1111,6 +1165,9 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
     let exportsSlot = globalSlotOf(entry, "exports")
     script.addProc(entry, "require", @[paramDef("spec", ttyString)], ttyAny,
       requireHostProc(loader, baseDir))
+    script.addProc(entry, "__sysDynamicImport",
+      @[paramDef("spec", ttyString)], ttyAny,
+      dynamicImportHostProc(loader, baseDir))
     loader.formatValue = formatValue
     loader.declareErrorCtors(entry)
     loader.declareTimers(entry)

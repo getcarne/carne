@@ -583,9 +583,29 @@ block extendVanCodeForJs:
       ## placeholder for computed names (real key resolved at runtime).
       if m[0].kind == nkBracket: "computed" & $idx else: m[0].ident
 
+    proc memberHasRestPack(n: Node, depth = 0): bool =
+      ## Whether a member body packs a rest parameter (either
+      ## prologue shape calls `__sysPackRest`). Forwarding wrappers
+      ## must pass the full argument list through, not just the
+      ## declared slots (which would truncate trailing arguments).
+      ## False positives (a user call to the internal name) only cost
+      ## the slower forwarding path, never correctness.
+      if n == nil or depth > 6:
+        return false
+      if n.kind in {nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString,
+          nkRegex, nkIdent, nkVarTy, nkDocComment}:
+        return false
+      if n.kind == nkCall and n.len >= 1 and n[0].kind == nkIdent and
+          n[0].ident == "__sysPackRest":
+        return true
+      for i in 0 ..< n.len:
+        if memberHasRestPack(n[i], depth + 1):
+          return true
+
     proc jsClassMemberWrapper(gen: VanCodeCodeGen, params: Node,
         memberName, wrapperName: string, scriptLevel: bool,
-        isGen: bool = false, isAsync: bool = false) =
+        isGen: bool = false, isAsync: bool = false,
+        memberBody: Node = nil) =
       ## `wrapperName(params...) { return memberName(this, params...); }`
       ## Stored in methods/statics objects: dynamic dispatch passes
       ## the receiver as `thisValue`, not as an argument, so the
@@ -600,13 +620,32 @@ block extendVanCodeForJs:
         formal.add(params[i])
       var call: Node
       if isGen:
-        var argArr = ast.newTree(nkArray)
-        for i in 1 ..< params.len:
-          argArr.add(ast.newIdent(params[i][0].ident))
+        var argArr: Node
+        if memberHasRestPack(memberBody):
+          # The generator prologue reads the raw argument array by
+          # index; declared-slot packing would truncate the tail.
+          argArr = ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
+            ast.newIdent("arguments"), ast.newIntLit(0))
+        else:
+          var arr = ast.newTree(nkArray)
+          for i in 1 ..< params.len:
+            arr.add(ast.newIdent(params[i][0].ident))
+          argArr = arr
         call = ast.newTree(nkCall,
           ast.newIdent(if isAsync: "__sysGenCreateMA"
             else: "__sysGenCreateM"),
           ast.newIdent(memberName), ast.newIdent("this"), argArr)
+      elif memberHasRestPack(memberBody):
+        # Rest tail: forward every argument through the apply
+        # wrapper (declared-slot forwarding truncates). The packed
+        # array prepends `this` for the member proc's hidden slot.
+        let packedAll = ast.newTree(nkPatOp, ast.newIdent("arrConcat"),
+          ast.newTree(nkArray, ast.newIdent("this")),
+          ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
+            ast.newIdent("arguments"), ast.newIntLit(0)))
+        let wrap = ast.newTree(nkCall, ast.newIdent("jsGetMethod"),
+          ast.newIdent(memberName), ast.newStringLit("apply"))
+        call = ast.newTree(nkCall, wrap, ast.newIdent("this"), packedAll)
       else:
         call = ast.newTree(nkCall, ast.newIdent(memberName))
         call.add(ast.newIdent("this"))
@@ -781,12 +820,14 @@ block extendVanCodeForJs:
           gen.jsClassMemberProc(m[2], m[3], mpn, scriptLevel,
             m.len > 5 and m[5].boolVal, m.len > 6 and m[6].boolVal)
           gen.jsClassMemberWrapper(m[2], mpn, mpn & "_w", scriptLevel,
-            m.len > 6 and m[6].boolVal, m.len > 5 and m[5].boolVal)
+            m.len > 6 and m[6].boolVal, m.len > 5 and m[5].boolVal,
+            memberBody = m[3])
         of nkClassAccessor:
           let mpn = jsAccessorProcName(line, col, m[1].boolVal,
             jsMemberName(m, i), if m[3].boolVal: "g" else: "set")
           gen.jsClassMemberProc(m[4], m[5], mpn, scriptLevel)
-          gen.jsClassMemberWrapper(m[4], mpn, mpn & "_w", scriptLevel)
+          gen.jsClassMemberWrapper(m[4], mpn, mpn & "_w", scriptLevel,
+            memberBody = m[5])
         else: discard
 
       # The runtime class object: a plain object, so every dynamic path
@@ -867,10 +908,24 @@ block extendVanCodeForJs:
       var newBody = ast.newTree(nkBlock)
       newBody.add(jsMkLet("__inst",
         jsMkCall("jsAllocClass", ast.newIdent(clsName))))
-      var ctorCall = ast.newTree(nkCall, ast.newIdent(ctorName))
-      ctorCall.add(ast.newIdent("__inst"))
-      for i in 1 ..< ctorFormal.len:
-        ctorCall.add(jsMkIdent(ctorFormal[i][0].ident))
+      var ctorCall: Node
+      if memberHasRestPack(ctorBody):
+        # Rest tail: forward every argument through the apply
+        # wrapper (declared-slot forwarding truncates). The packed
+        # array prepends the instance for the ctor's hidden slot.
+        let packedAll = ast.newTree(nkPatOp, ast.newIdent("arrConcat"),
+          ast.newTree(nkArray, ast.newIdent("__inst")),
+          ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
+            ast.newIdent("arguments"), ast.newIntLit(0)))
+        let wrap = ast.newTree(nkCall, ast.newIdent("jsGetMethod"),
+          ast.newIdent(ctorName), ast.newStringLit("apply"))
+        ctorCall = ast.newTree(nkCall, wrap, ast.newIdent("__inst"),
+          packedAll)
+      else:
+        ctorCall = ast.newTree(nkCall, ast.newIdent(ctorName))
+        ctorCall.add(ast.newIdent("__inst"))
+        for i in 1 ..< ctorFormal.len:
+          ctorCall.add(jsMkIdent(ctorFormal[i][0].ident))
       newBody.add(jsMkLet("__r", ctorCall))
       let objRet = ast.newTree(nkInfix, ast.newIdent("and"),
         ast.newTree(nkDynOp, ast.newIdent("!="),
@@ -991,6 +1046,16 @@ block extendVanCodeForJs:
       gen.freeBlock(argBase, argc)
       gen.freeSlot(callee)
 
+    proc spreadPackedArg(node: Node, idx: int): Node =
+      ## Spread argument packing marker (`nkPatOp "argsSpread"`,
+      ## parser-emitted): the single child at idx holds the
+      ## pre-folded argument array. Nil for ordinary fixed-arity
+      ## children.
+      if idx < node.len and node[idx].kind == nkPatOp and
+          node[idx].len >= 2 and node[idx][0].kind == nkIdent and
+          node[idx][0].ident == "argsSpread":
+        result = node[idx][1]
+
     proc genJsSuperCtor(gen: VanCodeCodeGen, node: Node) =
       ## `super(args...)`: direct base-constructor call with `this`.
       let baseName = jsSuperBaseName(node)
@@ -1047,9 +1112,11 @@ block extendVanCodeForJs:
     proc genJsSuperMethodDyn(gen: VanCodeCodeGen, node: Node): int =
       ## `super[k](args...)` / expression-base `super.m(args...)`:
       ## host lookup + call with packed arguments.
-      var packed = ast.newTree(nkArray)
-      for i in 2 ..< node.len:
-        packed.add(node[i])
+      var packed = spreadPackedArg(node, 2)
+      if packed == nil:
+        packed = ast.newTree(nkArray)
+        for i in 2 ..< node.len:
+          packed.add(node[i])
       result = gen.jsHostCall("__jsSuperCall",
         @[jsSuperBaseArg(node), jsSuperKeyArg(node), jsMkIdent("this"),
           packed])
@@ -1061,7 +1128,10 @@ block extendVanCodeForJs:
       ## call carries a lone `arguments` child: forward the actual
       ## arguments past the hidden `__this` slot.
       var packed: Node
-      if node.len == 2 and node[1].kind == nkIdent and
+      let spCtor = spreadPackedArg(node, 1)
+      if spCtor != nil:
+        packed = spCtor
+      elif node.len == 2 and node[1].kind == nkIdent and
           node[1].ident == "arguments":
         packed = ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
           node[1], ast.newIntLit(1))
@@ -1102,6 +1172,10 @@ block extendVanCodeForJs:
         # applies the return-override rule. User classes stay on the
         # deferred path (their callee ident is undeclared here and
         # the host proc rejects it loudly as not-a-constructor).
+        let spNew = spreadPackedArg(node, 1)
+        if spNew != nil and node.len == 2:
+          return (true, gen.jsHostCall("__jsNewArgs",
+            @[node[0], spNew]))
         var argNodes: seq[Node] = @[node[0]]
         for i in 1 ..< node.len:
           argNodes.add(node[i])

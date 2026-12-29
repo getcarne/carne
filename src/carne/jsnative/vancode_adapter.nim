@@ -308,6 +308,56 @@ proc setRegExpLastIndexFrom(v: Value, src: Value) =
     n = 9007199254740991.0
   setRegexLastIndex(v, int64(n))
 
+proc jsNewImpl(hookCtx: pointer, rt: Runtime, callee: Value,
+    argv: seq[Value], outValue: ptr Value): cint =
+  ## Shared `new` construction for `__jsNew` (variadic arguments) and
+  ## `__jsNewArgs` (spread-packed argument array): build the instance
+  ## on the callee's prototype, call with this=instance, apply the
+  ## JS return-override rule. User-class metas take the generated
+  ## `__new` maker proc instead (allocation + fields + ctor live
+  ## there). Throws propagate verbatim.
+  if libsystem.isClassMeta(rt, callee):
+    let newFn = getProp(rt, callee, "__new")
+    discard pushRoot(rt, callee)
+    discard pushRoot(rt, newFn)
+    let (res, status) = callJsFunction(rt, newFn, argv, emptyValue())
+    discard popRoot(rt)
+    discard popRoot(rt)
+    if status == runUncaughtThrow:
+      outValue[] = res
+      return hostCallThrow
+    if not isRunOkOrSuspended(status):
+      return throwJsError(rt, outValue, "Error",
+        "constructor invocation failed")
+    outValue[] = res
+    return 1
+  if not isCell(callee) or kindOfCell(callee) != cellFunction:
+    return throwJsError(rt, outValue, "TypeError",
+      "value is not a constructor")
+  let p = processStateOf(hookCtx)
+  let fn = callee
+  var proto = undefinedValue()
+  if p != nil:
+    proto = fnPrototype(p, rt, fn, true)
+  let obj = newObjectWithPrototype(rt, proto)
+  discard pushRoot(rt, obj)
+  discard pushRoot(rt, fn)
+  let (res, status) = callJsFunction(rt, fn, argv, obj)
+  discard popRoot(rt)
+  discard popRoot(rt)
+  if status == runUncaughtThrow:
+    outValue[] = res
+    return hostCallThrow
+  if not isRunOkOrSuspended(status):
+    return throwJsError(rt, outValue, "Error",
+      "constructor invocation failed")
+  if isCell(res) and kindOfCell(res) in {cellObject, cellArray,
+      cellFunction, cellUint8Array, cellArrayBuffer}:
+    outValue[] = res
+  else:
+    outValue[] = obj
+  return 1
+
 proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
@@ -317,59 +367,25 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
   let name = stringBytes(rt, callee)
   case name
   of "__jsNew":
-    # `new F(args...)`: build the instance on F's prototype object,
-    # call F with this=instance, apply the JS return-override rule
-    # (object/function returns win). Throws propagate verbatim.
-    # User-class metas take the generated `__new` maker proc instead
-    # (allocation + fields + ctor live there).
-    if argc >= 1 and args != nil and libsystem.isClassMeta(rt, args[0]):
-      let newFn = getProp(rt, args[0], "__new")
-      var argv: seq[Value] = @[]
-      for i in 1 ..< int(argc):
-        argv.add(args[i])
-      discard pushRoot(rt, args[0])
-      discard pushRoot(rt, newFn)
-      let (res, status) = callJsFunction(rt, newFn, argv, emptyValue())
-      discard popRoot(rt)
-      discard popRoot(rt)
-      if status == runUncaughtThrow:
-        outValue[] = res
-        return hostCallThrow
-      if not isRunOkOrSuspended(status):
-        return throwJsError(rt, outValue, "Error",
-          "constructor invocation failed")
-      outValue[] = res
-      return 1
-    if argc < 1 or args == nil or not isCell(args[0]) or
-        kindOfCell(args[0]) != cellFunction:
+    # `new F(args...)`: callee followed by the call arguments.
+    if argc < 1 or args == nil:
       return throwJsError(rt, outValue, "TypeError",
         "value is not a constructor")
-    let p = processStateOf(hookCtx)
-    let fn = args[0]
-    var proto = undefinedValue()
-    if p != nil:
-      proto = fnPrototype(p, rt, fn, true)
-    let obj = newObjectWithPrototype(rt, proto)
-    discard pushRoot(rt, obj)
-    discard pushRoot(rt, fn)
     var argv: seq[Value] = @[]
     for i in 1 ..< int(argc):
       argv.add(args[i])
-    let (res, status) = callJsFunction(rt, fn, argv, obj)
-    discard popRoot(rt)
-    discard popRoot(rt)
-    if status == runUncaughtThrow:
-      outValue[] = res
-      return hostCallThrow
-    if not isRunOkOrSuspended(status):
-      return throwJsError(rt, outValue, "Error",
-        "constructor invocation failed")
-    if isCell(res) and kindOfCell(res) in {cellObject, cellArray,
-        cellFunction, cellUint8Array, cellArrayBuffer}:
-      outValue[] = res
-    else:
-      outValue[] = obj
-    return 1
+    return jsNewImpl(hookCtx, rt, args[0], argv, outValue)
+  of "__jsNewArgs":
+    # `new F(...args)`: callee + pre-packed argument array (parser
+    # spread packing); holes read as undefined, like JS.
+    if argc < 2 or args == nil or not isArrayValue(args[1]):
+      return throwJsError(rt, outValue, "TypeError",
+        "value is not a constructor")
+    var argv: seq[Value] = @[]
+    for i in 0 ..< arrayLength(args[1]):
+      let v = arrayGet(args[1], i)
+      argv.add(if isEmpty(v) or isDeleted(v): undefinedValue() else: v)
+    return jsNewImpl(hookCtx, rt, args[0], argv, outValue)
   of "jsInstanceof":
     # Promise special case (user-class instanceof stays with the
     # deferred class lowering): true iff the RHS is this run's
