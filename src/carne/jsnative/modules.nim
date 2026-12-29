@@ -1047,6 +1047,7 @@ proc newNativeLoader(script: Script, ext: ExtensionProc, host: HostCallProc,
   # custom op (register-once per runtime; workers boot through
   # this same path and register on their own runtimes).
   discard registerCustomOp(result.session.rt, "this", ckEntryThis)
+  discard registerCustomOp(result.session.rt, "new.target", ckEntryCallee)
   process.executor = proc (fn: Value, args: ptr UncheckedArray[Value],
       argc: int32, thisValue: Value):
         tuple[result: Value, status: int32] =

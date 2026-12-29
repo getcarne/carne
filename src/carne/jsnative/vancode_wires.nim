@@ -532,14 +532,19 @@ block extendVanCodeForJs:
 
     proc jsClassMemberProc(gen: VanCodeCodeGen, params: Node, body: Node,
         procName: string, scriptLevel: bool, isAsync: bool = false,
-        isGen: bool = false) =
+        isGen: bool = false, isCtor: bool = false) =
       ## Lower one class member to a proc: hidden `__this` first
       ## parameter, then the member's own params, and a `const this`
       ## binding at the top of the body (arrows inherit it through
-      ## the env check in the `this` guard).
+      ## the env check in the `this` guard). Ctors additionally take
+      ## a hidden `__newTarget` slot (the derived-class meta,
+      ## supplied by the maker and by `super()` call sites).
       var formal = ast.newTree(nkFormalParams, ast.newIdent("any"))
       formal.add(ast.newTree(nkIdentDefs, ast.newIdent("__this"),
         ast.newIdent("any"), ast.newEmpty()))
+      if isCtor:
+        formal.add(ast.newTree(nkIdentDefs, ast.newIdent("__newTarget"),
+          ast.newIdent("any"), ast.newEmpty()))
       for i in 1 ..< params.len:
         formal.add(params[i])
       var blk = ast.newTree(nkBlock)
@@ -809,7 +814,8 @@ block extendVanCodeForJs:
           for i in superIdx + 1 ..< ctorInner.len:
             ctorBody.add(ctorInner[i])
 
-      gen.jsClassMemberProc(ctorFormal, ctorBody, ctorName, scriptLevel)
+      gen.jsClassMemberProc(ctorFormal, ctorBody, ctorName, scriptLevel,
+        isCtor = true)
 
       for i in 4 ..< node.len:
         let m = node[i]
@@ -914,7 +920,8 @@ block extendVanCodeForJs:
         # wrapper (declared-slot forwarding truncates). The packed
         # array prepends the instance for the ctor's hidden slot.
         let packedAll = ast.newTree(nkPatOp, ast.newIdent("arrConcat"),
-          ast.newTree(nkArray, ast.newIdent("__inst")),
+          ast.newTree(nkArray, ast.newIdent("__inst"),
+            ast.newIdent(clsName)),
           ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
             ast.newIdent("arguments"), ast.newIntLit(0)))
         let wrap = ast.newTree(nkCall, ast.newIdent("jsGetMethod"),
@@ -924,6 +931,7 @@ block extendVanCodeForJs:
       else:
         ctorCall = ast.newTree(nkCall, ast.newIdent(ctorName))
         ctorCall.add(ast.newIdent("__inst"))
+        ctorCall.add(ast.newIdent(clsName))
         for i in 1 ..< ctorFormal.len:
           ctorCall.add(jsMkIdent(ctorFormal[i][0].ident))
       newBody.add(jsMkLet("__r", ctorCall))
@@ -1024,9 +1032,13 @@ block extendVanCodeForJs:
       node[0].ident
 
     proc emitSuperCall(gen: VanCodeCodeGen, node: Node, calleeName: string,
-        firstArgIsThis: bool, argStart: int): int =
+        firstArgIsThis: bool, argStart: int,
+        ntIdent: string = ""): int =
       ## Shared call emission for super ctor/method: load `this`,
       ## pack [this, args...] (or plain args), call by proc name.
+      ## Ctor calls pass ntIdent (`__newTarget`, forwarded from the
+      ## current ctor activation) to fill the base ctor's hidden
+      ## `__newTarget` slot.
       let argBase = gen.allocBlock(node.len + 1)
       var argc = 0
       if firstArgIsThis:
@@ -1034,6 +1046,11 @@ block extendVanCodeForJs:
         gen.emit(opMove, int32(argBase), int32(thisSlot), -1)
         gen.freeSlot(thisSlot)
         argc = 1
+      if ntIdent.len > 0:
+        let ntSlot = gen.compileExpr(ast.newIdent(ntIdent))
+        gen.emit(opMove, int32(argBase + argc), int32(ntSlot), -1)
+        gen.freeSlot(ntSlot)
+        inc argc
       for i in argStart ..< node.len:
         let aSlot = gen.compileExpr(node[i])
         gen.emit(opMove, int32(argBase + argc), int32(aSlot), -1)
@@ -1068,11 +1085,12 @@ block extendVanCodeForJs:
         for i in 1 ..< node.len:
           packed.add(node[i])
         let dynSlot = gen.jsHostCall("__jsSuperCtorCall",
-          @[node[0], jsMkIdent("this"), packed])
+          @[node[0], jsMkIdent("__newTarget"), jsMkIdent("this"),
+            packed])
         gen.freeSlot(dynSlot)
         return
       let dst = gen.emitSuperCall(node,
-        jsClassBase(line, col) & "_ctor", true, 1)
+        jsClassBase(line, col) & "_ctor", true, 1, "__newTarget")
       gen.freeSlot(dst)
 
     proc genJsSuperMethod(gen: VanCodeCodeGen, node: Node): int =
@@ -1134,13 +1152,14 @@ block extendVanCodeForJs:
       elif node.len == 2 and node[1].kind == nkIdent and
           node[1].ident == "arguments":
         packed = ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
-          node[1], ast.newIntLit(1))
+          node[1], ast.newIntLit(2))
       else:
         packed = ast.newTree(nkArray)
         for i in 1 ..< node.len:
           packed.add(node[i])
       let slot = gen.jsHostCall("__jsSuperCtorCall",
-        @[jsSuperBaseArg(node), jsMkIdent("this"), packed])
+        @[jsSuperBaseArg(node), jsMkIdent("__newTarget"),
+          jsMkIdent("this"), packed])
       gen.freeSlot(slot)
 
     proc jsExprGuard*(gen: VanCodeCodeGen, node: Node):
@@ -1159,6 +1178,17 @@ block extendVanCodeForJs:
       if node.kind == nkIdent and node.ident == "arguments":
         let dst = gen.allocSlot()
         gen.emit(jsOpArguments, int32(dst), -1, -1)
+        return (true, dst)
+      if node.kind == nkIdent and node.ident == "new.target":
+        # Ctor procs carry the derived-class meta in a hidden
+        # `__newTarget` formal (identity through maker/super);
+        # plain functions read the entry callee (`ckEntryCallee`,
+        # populated only for `new` invocations, undefined otherwise).
+        if gen.env.hasKey("__newTarget"):
+          return (true, gen.compileExpr(ast.newIdent("__newTarget")))
+        let dst = gen.allocSlot()
+        gen.emit(opCustom, int32(dst), -1, -1, 0,
+          gen.internName("new.target"))
         return (true, dst)
       if node.kind == nkIdent and node.ident == "this" and
           not gen.env.hasKey("this"):

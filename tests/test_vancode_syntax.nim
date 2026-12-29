@@ -224,6 +224,19 @@ test "vancode syntax: dynamic import":
   expect JsParseError:
     discard runJsVanCode("const u = import.meta.url;")
 
+test "vancode syntax: new.target":
+  check runJsVanCode("function F(x) { this.t = new.target; this.x = x; } const f = new F(1); f.t === F && f.x === 1;").output == "true"
+  check runJsVanCode("function F() { return new.target; } F() === undefined;").output == "true"
+  check runJsVanCode("class D { constructor() { this.t = new.target; } } const d = new D(); d.t === D;").output == "true"
+  check runJsVanCode("class B { constructor() { this.t = new.target; } } class D extends B { constructor() { super(); } } new D().t === D;").output == "true"
+  check runJsVanCode("class B { constructor() { this.t = new.target; } } function mixin(b) { return class extends b { constructor() { super(); } }; } class D extends mixin(B) {} new D().t === D;").output == "true"
+  check runJsVanCode("class D { m() { return new.target; } } new D().m() === undefined;").output == "true"
+  check runJsVanCode("function Inner() { this.t = new.target; } class D { constructor() { this.inner = new Inner(); this.t = new.target; } } const d = new D(); (d.t === D) + ',' + (d.inner.t === Inner);").output == "true,true"
+  check runJsVanCode("class B { constructor() { if (new.target === B) { throw new Error('abstract'); } } } class D extends B {} let r = ''; try { new B(); r = 'no'; } catch (e) { r = 'yes'; } r + ':' + (new D() instanceof B);").output == "yes:true"
+  check runJsVanCode("class D { constructor() { this.f = () => new.target; } } new D().f() === D;").output == "true"
+  expect JsParseError:
+    discard runJsVanCode("new.target;")
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

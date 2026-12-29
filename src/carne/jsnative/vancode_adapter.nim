@@ -342,7 +342,8 @@ proc jsNewImpl(hookCtx: pointer, rt: Runtime, callee: Value,
   let obj = newObjectWithPrototype(rt, proto)
   discard pushRoot(rt, obj)
   discard pushRoot(rt, fn)
-  let (res, status) = callJsFunction(rt, fn, argv, obj)
+  let (res, status) = callJsFunction(rt, fn, argv, obj,
+    isNewTarget = true)
   discard popRoot(rt)
   discard popRoot(rt)
   if status == runUncaughtThrow:

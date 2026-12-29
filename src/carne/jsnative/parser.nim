@@ -300,6 +300,10 @@ type
     funcDepth: int
       ## Function-like nesting (decls, arrows, methods, static blocks):
       ## top-level await is only legal at depth 0 in entry scripts.
+    ctorDepth: int
+      ## 1 inside a constructor body (`new.target` parses to the
+      ## hidden `__newTarget` ident there); reset at nested plain
+      ## function boundaries, inherited by arrows (like JS).
     classBaseIsExpr: bool
       ## Innermost enclosing class has a non-identifier `extends`
       ## expression (super calls route to the dynamic host kinds).
@@ -2795,6 +2799,19 @@ proc parsePrimary(p: var Parser): Node =
     # to their lowered constructor (`__cls<cid>_new`); anything else
     # keeps the factory-call semantics.
     discard p.next()
+    if p.atPunct(".") and p.peekAt(1).kind == tkIdent and
+        p.peekAt(1).s == "target":
+      # `new.target` (punctuator, not a `new` call): inside a ctor
+      # body it is the hidden `__newTarget` formal (identity through
+      # maker/super); elsewhere the `ckEntryCallee` entry load
+      # (populated only for `new` invocations, undefined otherwise).
+      if p.funcDepth == 0 and p.ctorDepth == 0:
+        raise err(t, "'new.target' is only valid inside a function")
+      discard p.next() # .
+      discard p.next() # target
+      return ast.newIdent(
+        if p.ctorDepth > 0: "__newTarget" else: "new.target",
+        t.ln, t.col)
     var calleeNode: Node = nil
     var nt: Tok
     if p.atPunct("("):
@@ -4360,7 +4377,9 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       let savedAsync = p.asyncDepth
       let savedFunc = p.funcDepth
       let savedGen = p.genDepth
+      let savedCtorDepth = p.ctorDepth
       inc p.funcDepth
+      p.ctorDepth = 0
       p.asyncDepth = if isAsync: 1 else: 0
       p.genDepth = if isGen: 1 else: 0
       # As in parseArrow: body-local hoists stay in the body;
@@ -4390,6 +4409,7 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       p.asyncDepth = savedAsync
       p.funcDepth = savedFunc
       p.genDepth = savedGen
+      p.ctorDepth = savedCtorDepth
       p.tyEnv = savedEnv
       b
   if isGen:
@@ -5412,11 +5432,14 @@ proc parseClassMember(p: var Parser): Node =
       discard p.next() # static
       let savedStaticFunc = p.funcDepth
       let savedStaticAsync = p.asyncDepth
+      let savedCtorDepth = p.ctorDepth
       inc p.funcDepth
       p.asyncDepth = 0
+      p.ctorDepth = 0
       let blk = p.parseBlock()
       p.funcDepth = savedStaticFunc
       p.asyncDepth = savedStaticAsync
+      p.ctorDepth = savedCtorDepth
       return ast.newTree(nkClassStaticBlock, blk)
   # `async` method marker: `async m()`, `async #m()`, `async [k]()`
   # (a method or field actually named `async` keeps the plain path).
@@ -5570,11 +5593,19 @@ proc parseClassMember(p: var Parser): Node =
     else: ast.newIdent(nameTok.s, nameTok.ln, nameTok.col)
   if p.peek().kind == tkPunct and p.peek().s == "(":
     discard p.next()
+    let isCtorMem = accKind.len == 0 and not isStatic and
+      nameNode == nil and not isGenM and nameTok.s == "constructor"
+    let savedCtorDepth = p.ctorDepth
+    p.ctorDepth = if isCtorMem: 1 else: 0
     let (formal, specs, paramHoists) = p.parseClassMethodParams()
     if not p.atPunct("{"):
       raise err(p.peek(), "expected '{' for class method body")
     let body = p.parseClassMethodBody(specs, isAsyncM, isGenM)
-    prependStmts(body, paramHoists & paramPrologue(specs, 1))
+    p.ctorDepth = savedCtorDepth
+    # Ctor formals carry a hidden `__newTarget` slot after `__this`
+    # (see wires `jsClassMemberProc`), so rest packing skips both.
+    prependStmts(body, paramHoists & paramPrologue(specs,
+      if isCtorMem: 2 else: 1))
     if isAsyncM and not isStatic and nameNode == nil and
         nameTok.s == "constructor":
       raise err(nameTok, "constructor must not be async")
@@ -5587,8 +5618,7 @@ proc parseClassMember(p: var Parser): Node =
       return ast.newTree(nkClassAccessor, memberName,
         ast.newBoolLit(isStatic), ast.newBoolLit(isPriv),
         ast.newBoolLit(accKind == "get"), formal, body)
-    if not isStatic and nameNode == nil and not isGenM and
-        nameTok.s == "constructor":
+    if isCtorMem:
       return ast.newTree(nkClassCtor, formal, body)
     return ast.newTree(nkClassMethod, memberName,
       ast.newBoolLit(isStatic), formal, body,

@@ -1957,7 +1957,7 @@ proc implSysSuperCall*(ctx: Runtime, exception: ptr Value,
   throwError(ctx, "super method is not callable", exception, "TypeError")
 
 proc implSysSuperCtorCall*(ctx: Runtime, exception: ptr Value,
-    clsMeta, thisValue, argsArr: Value): Value =
+    clsMeta, derivedMeta, thisValue, argsArr: Value): Value =
   ## Derived `super(args...)` dynamic form: the base meta's ctor proc
   ## called with the new instance as `this` (result discarded by the
   ## statement lowering, like the direct path).
@@ -1965,9 +1965,10 @@ proc implSysSuperCtorCall*(ctx: Runtime, exception: ptr Value,
   if isEmpty(base):
     return emptyValue()
   let ctorFn = getProp(ctx, base, "ctor")
-  # Member ctor procs take the hidden `__this` as first parameter
-  # (the direct emitSuperCall path packs it the same way).
-  var ctorArgs: seq[Value] = @[thisValue]
+  # Member ctor procs take hidden `__this`/`__newTarget` slots
+  # first (the direct emitSuperCall path packs them the same way);
+  # `__newTarget` is the derived class (`new.target` in the base).
+  var ctorArgs: seq[Value] = @[thisValue, derivedMeta]
   for a in superPackedArgs(ctx, argsArr):
     ctorArgs.add(a)
   let (res, st) = callFunction(ctx, ctorFn, ctorArgs, thisValue)
@@ -7361,7 +7362,8 @@ proc superCtorCallBuiltinImpl(p: ProcessState, rt: Runtime,
   callImpl(rt, outValue,
     proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
       implSysSuperCtorCall(ctx, ex, valueArg(args, argc, 0),
-        valueArg(args, argc, 1), valueArg(args, argc, 2)))
+        valueArg(args, argc, 1), valueArg(args, argc, 2),
+        valueArg(args, argc, 3)))
 
 let builtinPairs: array[73, tuple[name: string, impl: BuiltinImpl]] = [
   ("arrPush", arrPushImpl),

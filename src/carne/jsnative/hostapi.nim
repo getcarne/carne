@@ -1813,13 +1813,14 @@ proc fireJsCallback*(p: ProcessState, fn: Value, args: openArray[Value],
 
 proc callJsFunction*(rt: Runtime, fn: Value,
     args: openArray[Value], thisValue: Value = emptyValue(),
-    maxSteps: int64 = 0): tuple[result: Value, status: int32] =
+    maxSteps: int64 = 0,
+    isNewTarget: bool = false): tuple[result: Value, status: int32] =
   ## Invoke a JS function value reentrantly from a host proc running
   ## on `rt` (backend `callFunctionValue` via the current-context
   ## threadvar). `args` beyond the callee's parameter count are
   ## dropped (JS semantics). On `runUncaughtThrow` the result holds
   ## the thrown value.
-  callFunction(rt, fn, args, thisValue, maxSteps)
+  callFunction(rt, fn, args, thisValue, maxSteps, isNewTarget)
 
 proc callJsFunctionOrThrow*(rt: Runtime, fn: Value,
     args: openArray[Value], thisValue: Value = emptyValue()): Value =
