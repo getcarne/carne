@@ -7321,13 +7321,11 @@ proc dvSetImpl(size: int, isFloat: bool): BuiltinImpl =
     outValue[] = undefinedValue()
     return 1
 
-# --- Builtin impl registry (thetos) -----------------------------------
+# --- Builtin impl registry (std/tables) --------------------------------
 # Write-once at startup, read-only afterwards, shared across runs and
 # threads without locks. The generic `__native_callProto` dispatcher
 # (declared on the system module by the loader) re-enters this table
 # for bound-method calls created by `jsGetMethod` fallback.
-
-import thetos/triemap
 
 import ./classlib
 
@@ -7439,14 +7437,14 @@ let builtinPairs: array[73, tuple[name: string, impl: BuiltinImpl]] = [
   ("__jsSuperGet", superGetBuiltinImpl),
   ("__jsSuperCall", superCallBuiltinImpl),
   ("__jsSuperCtorCall", superCtorCallBuiltinImpl)]
-proc buildBuiltinTable(): TrieMap[string, BuiltinImpl] =
-  result = initTrieMap[string, BuiltinImpl]()
+proc buildBuiltinTable(): Table[string, BuiltinImpl] =
+  result = initTable[string, BuiltinImpl]()
   for (name, impl) in builtinPairs:
-    result = result.put(name, impl)
+    result[name] = impl
   # Coverage: every classlib member row with an impl must resolve.
   for c in classlib.JsBuiltinClasses:
     for m in c.members:
-      if m.impl.len > 0 and m.impl notin result:
+      if m.impl.len > 0 and not result.hasKey(m.impl):
         raise newException(CatchableError,
           "libsystem: missing builtin impl " & m.impl)
 
@@ -7459,8 +7457,8 @@ proc builtinImpl*(name: string): BuiltinImpl =
   else:
     nil
 
-proc buildProtoTable(className: string): TrieMap[string, string] =
-  result = initTrieMap[string, string]()
+proc buildProtoTable(className: string): Table[string, string] =
+  result = initTable[string, string]()
   for c in classlib.JsBuiltinClasses:
     if c.name == className:
       for m in c.members:
@@ -7468,13 +7466,13 @@ proc buildProtoTable(className: string): TrieMap[string, string] =
         # Number#toString needs the shared toStr impl (radix).
         if m.impl.len > 0 and
             not (className == "String" and m.impl == "toStr"):
-          result = result.put(m.jsName, m.impl)
+          result[m.jsName] = m.impl
 
 var arrProtoTable = buildProtoTable("Array")
 var strProtoTable = buildProtoTable("String")
 var numProtoTable = buildProtoTable("Number")
 
-var dvProtoTable = initTrieMap[string, string]()
+var dvProtoTable = initTable[string, string]()
 for (jsName, implName) in [("getInt8", "dvGetInt8"), ("getUint8", "dvGetUint8"),
     ("getInt16", "dvGetInt16"), ("getUint16", "dvGetUint16"),
     ("getInt32", "dvGetInt32"), ("getUint32", "dvGetUint32"),
@@ -7483,16 +7481,16 @@ for (jsName, implName) in [("getInt8", "dvGetInt8"), ("getUint8", "dvGetUint8"),
     ("setInt16", "dvSetInt16"), ("setUint16", "dvSetUint16"),
     ("setInt32", "dvSetInt32"), ("setUint32", "dvSetUint32"),
     ("setFloat32", "dvSetFloat32"), ("setFloat64", "dvSetFloat64")]:
-  dvProtoTable = dvProtoTable.put(jsName, implName)
+  dvProtoTable[jsName] = implName
 
-var bytesProtoTable = initTrieMap[string, string]()
+var bytesProtoTable = initTable[string, string]()
 for (jsName, implName) in [("subarray", "bytesSubarray"),
     ("set", "bytesSet"), ("slice", "jsSlice"), ("fill", "arrFill"),
     ("join", "arrJoin"), ("indexOf", "jsIndexOf"),
     ("lastIndexOf", "jsLastIndexOf"), ("includes", "jsIncludes"),
     ("at", "jsAt"), ("reverse", "arrReverse"), ("sort", "arrSort"),
     ("toString", "bytesToString")]:
-  bytesProtoTable = bytesProtoTable.put(jsName, implName)
+  bytesProtoTable[jsName] = implName
 
 proc protoImplFor*(v: Value, jsName: string): string =
   ## Prototype impl name for a method access on an array/string
