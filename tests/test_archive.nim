@@ -142,6 +142,44 @@ test "diag2 control literal bound":
     "} " &
     "JSON.stringify(bad)") == "[]"
 
+# TEMP DIAGNOSTIC round 3: for-of alone at scale, for-in (shares
+# the desugar shell), and a user-level try/finally while(true)
+# dead-branch mimic followed by nested index loops.
+test "diag3 for-of 260 elements trivial body":
+  check runCode(
+    "const a = []; for (let i = 0; i < 260; i++) a.push(i); " &
+    "let sum = 0; for (const f of a) sum += f; sum") == "33670"
+
+test "diag3 for-of 5 elements trivial body":
+  check runCode(
+    "let sum = 0; for (const f of ['gz','zz','lz4','bz2','br']) sum++; " &
+    "sum") == "5"
+
+test "diag3 for-in nested numeric":
+  check runCode(
+    "let sum = 0; " &
+    "for (const k in {a: 1, b: 2, c: 3, d: 4, e: 5}) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168350"
+
+test "diag3 try-finally dead while plus nested index loops":
+  check runCode(
+    "let sum = 0; " &
+    "try { while (true) { break; } } finally { sum += 1; } " &
+    "for (let k = 0; k < 5; k++) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168351"
+
+test "diag3 for-of nested numeric over string":
+  check runCode(
+    "let sum = 0; " &
+    "for (const ch of 'gzlz4') { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168350"
+
 test "compress preserves NUL and high bytes":
   check runCode(
     "const a = require('std/archive'); " &
