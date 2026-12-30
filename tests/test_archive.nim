@@ -83,6 +83,65 @@ test "diag control loop no archive":
     "} " &
     "JSON.stringify(bad)") == "[]"
 
+# TEMP DIAGNOSTIC round 2: which ingredient of the control loop
+# trips ARM status 4?
+test "diag2 single loop charCodeAt self-compare":
+  check runCode(
+    "const s = 'hello world, '.repeat(20); " &
+    "let ok = true; " &
+    "for (let i = 0; i < s.length; i++) " &
+    "  if (s.charCodeAt(i) !== s.charCodeAt(i)) { ok = false; break; } " &
+    "ok") == "true"
+
+test "diag2 index outer plus charCodeAt inner":
+  check runCode(
+    "const s = 'hello world, '.repeat(20); " &
+    "const bad = []; " &
+    "const fs = ['gz','zz','lz4','bz2','br']; " &
+    "for (let k = 0; k < fs.length; k++) { " &
+    "  const f = fs[k]; " &
+    "  for (let i = 0; i < s.length; i++) " &
+    "    if (s.charCodeAt(i) !== s.charCodeAt(i)) { bad.push(f); break; } " &
+    "} " &
+    "JSON.stringify(bad)") == "[]"
+
+test "diag2 for-of outer plus numeric inner":
+  check runCode(
+    "const bad = []; let sum = 0; " &
+    "for (const f of ['gz','zz','lz4','bz2','br']) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168350"
+
+test "diag2 for-of outer charCodeAt accumulate":
+  check runCode(
+    "const s = 'hello world, '.repeat(20); " &
+    "let sum = 0; " &
+    "for (const f of ['gz','zz','lz4','bz2','br']) { " &
+    "  for (let i = 0; i < s.length; i++) sum += s.charCodeAt(i); " &
+    "} " &
+    "sum > 0") == "true"
+
+test "diag2 for-of outer charCodeAt compare no break":
+  check runCode(
+    "const s = 'hello world, '.repeat(20); " &
+    "let bad = 0; " &
+    "for (const f of ['gz','zz','lz4','bz2','br']) { " &
+    "  for (let i = 0; i < s.length; i++) " &
+    "    if (s.charCodeAt(i) !== s.charCodeAt(i)) bad++; " &
+    "} " &
+    "bad") == "0"
+
+test "diag2 control literal bound":
+  check runCode(
+    "const s = 'hello world, '.repeat(20); " &
+    "const bad = []; " &
+    "for (const f of ['gz','zz','lz4','bz2','br']) { " &
+    "  for (let i = 0; i < 260; i++) " &
+    "    if (s.charCodeAt(i) !== s.charCodeAt(i)) { bad.push(f); break; } " &
+    "} " &
+    "JSON.stringify(bad)") == "[]"
+
 test "compress preserves NUL and high bytes":
   check runCode(
     "const a = require('std/archive'); " &
