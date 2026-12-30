@@ -1241,17 +1241,16 @@ const u = require("std/url");
 const c = require("std/colors");
 const t = require("std/test");
 const rt = b.parse(b.stringifyBytes({n: 42, s: "x"}));
-let slugErr = "";
-try { s.slugify("café"); } catch (e) { slugErr = e.name; }
+const slug = s.slugify("café");
 const parts = [
   s.escapeHtml("<a>&"), s.words("a  b").join(","), s.isEmail("a@b.co"),
-  rt.n, rt.s, typeof u.parse, typeof c, typeof t.expect, slugErr
+  rt.n, rt.s, typeof u.parse, typeof c, typeof t.expect, slug
 ];
 parts.join("|");
 """, home)
   check res.code == 0
   check res.output ==
-    "&lt;a&gt;&amp;|a,b|true|42|x|function|object|function|SyntaxError"
+    "&lt;a&gt;&amp;|a,b|true|42|x|function|object|function|café"
 
 test "vancode modules: Array constructor and null/undefined distinction":
   let res = runWithBase("""
