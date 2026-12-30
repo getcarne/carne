@@ -5864,9 +5864,10 @@ proc strLowerImpl(p: ProcessState, rt: Runtime,
 
 proc isJsWhitespaceUnit(u: int32): bool {.inline.} =
   ## ECMAScript WhiteSpace + LineTerminator code units (all BMP).
-  u in {0x0009'i32, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x00A0,
-      0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF} or
-    (u >= 0x2000 and u <= 0x200A)
+  (u >= 0x0009 and u <= 0x000D) or u == 0x0020 or u == 0x00A0 or
+    u == 0x1680 or (u >= 0x2000 and u <= 0x200A) or
+    u == 0x2028 or u == 0x2029 or u == 0x202F or u == 0x205F or
+    u == 0x3000 or u == 0xFEFF
 
 proc jsTrimValue(rt: Runtime, v: Value,
     leading, trailing: bool): Value =
