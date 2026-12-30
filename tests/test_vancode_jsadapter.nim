@@ -118,6 +118,44 @@ test "vancode js adapter: modulo preserves negative zero":
   check runJsVanCode("1 / (4 % 2);").output == "Infinity"
   check runJsVanCode("var s = 0; for (let i = 1; i < 50000; i++) { s += 1 / ((0 - i * 2) % 2); } s;").output == "-Infinity"
 
+# TEMP DIAGNOSTIC (diag/arm-archive): isolate the ARM SIGSEGV in
+# the deopt test below by piece (add1 flip, concat numeric, string
+# flip after numeric tier-up, combined without string flip).
+test "diag deopt add1 flip only":
+  check runJsVanCode("""
+function add1(x){ return x + 1; }
+function sub1(x){ return x - 1; }
+function loop(n){ let s = 0; for(let i = 0; i < n; i++) s = s + add1(i); return s; }
+let a = loop(2000); add1 = sub1; let b = loop(2000);
+a + ":" + b;
+""").output == "2001000:1997000"
+
+test "diag deopt concat numeric only":
+  check runJsVanCode("""
+function concatN(x){ let s = 0; for(let i = 0; i < 5; i++) s = s + x; return s; }
+let t = 0; for(let i = 0; i < 2000; i++) t += concatN(1);
+t;
+""").output == "10000"
+
+test "diag deopt concat string after numeric":
+  check runJsVanCode("""
+function concatN(x){ let s = 0; for(let i = 0; i < 5; i++) s = s + x; return s; }
+let t = 0; for(let i = 0; i < 2000; i++) t += concatN(1);
+let u = concatN("a");
+t + ":" + u;
+""").output == "10000:0aaaaa"
+
+test "diag deopt combined no string flip":
+  check runJsVanCode("""
+function add1(x){ return x + 1; }
+function sub1(x){ return x - 1; }
+function loop(n){ let s = 0; for(let i = 0; i < n; i++) s = s + add1(i); return s; }
+let a = loop(2000); add1 = sub1; let b = loop(2000);
+function concatN(x){ let s = 0; for(let i = 0; i < 5; i++) s = s + x; return s; }
+let t = 0; for(let i = 0; i < 2000; i++) t += concatN(1);
+a + ":" + b + ":" + t;
+""").output == "2001000:1997000:10000"
+
 test "vancode js adapter: optimizing tier deoptimizes at exact pc":
   let code = """
 function add1(x){ return x + 1; }
