@@ -30,6 +30,59 @@ test "compress roundtrips every format":
     "} " &
     "JSON.stringify(bad)") == "[]"
 
+# TEMP DIAGNOSTIC (diag/arm-archive): isolate the ARM-only status-4
+# failure in the test above by format and by shape (compress-only,
+# length-only roundtrip, full byte loop), plus a control loop with
+# the same nested-loop shape but no archive calls.
+proc rtCompressOnly(f: string): string =
+  runCode("const a = require('std/archive'); " &
+    "const s = 'hello world, '.repeat(20); " &
+    "const c = a.compress('" & f & "', s); " &
+    "c instanceof Uint8Array && c.length > 0")
+
+proc rtLenOnly(f: string): string =
+  runCode("const a = require('std/archive'); " &
+    "const s = 'hello world, '.repeat(20); " &
+    "const b = a.decompress('" & f & "', a.compress('" & f & "', s)); " &
+    "b.length === s.length")
+
+proc rtFull(f: string): string =
+  runCode("const a = require('std/archive'); " &
+    "const s = 'hello world, '.repeat(20); " &
+    "const b = a.decompress('" & f & "', a.compress('" & f & "', s)); " &
+    "let ok = b.length === s.length; " &
+    "for (let i = 0; i < s.length; i++) " &
+    "  if (b[i] !== s.charCodeAt(i)) { ok = false; break; } " &
+    "ok")
+
+test "diag gz compress only": check rtCompressOnly("gz") == "true"
+test "diag zz compress only": check rtCompressOnly("zz") == "true"
+test "diag lz4 compress only": check rtCompressOnly("lz4") == "true"
+test "diag bz2 compress only": check rtCompressOnly("bz2") == "true"
+test "diag br compress only": check rtCompressOnly("br") == "true"
+
+test "diag gz len only": check rtLenOnly("gz") == "true"
+test "diag zz len only": check rtLenOnly("zz") == "true"
+test "diag lz4 len only": check rtLenOnly("lz4") == "true"
+test "diag bz2 len only": check rtLenOnly("bz2") == "true"
+test "diag br len only": check rtLenOnly("br") == "true"
+
+test "diag gz full loop": check rtFull("gz") == "true"
+test "diag zz full loop": check rtFull("zz") == "true"
+test "diag lz4 full loop": check rtFull("lz4") == "true"
+test "diag bz2 full loop": check rtFull("bz2") == "true"
+test "diag br full loop": check rtFull("br") == "true"
+
+test "diag control loop no archive":
+  check runCode(
+    "const s = 'hello world, '.repeat(20); " &
+    "const bad = []; " &
+    "for (const f of ['gz','zz','lz4','bz2','br']) { " &
+    "  for (let i = 0; i < s.length; i++) " &
+    "    if (s.charCodeAt(i) !== s.charCodeAt(i)) { bad.push(f); break; } " &
+    "} " &
+    "JSON.stringify(bad)") == "[]"
+
 test "compress preserves NUL and high bytes":
   check runCode(
     "const a = require('std/archive'); " &
