@@ -180,6 +180,69 @@ test "diag3 for-of nested numeric over string":
     "} " &
     "sum") == "168350"
 
+# TEMP DIAGNOSTIC round 4: isolate the try/finally + while(true)
+# mimic ingredients against nested/single loops and order.
+test "diag4 try-finally plain plus nested":
+  check runCode(
+    "let sum = 0; " &
+    "try { sum += 1; } finally { sum += 2; } " &
+    "for (let k = 0; k < 5; k++) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168353"
+
+test "diag4 while-true break only plus nested":
+  check runCode(
+    "let sum = 0; " &
+    "while (true) { break; } " &
+    "for (let k = 0; k < 5; k++) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168350"
+
+test "diag4 try-catch while-true plus nested":
+  check runCode(
+    "let sum = 0; " &
+    "try { while (true) { break; } } catch (e) { sum += 99; } " &
+    "for (let k = 0; k < 5; k++) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168350"
+
+test "diag4 mimic plus single long loop":
+  check runCode(
+    "let sum = 0; " &
+    "try { while (true) { break; } } finally { sum += 1; } " &
+    "for (let i = 0; i < 1300; i++) sum += i; " &
+    "sum") == "844351"
+
+test "diag4 nested first then mimic":
+  check runCode(
+    "let sum = 0; " &
+    "for (let k = 0; k < 5; k++) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "try { while (true) { break; } } finally { sum += 1; } " &
+    "sum") == "168351"
+
+test "diag4 mimic empty finally plus nested":
+  check runCode(
+    "let sum = 0; " &
+    "try { while (true) { break; } } finally { } " &
+    "for (let k = 0; k < 5; k++) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168350"
+
+test "diag4 mimic counted while plus nested":
+  check runCode(
+    "let sum = 0; let n = 0; " &
+    "try { while (true) { n++; if (n > 2) break; } } finally { sum += 1; } " &
+    "for (let k = 0; k < 5; k++) { " &
+    "  for (let i = 0; i < 260; i++) sum += i; " &
+    "} " &
+    "sum") == "168351"
+
 test "compress preserves NUL and high bytes":
   check runCode(
     "const a = require('std/archive'); " &
