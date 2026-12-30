@@ -1116,6 +1116,50 @@ test "vancode js adapter: array defineProperty accessors and descriptors":
     out;
   """).output == "RangeError:boom"
 
+# TEMP DIAGNOSTIC (diag/arm-archive): isolate the ARM wrong-value
+# failure in the neg/not/typeof hot-loop test by ingredient.
+test "diag neg only in hot loop":
+  check runJsVanCode("""
+    var s = 0;
+    for (var i = 0; i < 20000; i++) { var x = -i; s += -x; }
+    s;
+  """).output == "199990000"
+
+test "diag not only in hot loop":
+  check runJsVanCode("""
+    var c = 0;
+    for (var i = 0; i < 20000; i++) { var x = -i; if (!x) c += 1000; }
+    c;
+  """).output == "1000"
+
+test "diag typeof only in hot loop":
+  check runJsVanCode("""
+    var s = 0;
+    for (var i = 0; i < 20000; i++) {
+      var x = -i; if (typeof x === "number") s += -x;
+    }
+    s;
+  """).output == "199990000"
+
+test "diag not-compare only in hot loop":
+  check runJsVanCode("""
+    var s = 0;
+    for (var i = 0; i < 20000; i++) {
+      var x = -i; if (!(x > 0)) s += -x;
+    }
+    s;
+  """).output == "199990000"
+
+test "diag typeof and not-compare in hot loop":
+  check runJsVanCode("""
+    var s = 0;
+    for (var i = 0; i < 20000; i++) {
+      var x = -i;
+      if (typeof x === "number" && !(x > 0)) s += -x;
+    }
+    s;
+  """).output == "199990000"
+
 test "vancode js adapter: core neg/not/typeof ops in hot loops":
   check runJsVanCode("""
     var s = 0;
