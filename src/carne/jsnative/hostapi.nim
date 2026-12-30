@@ -1329,6 +1329,41 @@ proc stringUnitsOf*(rt: Runtime, v: Value): seq[int32] =
   for i in 0 ..< n:
     result[i] = stringUnitAt(flat, i)
 
+proc appendUtf8(s: var string, cp: int32) =
+  if cp < 0x80:
+    s.add(chr(cp))
+  elif cp < 0x800:
+    s.add(chr(0xC0 or (cp shr 6)))
+    s.add(chr(0x80 or (cp and 0x3F)))
+  elif cp < 0x10000:
+    s.add(chr(0xE0 or (cp shr 12)))
+    s.add(chr(0x80 or ((cp shr 6) and 0x3F)))
+    s.add(chr(0x80 or (cp and 0x3F)))
+  else:
+    s.add(chr(0xF0 or (cp shr 18)))
+    s.add(chr(0x80 or ((cp shr 12) and 0x3F)))
+    s.add(chr(0x80 or ((cp shr 6) and 0x3F)))
+    s.add(chr(0x80 or (cp and 0x3F)))
+
+proc stringToWtf8*(rt: Runtime, v: Value): string =
+  ## UTF-8 encoding of a JS string's code units where lone
+  ## surrogates encode as their 3-byte CESU-8 form instead of
+  ## U+FFFD, so JSON serialization can escape them (`\uXXXX`)
+  ## like JS. Valid surrogate pairs encode as one code point.
+  let units = stringUnitsOf(rt, v)
+  result = newStringOfCap(units.len * 2)
+  var i = 0
+  while i < units.len:
+    let u = units[i]
+    if u >= 0xD800 and u <= 0xDBFF and i + 1 < units.len and
+        units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF:
+      result.appendUtf8(0x10000 + ((u - 0xD800) shl 10) +
+        (units[i + 1] - 0xDC00))
+      i += 2
+    else:
+      result.appendUtf8(u)
+      inc i
+
 proc stringFromUnits*(rt: Runtime, units: openArray[int32]): Value =
   if units.len == 0:
     return hostStringValue(rt, "")
@@ -1387,7 +1422,7 @@ proc valueToJsonNode*(rt: Runtime, v: Value, stack: var seq[uint64],
       return newJInt(int64(d))
     return newJFloat(d)
   if isCell(v) and kindOfCell(v) == cellString:
-    return newJString(asString(rt, v))
+    return newJString(stringToWtf8(rt, v))
   if isCell(v) and kindOfCell(v) == cellArray:
     let id = uint64(v)
     if id in stack:
