@@ -2056,6 +2056,25 @@ proc lookupMethodValue(ctx: Runtime, exception: ptr Value, obj: Value,
     return hit.value
   undefinedValue()
 
+proc pushStringCodePoints(rt: Runtime, arr, v: Value) =
+  ## Pushes v's code points (surrogate pairs combined, lone
+  ## surrogates kept single) onto arr. Caller roots arr.
+  let units = stringUnitsOf(rt, v)
+  var i = 0
+  while i < units.len:
+    var grp: array[2, int32]
+    var n = 1
+    grp[0] = units[i]
+    if units[i] >= 0xD800 and units[i] <= 0xDBFF and i + 1 < units.len and
+        units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF:
+      grp[1] = units[i + 1]
+      n = 2
+    let cv = stringFromUnits(rt, grp[0 ..< n])
+    discard pushRoot(rt, cv)
+    arrayPush(arr, cv)
+    discard popRoot(rt)
+    i += n
+
 proc implSysIterableToArray*(ctx: Runtime, exception: ptr Value,
     v: Value): Value =
   ## Materialize an iterable into an array for of-loops: arrays pass
@@ -2076,11 +2095,7 @@ proc implSysIterableToArray*(ctx: Runtime, exception: ptr Value,
   if isStringCellValue(v):
     let arr = newArrayValue(ctx, 0)
     discard pushRoot(ctx, arr)
-    for i in 0 ..< stringLength(v):
-      let ch = stringCharAt(ctx, v, int64(i))
-      discard pushRoot(ctx, ch)
-      arrayPush(arr, ch)
-      discard popRoot(ctx)
+    pushStringCodePoints(ctx, arr, v)
     discard popRoot(ctx)
     return arr
   let iterFn = lookupMethodValue(ctx, exception, v, "@@iterator")
@@ -3350,14 +3365,9 @@ proc implsysArrayFrom*(ctx: Runtime, exception: ptr Value, x: Value): Value =
     return arr
   if isStringCellValue(x):
     let flat = flattenString(ctx, x)
-    let n = stringLength(flat)
-    let arr = newArrayValue(ctx, n)
+    let arr = newArrayValue(ctx, 0)
     discard pushRoot(ctx, arr)
-    for i in 0 ..< n:
-      let cv = stringCharAt(ctx, flat, int64(i))
-      discard pushRoot(ctx, cv)
-      arrayPush(arr, cv)
-      discard popRoot(ctx)
+    pushStringCodePoints(ctx, arr, flat)
     discard popRoot(ctx)
     return arr
   if isObjectValue(x):
@@ -5775,21 +5785,35 @@ proc strSplitImpl(p: ProcessState, rt: Runtime,
   let s = asString(rt, args[0])
   let sep = if argc > 1 and not isUndefined(args[1]): jsDisplayString(rt, args[1]) else: ""
   let limit = if argc > 2 and not isUndefined(args[2]): toIntIndex(args[2]) else: 0
-  var parts: seq[string] = @[]
   if sep.len == 0:
-    for ch in s:
-      parts.add($ch)
-  else:
-    var startPos = 0
-    while true:
-      let found = s.find(sep, startPos)
-      if found < 0:
-        parts.add(s[startPos ..< s.len])
-        break
-      parts.add(s[startPos ..< found])
-      startPos = found + sep.len
-      if limit > 0 and parts.len >= limit:
-        break
+    # JS split("") yields UTF-16 code units (lone surrogates stay
+    # single-unit strings), not host-string bytes or code points.
+    let units = stringUnitsOf(rt, args[0])
+    var upto = units.len
+    if limit > 0 and upto > limit:
+      upto = limit
+    let arr = newArrayValue(rt, upto)
+    discard pushRoot(rt, arr)
+    for i in 0 ..< upto:
+      let one: array[1, int32] = [units[i]]
+      let pv = stringFromUnits(rt, one)
+      discard pushRoot(rt, pv)
+      arrayPush(arr, pv)
+      discard popRoot(rt)
+    discard popRoot(rt)
+    outValue[] = arr
+    return 1
+  var parts: seq[string] = @[]
+  var startPos = 0
+  while true:
+    let found = s.find(sep, startPos)
+    if found < 0:
+      parts.add(s[startPos ..< s.len])
+      break
+    parts.add(s[startPos ..< found])
+    startPos = found + sep.len
+    if limit > 0 and parts.len >= limit:
+      break
   if limit > 0 and parts.len > limit:
     parts.setLen(limit)
   let arr = newArrayValue(rt, parts.len)
@@ -5838,13 +5862,33 @@ proc strLowerImpl(p: ProcessState, rt: Runtime,
   outValue[] = hostStringValue(rt, s)
   return 1
 
+proc isJsWhitespaceUnit(u: int32): bool {.inline.} =
+  ## ECMAScript WhiteSpace + LineTerminator code units (all BMP).
+  u in {0x0009'i32, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x00A0,
+      0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF} or
+    (u >= 0x2000 and u <= 0x200A)
+
+proc jsTrimValue(rt: Runtime, v: Value,
+    leading, trailing: bool): Value =
+  ## Trims JS whitespace by code unit (Nim `strip` is ASCII-only).
+  let units = stringUnitsOf(rt, v)
+  var lo = 0
+  var hi = units.len
+  if leading:
+    while lo < hi and isJsWhitespaceUnit(units[lo]):
+      inc lo
+  if trailing:
+    while hi > lo and isJsWhitespaceUnit(units[hi - 1]):
+      dec hi
+  stringFromUnits(rt, units[lo ..< hi])
+
 proc strTrimImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
   outValue: ptr Value): cint =
   discard p
   if argc < 1 or not isStringCellValue(args[0]):
     return 0
-  outValue[] = hostStringValue(rt, asString(rt, args[0]).strip())
+  outValue[] = jsTrimValue(rt, args[0], true, true)
   return 1
 
 proc strStartsWithImpl(p: ProcessState, rt: Runtime,
@@ -6585,7 +6629,7 @@ proc strTrimStartImpl(p: ProcessState, rt: Runtime,
   discard p
   if argc < 1 or not isStringCellValue(args[0]):
     return 0
-  outValue[] = hostStringValue(rt, asString(rt, args[0]).strip(leading = true, trailing = false))
+  outValue[] = jsTrimValue(rt, args[0], true, false)
   return 1
 
 proc strTrimLeftImpl(p: ProcessState, rt: Runtime,
@@ -6594,7 +6638,7 @@ proc strTrimLeftImpl(p: ProcessState, rt: Runtime,
   discard p
   if argc < 1 or not isStringCellValue(args[0]):
     return 0
-  outValue[] = hostStringValue(rt, asString(rt, args[0]).strip(leading = true, trailing = false))
+  outValue[] = jsTrimValue(rt, args[0], true, false)
   return 1
 
 proc strTrimEndImpl(p: ProcessState, rt: Runtime,
@@ -6603,7 +6647,7 @@ proc strTrimEndImpl(p: ProcessState, rt: Runtime,
   discard p
   if argc < 1 or not isStringCellValue(args[0]):
     return 0
-  outValue[] = hostStringValue(rt, asString(rt, args[0]).strip(leading = false, trailing = true))
+  outValue[] = jsTrimValue(rt, args[0], false, true)
   return 1
 
 proc strTrimRightImpl(p: ProcessState, rt: Runtime,
@@ -6612,7 +6656,7 @@ proc strTrimRightImpl(p: ProcessState, rt: Runtime,
   discard p
   if argc < 1 or not isStringCellValue(args[0]):
     return 0
-  outValue[] = hostStringValue(rt, asString(rt, args[0]).strip(leading = false, trailing = true))
+  outValue[] = jsTrimValue(rt, args[0], false, true)
   return 1
 
 proc strPadStartImpl(p: ProcessState, rt: Runtime,
