@@ -36,6 +36,26 @@ proc implsysJsonParse*(ctx: Runtime, exception: ptr Value, s: string): Value =
     return throwError(ctx, "JSON.parse: " & e.msg, exception,
       "SyntaxError")
 
+proc escapeJsonLoneSurrogates(s: string): string =
+  ## Rewrites CESU-8 lone-surrogate sequences (ED A0..ED BF ..) in
+  ## serialized JSON to `\uXXXX` escapes, matching JS
+  ## JSON.stringify. Valid UTF-8 never contains those sequences.
+  result = newStringOfCap(s.len)
+  var i = 0
+  while i < s.len:
+    if s[i] == '\xED' and i + 2 < s.len and
+        s[i + 1] >= '\xA0' and s[i + 1] <= '\xBF' and
+        s[i + 2] >= '\x80' and s[i + 2] <= '\xBF':
+      let cp = ((ord(s[i]) and 0x0F) shl 12) or
+        ((ord(s[i + 1]) and 0x3F) shl 6) or (ord(s[i + 2]) and 0x3F)
+      result.add("\\u")
+      for shift in [12, 8, 4, 0]:
+        result.add("0123456789abcdef"[(cp shr shift) and 0xF])
+      i += 3
+    else:
+      result.add(s[i])
+      inc i
+
 proc implsysJsonStringify*(ctx: Runtime, exception: ptr Value, v: Value): Value =
   if isBigIntValue(ctx, v):
     return throwError(ctx,
@@ -49,7 +69,8 @@ proc implsysJsonStringify*(ctx: Runtime, exception: ptr Value, v: Value): Value 
     elif node == nil:
       undefinedValue()
     else:
-      hostStringValue(ctx, ojson.toJson(node))
+      hostStringValue(ctx,
+        escapeJsonLoneSurrogates(ojson.toJson(node)))
   except CatchableError as e:
     return throwError(ctx, "JSON.stringify: " & e.msg, exception,
       "TypeError")
