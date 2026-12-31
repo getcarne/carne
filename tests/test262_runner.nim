@@ -11,8 +11,11 @@
 # completes without an uncaught exception; `negative` tests must
 # throw the declared error type at the declared phase. Module-flag
 # tests are skipped (static ESM is a deliberate rejection in Carne),
-# as are async tests (no `print` capture yet) and tests tagged with
-# denied features.
+# as are tests tagged with denied features. Async tests use the
+# harness `doneprintHandle.js` `$DONE`, whose `print` markers
+# (`Test262:AsyncTestComplete` / `Test262:AsyncTestFailure`) are
+# read from the run's captured console output; never calling
+# `$DONE` classifies as `async-not-completed`.
 #
 # CLI:
 #   test262_runner [--root DIR] [--mode run|parse] [--max N]
@@ -49,6 +52,9 @@ type
 const deferredHostMsg = "Test262HostSkip:"
 
 const builtinDenyFeatures = ["IsHTMLDDA", "tail-call-optimization"]
+
+const asyncCompleteMsg = "Test262:AsyncTestComplete"
+const asyncFailureMsg = "Test262:AsyncTestFailure"
 
 const hostStub = """
 var $262 = {
@@ -220,10 +226,6 @@ proc runOne*(root, relPath: string, mode: string,
     result.verdict = "skip"
     result.category = "skip-module"
     return
-  if "async" in meta.flags:
-    result.verdict = "skip"
-    result.category = "skip-async"
-    return
   for f in meta.features:
     if f in denyFeatures:
       result.verdict = "skip"
@@ -281,10 +283,12 @@ proc runOne*(root, relPath: string, mode: string,
   var parseMsg = ""
   var uncaught = ""
   var exitCode = 0
+  var printed = ""
   try:
     let res = runJsVanCode(code, sourceURL = relPath)
     uncaught = res.uncaught
     exitCode = res.exitCode
+    printed = res.printed
   except JsParseError as e:
     parseFailed = true
     parseMsg = e.msg
@@ -329,6 +333,35 @@ proc runOne*(root, relPath: string, mode: string,
 
   if exitCode != 0 and uncaught.len == 0:
     uncaught = "exit code " & $exitCode
+
+  if "async" in meta.flags:
+    # Async completion protocol via the harness $DONE print
+    # markers in captured console output: failure marker fails,
+    # completion marker passes (negatives: completion means the
+    # expected throw never happened), and no marker with no
+    # uncaught means $DONE was never called.
+    if asyncFailureMsg in printed:
+      result.verdict = "fail"
+      result.category = "runtime-error"
+      for line in printed.splitLines():
+        if asyncFailureMsg in line:
+          result.msg = line
+          break
+      return
+    if asyncCompleteMsg in printed:
+      if isNegative:
+        result.verdict = "fail"
+        result.category = "negative-not-thrown"
+        result.msg = "async test completed without throwing"
+      else:
+        result.verdict = "pass"
+        result.category = "pass"
+      return
+    if uncaught.len == 0 and not isNegative:
+      result.verdict = "fail"
+      result.category = "async-not-completed"
+      result.msg = "$DONE never called"
+      return
 
   if isNegative:
     # runtime (or resolution, treated as runtime here) negatives

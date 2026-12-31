@@ -1301,7 +1301,8 @@ proc runJsVanCode*(code: string, allowExprResult: bool = true,
     sourceURL = "<vancode>", baseDir = "",
     compat = false, stdHome = "",
     argv: seq[string] = @[]): tuple[output: string, status: int32,
-      uncaught: string, exitCode: int, loopCreated: bool] =
+      uncaught: string, exitCode: int, loopCreated: bool,
+      printed: string] =
   ## Parse, compile, load, and run a JS subset program through the vancode
   ## native library with native CommonJS module support. Returns the
   ## display string of the completion value on return/done when
@@ -1313,4 +1314,5 @@ proc runJsVanCode*(code: string, allowExprResult: bool = true,
     cast[pointer](jsResolveHostIntrinsic), argv,
     jsAsyncMint, jsAsyncSettle, jsAsyncSuspended,
     resolve2 = jsResolveHostCall2)
-  (res.output, res.status, res.uncaught, res.exitCode, res.loopCreated)
+  (res.output, res.status, res.uncaught, res.exitCode, res.loopCreated,
+    res.printed)

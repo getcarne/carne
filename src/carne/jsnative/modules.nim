@@ -40,6 +40,8 @@ type
     uncaught*: string
     exitCode*: int
     loopCreated*: bool
+    printed*: string
+      ## Captured console output (same lines written to stdout).
 
   NativeLoader = ref object
     script: Script
@@ -1228,6 +1230,7 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
       result.uncaught = formatThrown(rt, res.result)
   finally:
     result.loopCreated = process.loop != nil
+    result.printed = process.printBuffer
     jsPromises.destroySuspendedTasks(process)
     closeRuntimeSession(session)
 

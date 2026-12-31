@@ -7533,13 +7533,15 @@ proc makeSysConsoleLogProc*(p: ProcessState): HostProcImpl =
   ## space-joined line (kind 0 = stdout, 1 = stderr).
   result = proc (rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint =
-    discard p
     let rt = cast[Runtime](rtPtr)
     var parts: seq[string] = @[]
     if argc >= 1 and args != nil and isArrayValue(args[0]):
       for i in 0 ..< arrayLength(args[0]):
         parts.add(jsDisplayString(rt, arrayGet(args[0], i)))
     let line = parts.join(" ")
+    if p != nil and p.printBuffer.len < 262144:
+      p.printBuffer.add(line)
+      p.printBuffer.add('\n')
     let toErr = argc >= 2 and args != nil and isInt32(args[1]) and
       asInt32(args[1]) != 0
     if toErr:

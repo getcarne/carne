@@ -237,6 +237,26 @@ suite "test262":
       removeFile(root / tmpRel)
       check bad.verdict == "fail"
       check bad.category == "runtime-error"
+      # Async protocol: $DONE() completion passes, $DONE(error)
+      # fails as runtime-error, never calling $DONE fails as
+      # async-not-completed (synthetic files, cleaned up).
+      let asyncHead = "/*---\nflags: [async]\n---*/\n"
+      writeFile(root / tmpRel, asyncHead &
+        "Promise.resolve().then(function () { $DONE(); });\n")
+      let aOk = runOne(root, tmpRel, "run", @[])
+      check aOk.verdict == "pass"
+      writeFile(root / tmpRel, asyncHead &
+        "Promise.resolve().then(function () { $DONE(new Error('boom')); });\n")
+      let aBad = runOne(root, tmpRel, "run", @[])
+      removeFile(root / tmpRel)
+      check aBad.verdict == "fail"
+      check aBad.category == "runtime-error"
+      writeFile(root / tmpRel, asyncHead &
+        "Promise.resolve().then(function () {});\n")
+      let aNever = runOne(root, tmpRel, "run", @[])
+      removeFile(root / tmpRel)
+      check aNever.verdict == "fail"
+      check aNever.category == "async-not-completed"
       # Denied features skip without executing (this file segfaults
       # the engine in-process when actually run).
       let tco = runOne(root,

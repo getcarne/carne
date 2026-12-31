@@ -196,6 +196,9 @@ type
       ## Lazily built `Function` singleton constructor cell.
     functionProto*: Value
       ## The Function singleton's prototype object (Function.prototype).
+    printBuffer*: string
+      ## Captured console output lines (capped), surfaced on the
+      ## run result for embedders (test262 $DONE markers).
     bigIntCtor*: Value
       ## Lazily built `BigInt` singleton constructor cell; empty until
       ## first `BigInt` global initialization.
