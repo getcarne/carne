@@ -5530,13 +5530,24 @@ proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
       raise err(p.peek(), "rest element must be last in a pattern")
     if p.peek().kind == tkOp and p.peek().s == "...":
       discard p.next()
-      let rt = p.next()
-      if rt.kind != tkIdent:
-        raise err(rt, "expected identifier after '...' in pattern")
       let kl = ast.newTree(nkArray)
       for k in keys: kl.add(k)
-      stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col),
-        patOpNode("objRest", src, kl)))
+      let restNode = patOpNode("objRest", src, kl)
+      if mode == pbAssign:
+        # Rest target may be a member reference (`{...o.x} = obj`).
+        let tgt = p.parsePostfix(p.parsePrimary())
+        if tgt.kind == nkIdent:
+          stmts.add(bindNode(mode, tgt, restNode))
+        elif tgt.kind in {nkDot, nkBracket}:
+          stmts.add(bindNode(pbAssign, tgt, restNode))
+        else:
+          raise err(p.peek(), "invalid assignment target in pattern")
+      else:
+        let rt = p.next()
+        if rt.kind != tkIdent:
+          raise err(rt, "expected identifier after '...' in pattern")
+        stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col),
+          restNode))
       restSeen = true
       if p.atPunct(","):
         discard p.next()
@@ -5590,12 +5601,28 @@ proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
           stmts.add(bindNode(pbLet, ntId, desugarPatDefault(bound, dflt)))
         for s in sub: stmts.add(s)
       else:
-        let vt = p.next()
-        if vt.kind != tkIdent:
-          raise err(vt, "expected identifier or pattern after ':' " &
-            "in pattern")
-        p.patBindName(mode, stmts, vt, patRead(src, keyNode),
-          p.patDefault())
+        if mode == pbAssign:
+          # Assignment value target: identifier or member reference.
+          let tgt = p.parsePostfix(p.parsePrimary())
+          let read = patRead(src, keyNode)
+          if tgt.kind == nkIdent:
+            let vt = Tok(kind: tkIdent, s: tgt.ident, ln: tgt.ln,
+              col: tgt.col)
+            p.patBindName(mode, stmts, vt, read, p.patDefault())
+          elif tgt.kind in {nkDot, nkBracket}:
+            let dflt = p.patDefault()
+            let val = if dflt == nil: read
+              else: desugarPatDefault(read, dflt)
+            stmts.add(bindNode(pbAssign, tgt, val))
+          else:
+            raise err(p.peek(), "invalid assignment target in pattern")
+        else:
+          let vt = p.next()
+          if vt.kind != tkIdent:
+            raise err(vt, "expected identifier or pattern after ':' " &
+              "in pattern")
+          p.patBindName(mode, stmts, vt, patRead(src, keyNode),
+            p.patDefault())
     else:
       # shorthand `{a}` or `{a = dflt}` (idents only, like JS)
       if kt.kind != tkIdent:
@@ -5644,10 +5671,20 @@ proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
         stmts.add(bindNode(pbLet, ntId, tail))
         for s in sub: stmts.add(s)
       else:
-        let rt = p.next()
-        if rt.kind != tkIdent:
-          raise err(rt, "expected identifier after '...' in pattern")
-        stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col), tail))
+        if mode == pbAssign:
+          # Rest target may be a member reference (`[...o.x] = arr`).
+          let tgt = p.parsePostfix(p.parsePrimary())
+          if tgt.kind == nkIdent:
+            stmts.add(bindNode(mode, tgt, tail))
+          elif tgt.kind in {nkDot, nkBracket}:
+            stmts.add(bindNode(pbAssign, tgt, tail))
+          else:
+            raise err(p.peek(), "invalid assignment target in pattern")
+        else:
+          let rt = p.next()
+          if rt.kind != tkIdent:
+            raise err(rt, "expected identifier after '...' in pattern")
+          stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col), tail))
       restSeen = true
       if p.atPunct(","):
         discard p.next()
@@ -5680,10 +5717,26 @@ proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
         stmts.add(bindNode(pbLet, ntId, desugarPatDefault(read, dflt)))
       for s in sub: stmts.add(s)
     else:
-      let et = p.next()
-      if et.kind != tkIdent:
-        raise err(et, "expected identifier or pattern in array pattern")
-      p.patBindName(mode, stmts, et, read, p.patDefault())
+      if mode == pbAssign:
+        # Assignment element: identifier or member target
+        # (`o.x`, `target().q`, `a[i]`).
+        let tgt = p.parsePostfix(p.parsePrimary())
+        if tgt.kind == nkIdent:
+          let et = Tok(kind: tkIdent, s: tgt.ident, ln: tgt.ln,
+            col: tgt.col)
+          p.patBindName(mode, stmts, et, read, p.patDefault())
+        elif tgt.kind in {nkDot, nkBracket}:
+          let dflt = p.patDefault()
+          let val = if dflt == nil: read
+            else: desugarPatDefault(read, dflt)
+          stmts.add(bindNode(pbAssign, tgt, val))
+        else:
+          raise err(p.peek(), "invalid assignment target in pattern")
+      else:
+        let et = p.next()
+        if et.kind != tkIdent:
+          raise err(et, "expected identifier or pattern in array pattern")
+        p.patBindName(mode, stmts, et, read, p.patDefault())
     inc idx
     if p.atPunct(","):
       discard p.next()

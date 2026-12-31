@@ -378,6 +378,13 @@ test "vancode syntax: pattern assignment in expression positions":
   check runJsVanCode("let a; function f(v) { return v; } f([a] = [9]); a;").output == "9"
   check runJsVanCode("let x = 1; let o = {x: 0}; o.x = ({x} = {x: 4}); x;").output == "4"
 
+test "vancode syntax: member targets in assignment patterns":
+  check runJsVanCode("const o = {x: 0}; [o.x] = [5]; o.x;").output == "5"
+  check runJsVanCode("const arr = [0]; [arr[0]] = [7]; arr[0];").output == "7"
+  check runJsVanCode("const o = {}; ({a: o.x} = {a: 9}); o.x;").output == "9"
+  check runJsVanCode("const o = {}; [...o.rest] = [1, 2]; o.rest.join(',');").output == "1,2"
+  check runJsVanCode("const o = {}; ({...o.rest} = {a: 1, b: 2}); o.rest.a + ':' + o.rest.b;").output == "1:2"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
