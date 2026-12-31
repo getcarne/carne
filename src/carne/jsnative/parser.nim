@@ -307,6 +307,18 @@ type
       ## 1 inside a generator function/method body (`yield` allowed),
       ## 0 elsewhere. Reset at every function boundary like asyncDepth.
       ## Set when a top-level (depth 0) await was parsed.
+    arrowDepth: int
+      ## >0 inside arrow bodies (arguments reads rewrite to the
+      ## enclosing function's captured temp, like JS lexical scope).
+    argTemp: string
+      ## Temp ident holding the innermost non-arrow function's
+      ## `arguments` array (materialized by body prologue on demand).
+    argTempUsed: bool
+      ## An arrow in the current function referenced `argTemp`.
+    argOffset: int
+      ## Hidden leading slots in the innermost function's frame
+      ## (0 plain, 1 method `__this`, 2 ctor `__this`+`__newTarget`)
+      ## that `arguments` reads must skip.
 
 proc lineContext*(src: string, ln, col: int, maxContext = 80): string =
   ## Source window around (`ln`, `col`) with a `^` caret marker.
@@ -2303,7 +2315,9 @@ proc parseTaggedTemplate(p: var Parser, tok: Tok):
       var sub = Parser(src: text, pos: 0, ln: tok.ln, col: tok.col,
         regexAllowed: true, asyncDepth: p.asyncDepth,
         genDepth: p.genDepth,
-        allowTopAwait: p.allowTopAwait, tyEnv: p.tyEnv)
+        allowTopAwait: p.allowTopAwait, tyEnv: p.tyEnv,
+        arrowDepth: p.arrowDepth, argTemp: p.argTemp,
+        argOffset: p.argOffset)
       let e = sub.parseExpr()
       if sub.hasTopAwait:
         p.hasTopAwait = true
@@ -2351,7 +2365,9 @@ proc parseTemplateLit(p: var Parser, inner: string, ln, col: int): Node =
       var sub = Parser(src: text, pos: 0, ln: ln, col: col,
         regexAllowed: true, asyncDepth: p.asyncDepth,
         genDepth: p.genDepth,
-        allowTopAwait: p.allowTopAwait, tyEnv: p.tyEnv)
+        allowTopAwait: p.allowTopAwait, tyEnv: p.tyEnv,
+        arrowDepth: p.arrowDepth, argTemp: p.argTemp,
+        argOffset: p.argOffset)
       let e = sub.parseExpr()
       if sub.hasTopAwait:
         p.hasTopAwait = true
@@ -2584,7 +2600,9 @@ proc parseArrow(p: var Parser, nameOpt: Node): Node =
   let savedAsync = p.asyncDepth
   let savedArrowFunc = p.funcDepth
   let savedGenArrow = p.genDepth
+  let savedArrowDepth = p.arrowDepth
   inc p.funcDepth
+  inc p.arrowDepth
   p.asyncDepth = if isAsync: 1 else: 0
   p.genDepth = 0
   # Hoists produced while parsing the body belong to the body (nested
@@ -2619,6 +2637,7 @@ proc parseArrow(p: var Parser, nameOpt: Node): Node =
   p.asyncDepth = savedAsync
   p.funcDepth = savedArrowFunc
   p.genDepth = savedGenArrow
+  p.arrowDepth = savedArrowDepth
   p.tyEnv = savedEnv
   let name =
     if nameOpt != nil: nameOpt
@@ -2873,11 +2892,28 @@ proc parsePrimary(p: var Parser): Node =
       return ast.newFloatLit(NaN)
     if t.s == "Infinity" and t.s notin p.tyEnv:
       return ast.newFloatLit(Inf)
-    # Libsystem singletons (Math, JSON, Object, Date, console, ...)
-    # and the Promise constructor are ordinary module globals
-    # initialized by the loader (declareSystemGlobals); plain ident
-    # resolution finds them, user bindings shadow per JS rules.
-    result = ast.newIdent(t.s, t.ln, t.col)
+    if t.s == "arguments":
+      # `arguments` reads: in arrows, the enclosing non-arrow
+      # function's captured temp (lexical scope); in methods/ctors,
+      # the frame's arguments minus hidden leading slots. Writes
+      # (assignment/update targets) keep the plain ident.
+      let nx = p.peek()
+      let isTarget = nx.kind == tkOp and nx.s in
+        ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=",
+         "<<=", ">>=", ">>>=", "||=", "&&=", "??=", "++", "--"]
+      if not isTarget and p.arrowDepth > 0 and p.argTemp.len > 0:
+        p.argTempUsed = true
+        result = ast.newIdent(p.argTemp, t.ln, t.col)
+      elif not isTarget and p.argOffset > 0:
+        result = ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
+          ast.newIdent("arguments", t.ln, t.col),
+          ast.newIntLit(int64(p.argOffset)))
+    if result == nil:
+      # Libsystem singletons (Math, JSON, Object, Date, console, ...)
+      # and the Promise constructor are ordinary module globals
+      # initialized by the loader (declareSystemGlobals); plain ident
+      # resolution finds them, user bindings shadow per JS rules.
+      result = ast.newIdent(t.s, t.ln, t.col)
   of tkTypeof:
     discard p.next()
     # vancode's `typeof` prefix evaluates and discards (pushes nothing),
@@ -4498,10 +4534,21 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       let savedFunc = p.funcDepth
       let savedGen = p.genDepth
       let savedCtorDepth = p.ctorDepth
+      let savedArgTemp = p.argTemp
+      let savedArgUsed = p.argTempUsed
+      let savedArgOffset = p.argOffset
+      let savedArrowDepth = p.arrowDepth
       inc p.funcDepth
       p.ctorDepth = 0
       p.asyncDepth = if isAsync: 1 else: 0
       p.genDepth = if isGen: 1 else: 0
+      # Fresh arguments capture context for arrows nested in this
+      # body (generator bodies keep the plain ident: their frame
+      # shape differs and arrow capture is not modelled there).
+      p.argTemp = if isGen: "" else: p.freshTmp("aargs").ident
+      p.argTempUsed = false
+      p.argOffset = 0
+      p.arrowDepth = 0
       # As in parseArrow: body-local hoists stay in the body;
       # enclosing-statement hoists stay pending outside.
       let savedHoists = p.hoists
@@ -4521,7 +4568,15 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       for i in countdown(leftovers.len - 1, 0):
         b.children.insert(leftovers[i], 0)
       if not isGen:
-        prependStmts(b, paramHoists & paramPrologue(specs))
+        var prologue = paramHoists & paramPrologue(specs)
+        if p.argTempUsed:
+          # An inner arrow captured `arguments`: materialize it
+          # once here (lexical capture reads this temp).
+          prologue.insert(ast.newTree(nkLet, ast.newTree(nkBlock,
+            ast.newTree(nkIdentDefs,
+              ast.newIdent(p.argTemp), ast.newEmpty(),
+              ast.newIdent("arguments")))), 0)
+        prependStmts(b, prologue)
       p.hoists = savedHoists
       p.loopDepth = saved
       p.labels = savedLabels
@@ -4530,6 +4585,10 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       p.funcDepth = savedFunc
       p.genDepth = savedGen
       p.ctorDepth = savedCtorDepth
+      p.argTemp = savedArgTemp
+      p.argTempUsed = savedArgUsed
+      p.argOffset = savedArgOffset
+      p.arrowDepth = savedArrowDepth
       p.tyEnv = savedEnv
       b
   if isGen:
@@ -5615,18 +5674,35 @@ proc parseClassMethodBody(p: var Parser, specs: seq[ParamSpec],
   let savedAsync = p.asyncDepth
   let savedFunc = p.funcDepth
   let savedGen = p.genDepth
+  let savedArgTemp = p.argTemp
+  let savedArgUsed = p.argTempUsed
+  let savedArgOffset = p.argOffset
+  let savedArrowDepth = p.arrowDepth
   inc p.funcDepth
   p.loopDepth = 0
   p.labels = @[]
   p.tryDefer = 0
   p.asyncDepth = if isAsyncM: 1 else: 0
   p.genDepth = if isGenM: 1 else: 0
+  # Arguments capture context: hidden slots are `__this` (and
+  # `__newTarget` in ctors); generator methods keep the plain
+  # ident (their body-proc frame shape differs).
+  p.argTemp = if isGenM: "" else: p.freshTmp("aargs").ident
+  p.argTempUsed = false
+  p.argOffset = if isGenM: 0 else: (if p.ctorDepth > 0: 2 else: 1)
+  p.arrowDepth = 0
   for spec in specs:
     if spec.kind == pkPattern:
       p.recordPatNames(spec.patStmts)
     else:
       p.tyEnv[spec.name] = jtUnknown
   let b = p.parseBlock()
+  if p.argTempUsed:
+    prependStmts(b, @[ast.newTree(nkLet, ast.newTree(nkBlock,
+      ast.newTree(nkIdentDefs, ast.newIdent(p.argTemp),
+        ast.newEmpty(),
+        ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
+          ast.newIdent("arguments"), ast.newIntLit(int64(p.argOffset))))))])
   p.loopDepth = savedDepth
   p.labels = savedLabels
   p.tryDefer = savedDefer
@@ -5634,6 +5710,10 @@ proc parseClassMethodBody(p: var Parser, specs: seq[ParamSpec],
   p.asyncDepth = savedAsync
   p.funcDepth = savedFunc
   p.genDepth = savedGen
+  p.argTemp = savedArgTemp
+  p.argTempUsed = savedArgUsed
+  p.argOffset = savedArgOffset
+  p.arrowDepth = savedArrowDepth
   b
 
 proc parseClassMember(p: var Parser): Node =

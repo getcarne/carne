@@ -329,6 +329,13 @@ test "vancode syntax: compound assignment evaluates target once":
   check runJsVanCode("let m = 0; function g() { m++; return 0; } const o = [0]; o[g()] ||= 7; m + ':' + o[0];").output == "1:7"
   check runJsVanCode("const o = {x: 1}; o.x += (o.x = 10); o.x;").output == "20"
 
+test "vancode syntax: arguments in methods, ctors and arrows":
+  check runJsVanCode("class C { m(a) { return arguments[0] + ':' + arguments.length; } } new C().m(42);").output == "42:1"
+  check runJsVanCode("class C { constructor(a) { this.n = arguments.length; } } new C(1, 2).n;").output == "2"
+  check runJsVanCode("function outer() { return (() => arguments[0] + ':' + arguments.length)(); } outer(7, 8);").output == "7:2"
+  check runJsVanCode("class C { m(a, b) { const f = () => arguments[0] + ',' + arguments[1]; return f(); } } new C().m(3, 4);").output == "3,4"
+  check runJsVanCode("class C { m() { return arguments.length; } } new C().m(1, 2, 3);").output == "3"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

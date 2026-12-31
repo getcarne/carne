@@ -656,10 +656,12 @@ block extendVanCodeForJs:
           ast.newIdent(if isAsync: "__sysGenCreateMA"
             else: "__sysGenCreateM"),
           ast.newIdent(memberName), ast.newIdent("this"), argArr)
-      elif memberHasRestPack(memberBody):
-        # Rest tail: forward every argument through the apply
-        # wrapper (declared-slot forwarding truncates). The packed
-        # array prepends `this` for the member proc's hidden slot.
+      elif memberHasRestPack(memberBody) or
+          memberUsesArguments(memberBody):
+        # Rest tail / `arguments` reads: forward every argument
+        # through the apply wrapper (declared-slot forwarding
+        # truncates). The packed array prepends `this` for the
+        # member proc's hidden slot.
         let packedAll = ast.newTree(nkPatOp, ast.newIdent("arrConcat"),
           ast.newTree(nkArray, ast.newIdent("this")),
           ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
