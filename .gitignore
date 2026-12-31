@@ -4,6 +4,7 @@ nimblecache/
 htmldocs/
 testresults/
 /tests/*
+/tests/test262/
 !/tests/*.nim
 !/tests/*.nims
 !/tests/fixtures/
