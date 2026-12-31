@@ -5067,9 +5067,38 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
           if p.peek().kind == tkOp and p.peek().s == "*":
             discard p.next()
             isGenInit = true
+          var innerName: Node = nil
+          if p.peek().kind == tkIdent:
+            # Named function expression (`let f = function g() {...}`):
+            # keep the proc named by the declaration (like the
+            # anonymous path); the inner name becomes a body-local
+            # binding initialized from it below (JS scopes the name
+            # to the function body, where recursion references it).
+            let nt = p.next()
+            innerName = ast.newIdent(nt.s, nt.ln, nt.col)
           flushLet()
-          outStmts.add(p.parseFunctionDecl(nameNode,
-            isAsync = isAsyncDecl, isGen = isGenInit))
+          let procNode = p.parseFunctionDecl(nameNode,
+            isAsync = isAsyncDecl, isGen = isGenInit)
+          outStmts.add(procNode)
+          if innerName != nil and innerName.ident != nameNode.ident:
+            var shadowed = false
+            try:
+              for c in procNode[2]:
+                if c.kind == nkIdentDefs and c.len > 0 and
+                    c[0].kind == nkIdent and c[0].ident == innerName.ident:
+                  shadowed = true
+            except Defect:
+              discard
+            if not shadowed:
+              let innerBind = ast.newTree(nkLet, ast.newTree(nkBlock,
+                ast.newTree(nkIdentDefs, innerName, ast.newEmpty(),
+                  copyTree(nameNode))))
+              if isGenInit:
+                # Generator body proc was just hoisted by
+                # parseFunctionDecl; bind there (runs at first next()).
+                p.hoists[^1][^1].children.insert(innerBind, 0)
+              else:
+                procNode[^1].children.insert(innerBind, 0)
         elif p.isArrowAhead():
           flushLet()
           outStmts.add(p.parseArrow(nameNode))

@@ -245,6 +245,13 @@ test "vancode syntax: await/yield as sloppy identifiers":
   check runJsVanCode("function f(yield) { return yield; } f(9);").output == "9"
   check runJsVanCode("const o = {await: 1, yield: 2}; o.await + o.yield;").output == "3"
 
+test "vancode syntax: named function expressions (plain/async/generator)":
+  check runJsVanCode("const f = function g(n) { return n <= 0 ? 0 : g(n - 1) + 1; }; f(3);").output == "3"
+  check runJsVanCode("const f = function g() { return typeof g; }; f();").output == "function"
+  check runCodeEx("const f = async function g() { return await 5; }; await f();").output == "5"
+  check runJsVanCode("const f = function* g() { yield 1; yield 2; }; [...f()].join(',');").output == "1,2"
+  check runCodeEx("const f = async function* g() { yield 3; }; (await f().next()).value;").output == "3"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
