@@ -192,6 +192,10 @@ type
       ## Lazily built `Object` singleton constructor cell.
     objectProto*: Value
       ## The Object singleton's prototype object.
+    functionCtor*: Value
+      ## Lazily built `Function` singleton constructor cell.
+    functionProto*: Value
+      ## The Function singleton's prototype object (Function.prototype).
     bigIntCtor*: Value
       ## Lazily built `BigInt` singleton constructor cell; empty until
       ## first `BigInt` global initialization.

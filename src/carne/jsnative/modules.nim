@@ -484,7 +484,7 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
     for gname in ["Math", "JSON", "Object", "Array", "String", "Number",
         "Boolean", "console", "process", "globalThis", "Uint8Array",
         "Uint8ClampedArray", "ArrayBuffer", "RegExp", "DataView", "Date",
-        "BigInt", "Set", "Map", "Promise", "print", "sleep"]:
+        "BigInt", "Set", "Map", "Promise", "print", "sleep", "Function"]:
       let sym = loader.script.declareGlobal(module, gname, ttyAny)
       if sym != nil:
         singSyms.add((gname, sym.varSlot))
@@ -518,6 +518,8 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
           cell = libsystem.buildBooleanSingleton(loader.process, grt)
         of "Object":
           cell = libsystem.buildObjectSingleton(loader.process, grt)
+        of "Function":
+          cell = libsystem.buildFunctionSingleton(loader.process, grt)
         of "BigInt":
           cell = libsystem.buildBigIntSingleton(loader.process, grt)
         of "Set":

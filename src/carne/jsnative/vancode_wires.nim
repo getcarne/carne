@@ -696,6 +696,11 @@ block extendVanCodeForJs:
       let metaNameStr = if nameNode.kind == nkIdent: clsName else: ""
       let baseName = if baseNode.kind == nkIdent: baseNode.ident else: ""
       let baseIsExpr = baseNode.kind notin {nkEmpty, nkIdent}
+      let baseIsNull = baseNode.kind == nkNil
+        ## `class C extends null`: no super constructor exists, so
+        ## the ctor runs without a super call (return-override is
+        ## honored by the maker; `this` stays initialized here —
+        ## the spec TDZ-`this` ReferenceError is a known deviation).
       let bindBaseName = if baseNode.kind == nkIdent: baseName
         elif baseNode.kind == nkEmpty: "" else: clsName
       let cid = jsCid(line, col)
@@ -741,7 +746,7 @@ block extendVanCodeForJs:
       if ctorMember != nil:
         for s in ctorMember[1]:
           jsBindRefs(s, clsName, bindBaseName, true, false, sawSuper)
-        if bindBaseName.len > 0 and not sawSuper:
+        if bindBaseName.len > 0 and not sawSuper and not baseIsNull:
           unsupported(node, "derived class constructor must call " &
             "`super()` in the vancode engine (run without --vancode " &
             "to use JavaScriptCore)")
@@ -800,9 +805,22 @@ block extendVanCodeForJs:
       # Fields initialize right after `super()` in derived classes,
       # right at the top otherwise (JS field-init order).
       var ctorBody = ast.newTree(nkBlock)
-      if baseNode.kind == nkEmpty:
-        for s in initStmts: ctorBody.add(s)
-        for s in ctorInner: ctorBody.add(s)
+      if baseNode.kind == nkEmpty or baseIsNull:
+        if baseIsNull and ctorMember == nil:
+          # Default derived ctor forwards to `super(...)`; with a
+          # null superclass that is a TypeError at construction.
+          ctorBody.add(ast.newTree(nkThrow, ast.newTree(nkCall,
+            ast.newIdent("TypeError"),
+            ast.newStringLit("super constructor is not callable"))))
+        else:
+          for s in initStmts: ctorBody.add(s)
+          for s in ctorInner: ctorBody.add(s)
+          if baseIsNull:
+            # Reached only by falling off the end (explicit
+            # returns exit earlier): spec TDZ-`this` completion.
+            ctorBody.add(ast.newTree(nkThrow, ast.newTree(nkCall,
+              ast.newIdent("ReferenceError"),
+              ast.newStringLit("this is not defined"))))
       else:
         var superIdx = -1
         for i, s in ctorInner:

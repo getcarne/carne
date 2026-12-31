@@ -1935,6 +1935,90 @@ proc buildObjectSingleton*(p: ProcessState, rt: Runtime): Value =
   p.objectProto = proto
   ctor
 
+proc objectProtoOf(p: ProcessState, rt: Runtime): Value =
+  ## The Object.prototype value (lazily builds the singleton).
+  if p != nil and not isEmpty(p.objectProto):
+    return p.objectProto
+  discard buildObjectSingleton(p, rt)
+  if p != nil: p.objectProto else: emptyValue()
+
+proc functionProtoCall(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Function.prototype itself: callable, returns undefined.
+  discard ctx
+  discard thisValue
+  discard args
+  discard argc
+  outValue[] = undefinedValue()
+  hostCallHandled
+
+proc functionProtoOf(p: ProcessState, rt: Runtime): Value =
+  ## The Function.prototype singleton cell (lazily built, rooted).
+  if p != nil and not isEmpty(p.functionProto):
+    return p.functionProto
+  let cell = newHostFunctionValue(rt, cast[pointer](p),
+    cast[pointer](functionProtoCall))
+  if isEmpty(cell):
+    return emptyValue()
+  discard pushRoot(rt, cell)
+  if p != nil:
+    fnPropSet(p, rt, cell, "name", newStringValueZ(rt, "".cstring))
+    fnPropSet(p, rt, cell, "length", int32Value(0))
+  discard popRoot(rt)
+  if p != nil:
+    rootAsyncValue(p, rt, cell)
+    p.functionProto = cell
+  cell
+
+proc functionCtorCall(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Function(...)`: dynamic code generation is not supported;
+  ## throws like a missing constructor body (documented deviation).
+  discard ctx
+  discard thisValue
+  discard args
+  discard argc
+  outValue[] = makeJsErrorValue(rt, "TypeError",
+    "Function constructor is not supported in the vancode engine")
+  hostCallThrow
+
+proc buildFunctionSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Lazily built `Function` singleton cell with `prototype` set to
+  ## the Function.prototype cell.
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.functionCtor):
+    return p.functionCtor
+  let ctor = newHostFunctionValue(rt, cast[pointer](p),
+    cast[pointer](functionCtorCall))
+  if isEmpty(ctor):
+    return emptyValue()
+  discard pushRoot(rt, ctor)
+  fnPropSet(p, rt, ctor, "prototype", functionProtoOf(p, rt))
+  fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, "Function".cstring))
+  fnPropSet(p, rt, ctor, "length", int32Value(1))
+  discard popRoot(rt)
+  rootAsyncValue(p, rt, ctor)
+  p.functionCtor = ctor
+  ctor
+
+proc protoOfValue(p: ProcessState, rt: Runtime, v: Value): Value =
+  ## JS `[[Prototype]]` read (`Object.getPrototypeOf` semantics,
+  ## minus argument validation): the recorded shape prototype, the
+  ## Object.prototype singleton for proto-less objects and
+  ## primitives (wrapper prototypes are a documented deviation),
+  ## Function.prototype for function cells.
+  if isObjectValue(v):
+    let proto = shapePrototype(rt, objectShapeId(v))
+    if isEmpty(proto):
+      return objectProtoOf(p, rt)
+    return proto
+  if isCell(v) and kindOfCell(v) == cellFunction:
+    return functionProtoOf(p, rt)
+  objectProtoOf(p, rt)
+
 # --- BigInt (host layer; brand helpers live in hostapi) -------------------
 
 proc implSysBigIntLit*(ctx: Runtime, exception: ptr Value,
@@ -2143,6 +2227,10 @@ proc implSysObjCreate*(p: ProcessState, ctx: Runtime,
         "Object prototype may only be an Object or null", exception,
         "TypeError")
     protoVal = proto
+  elif isNull(proto):
+    # Explicit null prototype: stored verbatim so getPrototypeOf
+    # distinguishes it from the default (empty) prototype.
+    protoVal = nullValue()
   let obj = newObjectWithPrototype(ctx, protoVal)
   if isEmpty(obj):
     return throwError(ctx, "Object.create failed", exception, "Error")
@@ -2158,6 +2246,41 @@ proc implSysObjCreate*(p: ProcessState, ctx: Runtime,
       discard popRoot(ctx)
   discard popRoot(ctx)
   obj
+
+proc implSysObjGetPrototypeOf*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, o: Value): Value =
+  ## `Object.getPrototypeOf(o)`: the recorded shape prototype
+  ## (Object.prototype for proto-less values; see protoOfValue).
+  if isEmpty(o) or isNullOrUndefined(o):
+    return throwError(ctx,
+      "Cannot convert undefined or null to object", exception,
+      "TypeError")
+  protoOfValue(p, ctx, o)
+
+proc implSysObjSetPrototypeOf*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, o: Value, proto: Value): Value =
+  ## `Object.setPrototypeOf(o, proto)`: replaces the shape
+  ## prototype of object cells (null clears the chain observably);
+  ## function/array cells keep their model and just return `o`
+  ## (documented deviation).
+  discard p
+  let isObj = isObjectValue(o) or (isCell(o) and
+    kindOfCell(o) in {cellFunction, cellArray})
+  if not isObj:
+    return throwError(ctx,
+      "Object.setPrototypeOf called on non-object", exception,
+      "TypeError")
+  let protoOk = isNull(proto) or isObjectValue(proto) or
+    (isCell(proto) and kindOfCell(proto) in {cellFunction, cellArray})
+  if not protoOk:
+    return throwError(ctx,
+      "Object prototype may only be an Object or null", exception,
+      "TypeError")
+  if isObjectValue(o):
+    let protoVal = if isNull(proto): nullValue()
+      elif isEmpty(proto): emptyValue() else: proto
+    setObjectPrototype(ctx, o, protoVal)
+  o
 
 proc lockObjectSlots(ctx: Runtime, o: Value, bits: uint8) =
   ## OR `bits` into every own slot kind byte (freeze/seal state).
@@ -2276,14 +2399,21 @@ proc implSysAllocClass*(ctx: Runtime, exception: ptr Value,
   discard popRoot(ctx)
   inst
 
-proc implSysLinkClass*(ctx: Runtime, exception: ptr Value,
-    meta: Value): Value =
+proc implSysLinkClass*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, meta: Value): Value =
   ## `jsLinkClass(meta)`: chain prototypes for inheritance:
   ## meta -> base meta (inherited statics resolve through ordinary
   ## property lookup), methods -> base methods, statics -> base
-  ## statics. No-op without a class base.
+  ## statics. The methods holder doubles as the class's
+  ## `prototype` object: it gains own `constructor` (= meta) and
+  ## the meta gains own `prototype` (= methods), so
+  ## `getPrototypeOf(instance)` (instance proto is methods),
+  ## `C.prototype.constructor === C`, and with a null base
+  ## `getPrototypeOf(C.prototype) === null` all hold. Base-less
+  ## and null-base classes parent the ctor at Function.prototype.
   if isClassMeta(ctx, meta):
     let base = objectLookupOwn(ctx, meta, internKeyZ(ctx, "base".cstring))
+    let methods = getProp(ctx, meta, "methods")
     if base.found and isClassMeta(ctx, base.value):
       for slotName in ["methods", "statics"]:
         let mine = getProp(ctx, meta, slotName)
@@ -2291,6 +2421,21 @@ proc implSysLinkClass*(ctx: Runtime, exception: ptr Value,
         if isObjectValue(mine) and isObjectValue(theirs):
           setObjectPrototype(ctx, mine, theirs)
       setObjectPrototype(ctx, meta, base.value)
+    else:
+      if isObjectValue(methods):
+        let mp = if base.found and isNull(base.value): nullValue()
+          else: objectProtoOf(p, ctx)
+        setObjectPrototype(ctx, methods, mp)
+      setObjectPrototype(ctx, meta, functionProtoOf(p, ctx))
+    if isObjectValue(methods):
+      discard pushRoot(ctx, methods)
+      setProp(ctx, methods, "constructor", meta)
+      discard objectSetSlotHidden(ctx, methods,
+        internKeyZ(ctx, "constructor".cstring), true)
+      setProp(ctx, meta, "prototype", methods)
+      discard objectSetSlotHidden(ctx, meta,
+        internKeyZ(ctx, "prototype".cstring), true)
+      discard popRoot(ctx)
   # Private members are not enumerable: hide mangled slots on the
   # methods/statics objects of this meta.
   for slotName in ["methods", "statics"]:
@@ -4545,6 +4690,25 @@ proc cellObjCreate(ctx: pointer, rt: Runtime, thisValue: Value,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
       implSysObjCreate(p, c, ex, proto, props))
 
+proc cellObjGetPrototypeOf(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let p = cast[ProcessState](ctx)
+  let o = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjGetPrototypeOf(p, c, ex, o))
+
+proc cellObjSetPrototypeOf(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let p = cast[ProcessState](ctx)
+  let o = valueArg(args, argc, 0)
+  let proto = valueArg(args, argc, 1)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysObjSetPrototypeOf(p, c, ex, o, proto))
+
 proc cellParseInt(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint {.cdecl.} =
@@ -4875,6 +5039,8 @@ proc patchSysCells*(p: ProcessState, rt: Runtime, obj: Value, kind: string) =
     install("getOwnPropertyDescriptor",
       cellObjGetOwnPropertyDescriptor, 2)
     install("create", cellObjCreate, 1)
+    install("getPrototypeOf", cellObjGetPrototypeOf, 1)
+    install("setPrototypeOf", cellObjSetPrototypeOf, 2)
     install("freeze", cellObjFreeze, 1)
     install("seal", cellObjSeal, 1)
     install("preventExtensions", cellObjPreventExtensions, 1)
@@ -5014,6 +5180,23 @@ proc makeSysObjectProcs*(p: ProcessState):
         callImpl(rt, outValue,
           proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
             implSysObjCreate(p, ctx, ex, a, b))),
+    ("__native_sysObjGetPrototypeOf", 1,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let a = valueArg(args, argc, 0)
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysObjGetPrototypeOf(p, ctx, ex, a))),
+    ("__native_sysObjSetPrototypeOf", 2,
+      proc (rtPtr: pointer, args: ptr UncheckedArray[Value], argc: int32,
+          outValue: ptr Value): cint {.closure.} =
+        let rt = cast[Runtime](rtPtr)
+        let a = valueArg(args, argc, 0)
+        let b = valueArg(args, argc, 1)
+        callImpl(rt, outValue,
+          proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+            implSysObjSetPrototypeOf(p, ctx, ex, a, b))),
     ("__native_sysObjFreeze", 1, v1(implSysObjFreeze)),
     ("__native_sysObjSeal", 1, v1(implSysObjSeal)),
     ("__native_sysObjPreventExtensions", 1,
@@ -5349,7 +5532,7 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
     let m = valueArg(args, argc, 0)
     callImpl(rt, outValue,
       proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
-        implSysLinkClass(ctx, ex, m))
+        implSysLinkClass(p, ctx, ex, m))
 
   proc privGetImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =

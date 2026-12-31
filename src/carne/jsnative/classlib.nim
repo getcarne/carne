@@ -268,6 +268,8 @@ proc staticHostCall*(cls, jsName: string): tuple[hostName: string,
     of "defineProperty": result = ("__native_sysObjDefineProperty", 0, 3)
     of "getOwnPropertyDescriptor": result = ("__native_sysObjGetOwnPropertyDescriptor", 0, 2)
     of "create": result = ("__native_sysObjCreate", 0, 2)
+    of "getPrototypeOf": result = ("__native_sysObjGetPrototypeOf", 0, 1)
+    of "setPrototypeOf": result = ("__native_sysObjSetPrototypeOf", 0, 2)
     of "freeze": result = ("__native_sysObjFreeze", 0, 1)
     of "seal": result = ("__native_sysObjSeal", 0, 1)
     of "preventExtensions": result = ("__native_sysObjPreventExtensions", 0, 1)
@@ -361,6 +363,10 @@ const
     (jsName: "getOwnPropertyDescriptor", impl: "objGetOwnPropertyDescriptor", params: @["o", "k"], retTy: ttyAny, arity: 2,
       kind: skCall, constVal: 0.0, ret: retUnknown),
     (jsName: "create", impl: "objCreate", params: @["o", "p"], retTy: ttyAny, arity: 2,
+      kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "getPrototypeOf", impl: "", params: @["o"], retTy: ttyAny, arity: 1,
+      kind: skCall, constVal: 0.0, ret: retUnknown),
+    (jsName: "setPrototypeOf", impl: "", params: @["o", "p"], retTy: ttyAny, arity: 2,
       kind: skCall, constVal: 0.0, ret: retUnknown),
     (jsName: "freeze", impl: "objFreeze", params: @["o"], retTy: ttyAny, arity: 1,
       kind: skCall, constVal: 0.0, ret: retUnknown),

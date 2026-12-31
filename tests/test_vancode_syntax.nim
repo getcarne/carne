@@ -372,6 +372,17 @@ test "vancode syntax: boxed wrapper constructors":
   check runJsVanCode("Number.parseInt('12x');").output == "12"
   check runJsVanCode("Number.MAX_VALUE + Number.MAX_VALUE;").output == "Infinity"
   check runJsVanCode("Number.isNaN(NaN);").output == "true"
+  # Object.getPrototypeOf/setPrototypeOf + class prototype model
+  check runJsVanCode("Object.getPrototypeOf({}) === Object.prototype;").output == "true"
+  check runJsVanCode("var o = {}; var p = {a: 1}; Object.setPrototypeOf(o, p); Object.getPrototypeOf(o) === p && o.a === 1;").output == "true"
+  check runJsVanCode("class C extends null {} Object.getPrototypeOf(C.prototype) === null && C.prototype.constructor === C;").output == "true"
+  check runJsVanCode("class C extends null { constructor() { return {ok: 1}; } } new C().ok;").output == "1"
+  check runJsVanCode("class C { m() { return 1; } } var c = new C(); Object.getPrototypeOf(c) === C.prototype && c.constructor === C;").output == "true"
+  check runJsVanCode("typeof Function.prototype;").output == "function"
+  check runJsVanCode("try { Object.getPrototypeOf(null); 'no'; } catch(e) { e.name; }").output == "TypeError"
+  check runJsVanCode("class C extends null {} Object.getPrototypeOf(C) === Function.prototype;").output == "true"
+  check runJsVanCode("try { class C extends null {} new C(); 'no'; } catch(e) { e.name; }").output == "TypeError"
+  check runJsVanCode("try { class C extends null { constructor() {} } new C(); 'no'; } catch(e) { e.name; }").output == "ReferenceError"
 
 test "vancode syntax: pattern assignment in expression positions":
   check runJsVanCode("let a; let r = ({a} = {a: 5}); a + ':' + r.a;").output == "5:5"
