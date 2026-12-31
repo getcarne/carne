@@ -3481,7 +3481,11 @@ proc genDriveSync(p: ProcessState, rt: Runtime, thisValue: Value, mode: int32,
   else:
     oldHandle = uint64(jsToNumberValue(
       genSlotOf(rt, thisValue, "Handle").val))
+    if p != nil:
+      p.genResumeStack.add((thisValue, mode, sent))
     res = p.resumer(oldHandle, mode, sent)
+    if p != nil and p.genResumeStack.len > 0:
+      p.genResumeStack.setLen(p.genResumeStack.len - 1)
   if res.status == runSuspended:
     stampGenSlot(rt, thisValue, "State", int32Value(1))
     stampGenSlot(rt, thisValue, "Handle", doubleValue(float64(res.handle)))
@@ -3600,7 +3604,11 @@ proc genDriveSegment(p: ProcessState, rt: Runtime, genObj: Value,
   else:
     oldHandle = uint64(jsToNumberValue(
       genSlotOf(rt, genObj, "Handle").val))
+    if p != nil:
+      p.genResumeStack.add((genObj, mode, sent))
     res = p.resumer(oldHandle, mode, sent)
+    if p != nil and p.genResumeStack.len > 0:
+      p.genResumeStack.setLen(p.genResumeStack.len - 1)
   genSegmentOutcome(p, rt, genObj, res, oldHandle)
 
 proc genPumpQueue(p: ProcessState, rt: Runtime, genObj: Value) =
@@ -3786,10 +3794,23 @@ proc implSysGenCreate*(p: ProcessState, ctx: Runtime,
     int32Value(if isAsyncGen: 1 else: 0))
   obj
 
-proc implSysIteratorOf*(ctx: Runtime, exception: ptr Value,
-    v: Value): Value =
+proc implSysIteratorOf*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, v: Value): Value =
   ## `yield*` operand: the value itself when it is an iterator
   ## (has a callable `next`), else its `@@iterator` result.
+  ## Arrays/strings take the branded-iterator machinery directly
+  ## (their prototypes carry no @@iterator cell in this engine).
+  if isArrayValue(v):
+    return makeIterator(p, ctx, v)
+  if isStringCellValue(v):
+    let arr = newArrayValue(ctx, 0)
+    if isEmpty(arr):
+      return throwError(ctx, "iterator allocation failed", exception,
+        "Error")
+    discard pushRoot(ctx, arr)
+    pushStringCodePoints(ctx, arr, v)
+    discard popRoot(ctx)
+    return makeIterator(p, ctx, arr)
   let nextFn = lookupMethodValue(ctx, exception, v, "next")
   if not isEmpty(exception[]):
     return emptyValue()
@@ -3840,6 +3861,81 @@ proc implSysIteratorClose*(ctx: Runtime, exception: ptr Value,
         exception, "TypeError")
     return res
   undefinedValue()
+
+proc iterResultObject(ctx: Runtime, exception: ptr Value,
+    res: Value): Value =
+  ## Validate an iterator-protocol result (must be an object).
+  if not (isObjectValue(res) or (isCell(res) and
+      kindOfCell(res) in {cellArray, cellFunction})):
+    return throwError(ctx, "iterator result is not an object",
+      exception, "TypeError")
+  res
+
+proc implSysYieldStarThrow*(ctx: Runtime, exception: ptr Value,
+    it: Value, errVal: Value): Value =
+  ## `yield*` throw forwarding: call the inner iterator's `throw`
+  ## with the outer throw value. A missing/non-callable `throw`
+  ## closes the inner iterator (its `return()`, when present) and
+  ## raises TypeError; an abrupt inner throw propagates as-is.
+  let thr = lookupMethodValue(ctx, exception, it, "throw")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if not (isCell(thr) and kindOfCell(thr) == cellFunction):
+    discard implSysIteratorClose(ctx, exception, it)
+    if not isEmpty(exception[]):
+      return emptyValue()
+    return throwError(ctx, "iterator throw method is not callable",
+      exception, "TypeError")
+  let (res, st) = callFunction(ctx, thr, @[errVal], it)
+  if st == runUncaughtThrow:
+    exception[] = res
+    return emptyValue()
+  if not isRunOk(st):
+    return throwError(ctx, "iterator throw method is not callable",
+      exception, "TypeError")
+  iterResultObject(ctx, exception, res)
+
+proc implSysYieldStarReturn*(ctx: Runtime, exception: ptr Value,
+    it: Value, retVal: Value): Value =
+  ## `yield*` return forwarding: call the inner iterator's
+  ## `return` with the outer return value; a missing/non-callable
+  ## `return` completes delegation with `{value: retVal,
+  ## done: true}`. An abrupt inner return propagates as-is.
+  let ret = lookupMethodValue(ctx, exception, it, "return")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if not (isCell(ret) and kindOfCell(ret) == cellFunction):
+    return genResultObj(ctx, retVal, true)
+  let (res, st) = callFunction(ctx, ret, @[retVal], it)
+  if st == runUncaughtThrow:
+    exception[] = res
+    return emptyValue()
+  if not isRunOk(st):
+    return throwError(ctx, "iterator return method is not callable",
+      exception, "TypeError")
+  iterResultObject(ctx, exception, res)
+
+proc implSysGenResumeInfo*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value): Value =
+  ## `[mode, value]` of the innermost live generator drive (mode
+  ## 0 next / 1 throw / 2 return), read by the `yield*` desugar's
+  ## finally when a return completion lands on its yield.
+  discard exception
+  let arr = newArrayValue(ctx, 0)
+  if isEmpty(arr):
+    return arr
+  discard pushRoot(ctx, arr)
+  if p != nil and p.genResumeStack.len > 0:
+    let top = p.genResumeStack[^1]
+    discard pushRoot(ctx, top.val)
+    arrayPush(arr, int32Value(top.mode))
+    arrayPush(arr, top.val)
+    discard popRoot(ctx)
+  else:
+    arrayPush(arr, int32Value(0))
+    arrayPush(arr, undefinedValue())
+  discard popRoot(ctx)
+  arr
 
 proc implSysTaggedParts*(p: ProcessState, ctx: Runtime,
     exception: ptr Value, cooked, raw: Value): Value =
@@ -5471,7 +5567,7 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
     let v = valueArg(args, argc, 0)
     callImpl(rt, outValue,
       proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
-        implSysIteratorOf(ctx, ex, v))
+        implSysIteratorOf(p, ctx, ex, v))
 
   result.add(("__sysIteratorOf", iteratorOfImpl))
 
@@ -5515,6 +5611,39 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
         implSysIteratorClose(ctx, ex, v))
 
   result.add(("__sysIteratorClose", iteratorCloseImpl))
+
+  proc yieldStarThrowImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    let e = valueArg(args, argc, 1)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysYieldStarThrow(ctx, ex, v, e))
+
+  result.add(("__sysYieldStarThrow", yieldStarThrowImpl))
+
+  proc yieldStarReturnImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    let e = valueArg(args, argc, 1)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysYieldStarReturn(ctx, ex, v, e))
+
+  result.add(("__sysYieldStarReturn", yieldStarReturnImpl))
+
+  proc genResumeInfoImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    discard args
+    discard argc
+    let rt = cast[Runtime](rtPtr)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysGenResumeInfo(p, ctx, ex))
+
+  result.add(("__sysGenResumeInfo", genResumeInfoImpl))
 
   # User-class runtime procs (called by generated code under their
   # real names; registered per module like the __sys* globals).

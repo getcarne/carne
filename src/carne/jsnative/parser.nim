@@ -3654,46 +3654,105 @@ var callbackSeq = 0
   ## single-threaded hygienic counter idea as `dispatchSeq`).
 
 proc desugarYieldStar(p: var Parser, operand: Node): Node =
-  ## `yield* operand`: delegation loop over the operand's iterator
-  ## (`__sysIteratorOf` resolves it), forwarding sent values into
-  ## inner `next()` calls and yielding each inner value; the
-  ## expression completes with the inner return value. Outer
-  ## throw/return completions abandon the inner iterator without
-  ## forwarding (no catch in the loop; documented deviation).
+  ## `yield* operand`: delegation state machine over the operand's
+  ## iterator (`__sysIteratorOf` resolves it). Modes: 0 = sent
+  ## value (inner `next`), 1 = outer throw (forwarded through
+  ## `__sysYieldStarThrow` from the yield's catch), 2 = outer
+  ## return (the yield's finally reads the drive's resume info via
+  ## `__sysGenResumeInfo` and `continue`s the loop, swallowing the
+  ## return completion so `__sysYieldStarReturn` can forward it).
+  ## A done inner result completes the expression with its value,
+  ## except mode 2 which returns from the outer generator with it.
+  ## Async generators share this shape (their inner results are
+  ## promises, so delegation there stays a documented deviation).
   let itT = p.freshTmp("it")
   let sentT = p.freshTmp("sent")
   let stepT = p.freshTmp("step")
   let resT = p.freshTmp("yres")
+  let modeT = p.freshTmp("ymode")
+  let kindT = p.freshTmp("ykind")
+  let yvT = p.freshTmp("yval")
+  let infoT = p.freshTmp("yinfo")
+  let errT = p.freshTmp("yerr")
   proc idOf(t: Node): Node =
     ast.newIdent(t.ident, t.ln, t.col)
   proc undefCall: Node =
     ast.newTree(nkCall, ast.newIdent("__sysUndefined"))
+  proc assignTo(t: Node, v: Node): Node =
+    ast.newTree(nkInfix, ast.newIdent("="), idOf(t), v)
+  proc hostCall2(name: string, a: Node, b: Node): Node =
+    ast.newTree(nkCall, ast.newIdent(name), a, b)
   var tup = ast.newTree(nkTuple)
-  tup.add(ast.newTree(nkInfix, ast.newIdent("="), idOf(itT),
+  tup.add(assignTo(itT,
     ast.newTree(nkCall, ast.newIdent("__sysIteratorOf"), operand)))
-  tup.add(ast.newTree(nkInfix, ast.newIdent("="), idOf(sentT),
-    undefCall()))
-  tup.add(ast.newTree(nkInfix, ast.newIdent("="), idOf(stepT),
-    undefCall()))
-  tup.add(ast.newTree(nkInfix, ast.newIdent("="), idOf(resT),
-    undefCall()))
-  let nextCall = jsDispatch(idOf(itT), ast.newStringLit("next"),
-    @[idOf(sentT)])
-  let stepAssign = ast.newTree(nkInfix, ast.newIdent("="), idOf(stepT),
-    nextCall)
-  let doneCond = ast.newTree(nkDot, idOf(stepT), ast.newIdent("done"))
-  var thenBlk = ast.newTree(nkBlock)
-  thenBlk.add(ast.newTree(nkInfix, ast.newIdent("="), idOf(resT),
+  tup.add(assignTo(sentT, undefCall()))
+  tup.add(assignTo(stepT, undefCall()))
+  tup.add(assignTo(resT, undefCall()))
+  tup.add(assignTo(modeT, ast.newIntLit(0)))
+  # --- obtain the next inner result by mode ---
+  proc modeIs(m: int64): Node =
+    ast.newTree(nkInfix, ast.newIdent("=="), idOf(modeT),
+      ast.newIntLit(m))
+  var blkNext = ast.newTree(nkBlock)
+  blkNext.add(assignTo(stepT, jsDispatch(idOf(itT),
+    ast.newStringLit("next"), @[idOf(sentT)])))
+  var blkThrow = ast.newTree(nkBlock)
+  blkThrow.add(assignTo(stepT, hostCall2("__sysYieldStarThrow",
+    idOf(itT), idOf(sentT))))
+  var blkReturn = ast.newTree(nkBlock)
+  blkReturn.add(assignTo(stepT, hostCall2("__sysYieldStarReturn",
+    idOf(itT), idOf(sentT))))
+  var ifReturn = ast.newTree(nkIf, modeIs(2), blkReturn)
+  ifReturn.add(ast.newTree(nkBlock, blkNext))
+  var ifThrow = ast.newTree(nkIf, modeIs(1), blkThrow, ifReturn)
+  var dispatch = ast.newTree(nkIf, modeIs(0), blkNext, ifThrow)
+  # --- completion handling ---
+  var doneBlk = ast.newTree(nkBlock)
+  var retIf = ast.newTree(nkIf, modeIs(2), ast.newTree(nkBlock,
+    ast.newTree(nkReturn,
+      ast.newTree(nkDot, idOf(stepT), ast.newIdent("value")))))
+  doneBlk.add(retIf)
+  doneBlk.add(assignTo(resT,
     ast.newTree(nkDot, idOf(stepT), ast.newIdent("value"))))
-  thenBlk.add(ast.newTree(nkBreak))
-  let yieldStep = ast.newTree(nkYield,
-    ast.newTree(nkDot, idOf(stepT), ast.newIdent("value")))
-  let sentAssign = ast.newTree(nkInfix, ast.newIdent("="), idOf(sentT),
-    yieldStep)
+  doneBlk.add(ast.newTree(nkBreak))
+  let doneCond = ast.newTree(nkDot, idOf(stepT), ast.newIdent("done"))
+  # --- suspend at the inner value, capturing throw/return ---
+  var tryBody = ast.newTree(nkBlock)
+  tryBody.add(assignTo(sentT, ast.newTree(nkYield, idOf(yvT))))
+  tryBody.add(assignTo(modeT, ast.newIntLit(0)))
+  tryBody.add(assignTo(kindT, ast.newIntLit(1)))
+  var catchBody = ast.newTree(nkBlock)
+  catchBody.add(assignTo(sentT, idOf(errT)))
+  catchBody.add(assignTo(modeT, ast.newIntLit(1)))
+  catchBody.add(assignTo(kindT, ast.newIntLit(2)))
+  var finBody = ast.newTree(nkBlock)
+  var finInner = ast.newTree(nkBlock)
+  finInner.add(assignTo(infoT,
+    ast.newTree(nkCall, ast.newIdent("__sysGenResumeInfo"))))
+  var finRetBlk = ast.newTree(nkBlock)
+  finRetBlk.add(assignTo(sentT,
+    ast.newTree(nkBracket, idOf(infoT), ast.newIntLit(1))))
+  finRetBlk.add(assignTo(modeT, ast.newIntLit(2)))
+  finRetBlk.add(ast.newTree(nkContinue))
+  finInner.add(ast.newTree(nkIf,
+    ast.newTree(nkInfix, ast.newIdent("=="),
+      ast.newTree(nkBracket, idOf(infoT), ast.newIntLit(0)),
+      ast.newIntLit(2)),
+    finRetBlk))
+  finInner.add(assignTo(modeT, ast.newIntLit(0)))
+  finInner.add(assignTo(sentT, undefCall()))
+  finBody.add(ast.newTree(nkIf,
+    ast.newTree(nkInfix, ast.newIdent("=="), idOf(kindT),
+      ast.newIntLit(0)), finInner))
+  let tryNode = ast.newTree(nkTry, tryBody, idOf(errT), catchBody,
+    finBody)
   var loopBody = ast.newTree(nkBlock)
-  loopBody.add(stepAssign)
-  loopBody.add(ast.newTree(nkIf, doneCond, thenBlk))
-  loopBody.add(sentAssign)
+  loopBody.add(dispatch)
+  loopBody.add(ast.newTree(nkIf, doneCond, doneBlk))
+  loopBody.add(assignTo(yvT,
+    ast.newTree(nkDot, idOf(stepT), ast.newIdent("value"))))
+  loopBody.add(assignTo(kindT, ast.newIntLit(0)))
+  loopBody.add(tryNode)
   tup.add(ast.newTree(nkWhile, ast.newBoolLit(true), loopBody))
   tup.add(idOf(resT))
   tup
@@ -4177,8 +4236,17 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         # statics (the runtime class object), nil-safe to undefined.
         # `.length` needs no special case: the core read synthesizes
         # it for arrays/strings (stored expando fields win, like JS).
-        result = ast.newTree(nkDot, result,
-          ast.newIdent(f.s, f.ln, f.col))
+        # Well-known symbols alias to legacy string protocol keys
+        # (the engine has no Symbol global; iterator machinery
+        # consults "@@iterator").
+        if result.kind == nkIdent and result.ident == "Symbol" and
+            f.s in ["iterator", "asyncIterator"]:
+          result = ast.newStringLit(
+            if f.s == "iterator": "@@iterator"
+            else: "@@asyncIterator")
+        else:
+          result = ast.newTree(nkDot, result,
+            ast.newIdent(f.s, f.ln, f.col))
         lastLinkOptional = false
     elif t.kind == tkPunct and t.s == "[":
       discard p.next()
@@ -5230,14 +5298,17 @@ proc wrapExits(p: var Parser, n: Node, regions: seq[TryRegion],
       else:
         break
     return p.wrapJump(apply, n)
-  of nkBlock, nkIf:
+  of nkBlock, nkIf, nkTuple:
+    # nkTuple recurses too: parser desugars (yield* delegation)
+    # park statement loops with abrupt nodes inside tuple
+    # expressions, and those exits still cross enclosing regions.
     for i in 0 ..< n.len:
       n[i] = p.wrapExits(n[i], regions, relDepth)
     return n
   else:
-    # Expressions never hold abrupt nodes (`return`/`break`/`continue`
-    # are statements; `throw` needs no wrap: the opcode pops the
-    # handler itself before jumping).
+    # Other expressions never hold abrupt nodes (`return`/`break`/
+    # `continue` are statements; `throw` needs no wrap: the opcode
+    # pops the handler itself before jumping).
     return n
 
 proc unsupportedMsg(what: string): string =

@@ -389,6 +389,11 @@ test "vancode syntax: boxed wrapper constructors":
   check runJsVanCode("var m = /(a)|b/d.exec('b'); String(m.indices[1]) + '|' + String(m[1]);").output == "undefined|undefined"
   check runJsVanCode("var r = /a/v; r.flags + '|' + r.unicode + '|' + r.unicodeSets;").output == "v|false|true"
   check runJsVanCode("try { new RegExp('a', 'uv'); 'no'; } catch(e) { e.name; }").output == "SyntaxError"
+  # yield* throw/return forwarding
+  check runJsVanCode("function* inner(){ try { yield 1; } catch(e){ yield 'caught:' + e; } yield 2; } function* outer(){ yield* inner(); yield 3; } var g = outer(); var a = g.next(); var b = g.throw('boom'); var c = g.next(); [a.value, b.value, c.value].join(',');").output == "1,caught:boom,2"
+  check runJsVanCode("var fin = ''; function* inner(){ try { yield 1; } finally { fin += 'F'; yield 2; } } function* outer(){ try { yield* inner(); } finally { fin += 'O'; } } var g = outer(); g.next(); var b = g.return(99); var c = g.next(); [b.value, b.done, c.done, fin].join(',');").output == "2,false,true,FO"
+  check runJsVanCode("var q = {}; var got; q[Symbol.iterator] = function() { return { next: function() { return {done: false}; }, return: function(x) { got = x; return {done: true, value: 7}; } }; }; function* g() { yield* q; } var it = g(); it.next(); var r = it.return(42); [got, r.value, r.done].join(',');").output == "42,7,true"
+  check runJsVanCode("function* g(){ yield* [10, 20]; } var it = g(); [it.next().value, it.next().value, it.next().done].join(',');").output == "10,20,true"
 
 test "vancode syntax: pattern assignment in expression positions":
   check runJsVanCode("let a; let r = ({a} = {a: 5}); a + ':' + r.a;").output == "5:5"

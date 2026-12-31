@@ -199,6 +199,9 @@ type
     printBuffer*: string
       ## Captured console output lines (capped), surfaced on the
       ## run result for embedders (test262 $DONE markers).
+    genResumeStack*: seq[tuple[obj: Value, mode: int32, val: Value]]
+      ## Generator-drive resume stack ((genObj, mode, sent) per live
+      ## synchronous drive, innermost last) for `yield*` forwarding.
     bigIntCtor*: Value
       ## Lazily built `BigInt` singleton constructor cell; empty until
       ## first `BigInt` global initialization.
