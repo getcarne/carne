@@ -385,6 +385,11 @@ test "vancode syntax: member targets in assignment patterns":
   check runJsVanCode("const o = {}; [...o.rest] = [1, 2]; o.rest.join(',');").output == "1,2"
   check runJsVanCode("const o = {}; ({...o.rest} = {a: 1, b: 2}); o.rest.a + ':' + o.rest.b;").output == "1:2"
 
+test "vancode syntax: BigInt arithmetic converts objects first":
+  check runJsVanCode("1n + {valueOf: function() { return 2n; }};").output == "3"
+  check runJsVanCode("({toString: function() { return 2n; }} + 1n);").output == "3"
+  check runJsVanCode("let r = ''; try { 1n + {}; r = 'no'; } catch (e) { r = e.name; } r;").output == "TypeError"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

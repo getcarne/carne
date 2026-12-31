@@ -959,7 +959,7 @@ proc toPrimitiveValue*(rt: Runtime, ex: ptr Value, v: Value,
     if not isRunOk(st):
       continue
     if isCell(res) and kindOfCell(res) in {cellObject, cellArray,
-        cellFunction}:
+        cellFunction} and not isBigIntValue(rt, res):
       continue
     return res
   if not foundAny:

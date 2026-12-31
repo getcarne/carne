@@ -637,20 +637,22 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       not jsLooseEqValue(slot(instr.a), slot(instr.b)))
     return 1
   of jsOpPow:
-    let powSt = jsBigIntPow(runtime, bigProto, slot(instr.a),
-      slot(instr.b), outValue)
+    let pa = primOf(slot(instr.a), false)
+    let pb = primOf(slot(instr.b), false)
+    let powSt = jsBigIntPow(runtime, bigProto, pa, pb, outValue)
     if powSt != 0:
       return powSt
-    outValue[] = doubleValue(pow(jsToNumberValue(primOf(slot(instr.a), false)),
-      jsToNumberValue(primOf(slot(instr.b), false))))
+    outValue[] = doubleValue(pow(jsToNumberValue(pa),
+      jsToNumberValue(pb)))
     return 1
   of jsOpNeg, opNegNumber:
     # Non-number negation coercion (core opNegNumber delegates here;
     # numeric operands never reach the hook).
-    let negSt = jsBigIntUnary(runtime, bigProto, instr.op, slot(instr.a), outValue)
+    let pa = primOf(slot(instr.a), false)
+    let negSt = jsBigIntUnary(runtime, bigProto, instr.op, pa, outValue)
     if negSt != 0:
       return negSt
-    outValue[] = doubleValue(-jsToNumberValue(primOf(slot(instr.a), false)))
+    outValue[] = doubleValue(-jsToNumberValue(pa))
     return 1
   of jsOpNot:
     outValue[] = boolValue(not isTruthyValue(slot(instr.a)))
@@ -1201,28 +1203,30 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       return 1
     return 0
   of opAddNumber:
-    let addSt = jsBigIntBinary(runtime, bigProto, instr.op, slot(instr.a),
-      slot(instr.b), outValue)
+    let pa = primOf(slot(instr.a), false)
+    let pb = primOf(slot(instr.b), false)
+    let addSt = jsBigIntBinary(runtime, bigProto, instr.op, pa, pb, outValue)
     if addSt != 0:
       return addSt
-    outValue[] = jsAddValues(runtime, primOf(slot(instr.a), false),
-      primOf(slot(instr.b), false))
+    outValue[] = jsAddValues(runtime, pa, pb)
     return 1
   of opSubNumber, opMulNumber, opDivNumber, opModNumber:
-    let arithSt = jsBigIntBinary(runtime, bigProto, instr.op, slot(instr.a),
-      slot(instr.b), outValue)
+    let pa = primOf(slot(instr.a), false)
+    let pb = primOf(slot(instr.b), false)
+    let arithSt = jsBigIntBinary(runtime, bigProto, instr.op, pa, pb,
+      outValue)
     if arithSt != 0:
       return arithSt
-    outValue[] = jsArithValues(instr.op, primOf(slot(instr.a), false),
-      primOf(slot(instr.b), false))
+    outValue[] = jsArithValues(instr.op, pa, pb)
     return 1
   of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
-    let bitSt = jsBigIntBinary(runtime, bigProto, instr.op, slot(instr.a),
-      slot(instr.b), outValue)
+    let pa = primOf(slot(instr.a), false)
+    let pb = primOf(slot(instr.b), false)
+    let bitSt = jsBigIntBinary(runtime, bigProto, instr.op, pa, pb, outValue)
     if bitSt != 0:
       return bitSt
-    let ia = jsToInt32Value(primOf(slot(instr.a), false))
-    let ib = jsToInt32Value(primOf(slot(instr.b), false))
+    let ia = jsToInt32Value(pa)
+    let ib = jsToInt32Value(pb)
     let sh = uint32(ib) and 31'u32
     outValue[] = case instr.op
       of opBitAnd: int32Value(ia and ib)
@@ -1233,24 +1237,23 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       else: doubleValue(float64(cast[uint32](ia) shr sh))
     return 1
   of opBitNot:
-    let notSt = jsBigIntUnary(runtime, bigProto, instr.op, slot(instr.a), outValue)
+    let pa = primOf(slot(instr.a), false)
+    let notSt = jsBigIntUnary(runtime, bigProto, instr.op, pa, outValue)
     if notSt != 0:
       return notSt
-    outValue[] = int32Value(not jsToInt32Value(primOf(slot(instr.a), false)))
+    outValue[] = int32Value(not jsToInt32Value(pa))
     return 1
   of opLt, opLe, opGt, opGe:
-    let a = slot(instr.a)
-    let b = slot(instr.b)
+    let pa = primOf(slot(instr.a), false)
+    let pb = primOf(slot(instr.b), false)
     var cmp = 0
-    let (bCmpH, bCmp, bUnordered) = jsBigIntCompare(runtime, a, b)
+    let (bCmpH, bCmp, bUnordered) = jsBigIntCompare(runtime, pa, pb)
     if bCmpH:
       if bUnordered:
         outValue[] = boolValue(false)
         return 1
       cmp = bCmp
     else:
-      let pa = primOf(a, false)
-      let pb = primOf(b, false)
       if isStringCellValue(pa) and isStringCellValue(pb):
         cmp = cmpNimStr(stringBytes(rt, pa), stringBytes(rt, pb))
       else:
