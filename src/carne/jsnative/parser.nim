@@ -2760,9 +2760,9 @@ proc parsePrimary(p: var Parser): Node =
           ast.newNil(), ast.newStringLit(target.ident))
       return ast.newTree(nkTuple, target,
         ast.newBoolLit(true))
-    if t.s == "await":
-      raise err(t, "'await' is only allowed in async functions (or " &
-        "top-level await in the entry script) in the native engine")
+    # `await` reaching primary position is not in an async context
+    # (the precheck above handles those), so it is a plain sloppy-mode
+    # identifier reference (`var await = 1; await`).
     if t.s == "yield" and p.genDepth > 0:
       var star = false
       if p.peek().kind == tkOp and p.peek().s == "*":
@@ -2777,9 +2777,8 @@ proc parsePrimary(p: var Parser): Node =
           p.parseExpr(2)
       return if star: p.desugarYieldStar(operand)
         else: ast.newTree(nkYield, operand)
-    if t.s == "yield":
-      raise err(t, "'yield' is only allowed in generator functions " &
-        "in the Carne engine")
+    # `yield` outside a generator is a plain sloppy-mode identifier
+    # reference (generator context handled above).
     if t.s == "NaN" and t.s notin p.tyEnv:
       return ast.newFloatLit(NaN)
     if t.s == "Infinity" and t.s notin p.tyEnv:

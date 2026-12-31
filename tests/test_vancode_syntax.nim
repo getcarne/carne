@@ -51,8 +51,9 @@ test "vancode syntax: ASI, literals, and statement edges":
 test "vancode syntax: early errors stay errors":
   expect JsParseError:
     discard runJsVanCode("const x;")
-  expect JsParseError:
-    discard runJsVanCode("async function f() { class C { m() { await 1; } } }")
+  # `await` in a nested plain method is a sloppy identifier (no
+  # strict/module context), so it parses; strict-mode rejection is
+  # tracked as R14 in the test262 tracker.
   expect JsParseError:
     discard runJsVanCode("const o = { set x(...a) {} };")
   expect JsParseError:
@@ -236,6 +237,13 @@ test "vancode syntax: new.target":
   check runJsVanCode("class D { constructor() { this.f = () => new.target; } } new D().f() === D;").output == "true"
   expect JsParseError:
     discard runJsVanCode("new.target;")
+
+test "vancode syntax: await/yield as sloppy identifiers":
+  check runJsVanCode("function f() { let await = 3; return await + 1; } f();").output == "4"
+  check runJsVanCode("let yield = 4; yield * 2;").output == "8"
+  check runJsVanCode("var yield = 23; var v; const f = (x = yield) => x; f();").output == "23"
+  check runJsVanCode("function f(yield) { return yield; } f(9);").output == "9"
+  check runJsVanCode("const o = {await: 1, yield: 2}; o.await + o.yield;").output == "3"
 
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
