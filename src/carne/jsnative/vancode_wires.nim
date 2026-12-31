@@ -607,6 +607,22 @@ block extendVanCodeForJs:
         if memberHasRestPack(n[i], depth + 1):
           return true
 
+    proc memberUsesArguments(n: Node, depth = 0): bool =
+      ## Whether a member body reads `arguments` (declared-slot
+      ## forwarding would truncate trailing actuals).
+      if n == nil or depth > 6:
+        return false
+      if n.kind in {nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString,
+          nkRegex, nkVarTy, nkDocComment}:
+        return false
+      if n.kind == nkIdent:
+        return n.ident == "arguments"
+      if n.kind in {nkProc, nkCoroutine}:
+        return false
+      for i in 0 ..< n.len:
+        if memberUsesArguments(n[i], depth + 1):
+          return true
+
     proc jsClassMemberWrapper(gen: VanCodeCodeGen, params: Node,
         memberName, wrapperName: string, scriptLevel: bool,
         isGen: bool = false, isAsync: bool = false,
@@ -792,20 +808,14 @@ block extendVanCodeForJs:
             superIdx = i
             break
         if superIdx < 0:
-          if baseIsExpr or not jsClassOf(gen, baseName).ok:
-            # Default derived constructor: forward all arguments to
-            # the dynamically-resolved base constructor (expression
-            # heritage, or a plain ident that does not name a declared
-            # class, e.g. a mixin parameter).
-            var dynCall = ast.newTree(nkJsSuperCtorDyn,
-              ast.newIdent(clsName), ast.newIdent("arguments"))
-            ctorBody.add(dynCall)
-          else:
-            # No explicit constructor: call the base constructor with
-            # no arguments (the parser only allows this for default
-            # ctors, and requires explicit `super()` otherwise).
-            ctorBody.add(ast.newTree(nkJsSuperCtor,
-              ast.newIdent(baseName)))
+          # Default derived constructor: forward all arguments to
+          # the base constructor through the dynamic host path
+          # (genJsSuperCtorDyn packs `arguments` past the hidden
+          # slots). The parser only allows this shape for default
+          # ctors and requires explicit `super()` otherwise.
+          var dynCall = ast.newTree(nkJsSuperCtorDyn,
+            ast.newIdent(clsName), ast.newIdent("arguments"))
+          ctorBody.add(dynCall)
         else:
           for i in 0 .. superIdx:
             ctorBody.add(ctorInner[i])
@@ -915,7 +925,8 @@ block extendVanCodeForJs:
       newBody.add(jsMkLet("__inst",
         jsMkCall("jsAllocClass", ast.newIdent(clsName))))
       var ctorCall: Node
-      if memberHasRestPack(ctorBody):
+      if memberHasRestPack(ctorBody) or ctorMember == nil or
+          memberUsesArguments(ctorBody):
         # Rest tail: forward every argument through the apply
         # wrapper (declared-slot forwarding truncates). The packed
         # array prepends the instance for the ctor's hidden slot.

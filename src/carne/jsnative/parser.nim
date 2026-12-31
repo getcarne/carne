@@ -166,9 +166,7 @@
 # block-local, like all bare block-level assignments), `yield*` does
 # not forward outer throw/return into the inner iterator, class
 # generator-method defaults evaluate at wrapper call time (function
-# generators keep JS first-`next()` timing), a plain-name derived
-# default constructor forwards no arguments to `super()` (expression
-# bases forward properly), `++`/`--` on BigInt throw TypeError via
+# generators keep JS first-`next()` timing), `++`/`--` on BigInt throw TypeError via
 # the numeric fallback conversion (any BigInt-aware fallback variant
 # measured ~259ms -> ~355ms on fizzbuzz_count from opt layout loss),
 # `arguments` in arrows reads the arrow's

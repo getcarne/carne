@@ -309,6 +309,12 @@ test "vancode syntax: var hoisted from loop body into condition":
   check runJsVanCode("while (x != 1) { var x = 1; } x;").output == "1"
   check runJsVanCode("do_out : while (1 === 1) { if (before) break do_out; var before = 'black'; } before;").output == "black"
 
+test "vancode syntax: default derived constructors forward arguments":
+  check runJsVanCode("class B { constructor(a, b) { this.s = a + ':' + b; } } class D extends B {} new D(3, 4).s;").output == "3:4"
+  check runJsVanCode("class B { constructor(a, b) { this.s = a + ':' + b; } } function mixin(base) { return class extends base {}; } class E extends mixin(B) {} new E(3, 4).s;").output == "3:4"
+  check runJsVanCode("class B { constructor(a) { this.s = a; } } class D extends B {} class E extends D {} new E(9).s;").output == "9"
+  check runJsVanCode("class B { constructor(...a) { this.n = a.length; } } class D extends B {} new D(1, 2, 3).n;").output == "3"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
