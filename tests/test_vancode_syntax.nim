@@ -371,6 +371,13 @@ test "vancode syntax: boxed wrapper constructors":
   check runJsVanCode("Boolean('');").output == "false"
   check runJsVanCode("Number.parseInt('12x');").output == "12"
 
+test "vancode syntax: pattern assignment in expression positions":
+  check runJsVanCode("let a; let r = ({a} = {a: 5}); a + ':' + r.a;").output == "5:5"
+  check runJsVanCode("let x; let y; y = ({x} = {x: 3}); x + ':' + y.x;").output == "3:3"
+  check runJsVanCode("let a; let b; [a, b] = [1, 2]; a + b;").output == "3"
+  check runJsVanCode("let a; function f(v) { return v; } f([a] = [9]); a;").output == "9"
+  check runJsVanCode("let x = 1; let o = {x: 0}; o.x = ({x} = {x: 4}); x;").output == "4"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

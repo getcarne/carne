@@ -320,6 +320,33 @@ type
       ## (0 plain, 1 method `__this`, 2 ctor `__this`+`__newTarget`)
       ## that `arguments` reads must skip.
 
+type
+  LitSaveState = object
+    ## Lexer/parser snapshot for literal-vs-pattern rollback in
+    ## parseExpr (see tryParsePatAssign reuse there).
+    pos, ln, col, lastLn, tmpSeq: int
+    ahead: seq[Tok]
+    regexAllowed, hasTopAwait, argTempUsed: bool
+    hoists: seq[Node]
+
+proc snapshotLit(p: Parser): LitSaveState =
+  LitSaveState(pos: p.pos, ln: p.ln, col: p.col, lastLn: p.lastLn,
+    tmpSeq: p.tmpSeq, ahead: @(p.ahead), regexAllowed: p.regexAllowed,
+    hasTopAwait: p.hasTopAwait, argTempUsed: p.argTempUsed,
+    hoists: @(p.hoists))
+
+proc restoreLit(p: var Parser, s: LitSaveState) =
+  p.pos = s.pos
+  p.ln = s.ln
+  p.col = s.col
+  p.lastLn = s.lastLn
+  p.tmpSeq = s.tmpSeq
+  p.ahead = s.ahead
+  p.regexAllowed = s.regexAllowed
+  p.hasTopAwait = s.hasTopAwait
+  p.argTempUsed = s.argTempUsed
+  p.hoists = s.hoists
+
 proc lineContext*(src: string, ln, col: int, maxContext = 80): string =
   ## Source window around (`ln`, `col`) with a `^` caret marker.
   ## Mirrors sweetsyntax `getContext`: the error line capped to
@@ -4363,8 +4390,49 @@ proc parsePostfix(p: var Parser, base: Node): Node =
       ast.newTree(nkBlock, result))
     result = ast.newTree(nkTuple, optBind, ifNode)
 
+proc tryParsePatAssign(p: var Parser): Node
+
+proc patBlockToExpr(blk: Node): Node =
+  ## Reshape a tryParsePatAssign statement block for expression
+  ## position: `(tmp = checkedRhs, binding..., tmp)` as a flat
+  ## tuple (completion is the RHS value, like JS). Binding
+  ## statements are already assignment expressions; only the
+  ## leading let-decl temp becomes a plain assignment.
+  if blk.kind != nkBlock or blk.len == 0:
+    return blk
+  var tup = ast.newTree(nkTuple)
+  var tmpId: Node = nil
+  for i, s in blk:
+    if i == 0 and s.kind in {nkLet, nkVar, nkConst} and s.len > 0 and
+        s[0].kind == nkBlock and s[0].len > 0 and
+        s[0][0].kind == nkIdentDefs and s[0][0].len > 2:
+      let defs = s[0][0]
+      tmpId = defs[0]
+      tup.add(ast.newTree(nkInfix, ast.newIdent("="), copyTree(tmpId),
+        defs[2]))
+    else:
+      tup.add(s)
+  if tmpId != nil:
+    tup.add(copyTree(tmpId))
+  tup
+
 proc parseExpr(p: var Parser, minPrec = 0): Node =
-  var lhs = p.parsePostfix(p.parsePrimary())
+  # Pattern-assignment fallback: a `{`/`[` primary may be a
+  # destructuring assignment target rather than a literal
+  # (`({a = 1} = obj)`, `y = [a] = arr`). Snapshot lexer state at
+  # entry; if the literal parse fails, or succeeds but is followed
+  # by `=`, restore and reparse via tryParsePatAssign.
+  let save = p.snapshotLit()
+  var lhs: Node
+  try:
+    lhs = p.parsePostfix(p.parsePrimary())
+  except JsParseError as e:
+    p.restoreLit(save)
+    let patIdle = p.tryParsePatAssign()
+    if patIdle == nil:
+      p.restoreLit(save)
+      raise e
+    lhs = patBlockToExpr(patIdle)
   while true:
     let t = p.peek()
     # ternary `c ? a : b` (between `=` and `||`; else-branch takes
@@ -4411,6 +4479,17 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
     if prec < 0 or prec < minPrec:
       break
     discard p.next()
+    if op == "=" and lhs.kind in {nkObjectStorage, nkArray}:
+      # Literal followed by `=`: pattern assignment in expression
+      # position. Restore to entry and reparse as a pattern; on
+      # failure regenerate the literal and fall through.
+      p.restoreLit(save)
+      let pat = p.tryParsePatAssign()
+      if pat != nil:
+        lhs = patBlockToExpr(pat)
+        continue
+      lhs = p.parsePostfix(p.parsePrimary())
+      discard p.next() # the `=` again (regen left cursor before it)
     let nextMin =
       if op in ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=",
           "^=", "<<=", ">>=", ">>>=", "||=", "&&=", "??=", "**"]: prec
