@@ -1160,6 +1160,42 @@ test "diag typeof and not-compare in hot loop":
     s;
   """).output == "199990000"
 
+# TEMP DIAGNOSTIC (diag/arm-archive): isolate ARM Object.is(0,-0)
+# wrong-value failure by chain ingredient.
+test "diag negzero literal sign in hot loop":
+  check runJsVanCode("""
+    var c = 0;
+    for (var i = 0; i < 20000; i++) { var z = -0; if (1 / z < 0) c++; }
+    c;
+  """).output == "20000"
+
+test "diag object-is negzero pairs in hot loop":
+  check runJsVanCode("""
+    var a = 0, b = 0;
+    for (var i = 0; i < 20000; i++) {
+      if (Object.is(0, -0)) a++;
+      if (Object.is(-0, -0)) b += 2;
+    }
+    a * 100000 + b;
+  """).output == "40000"
+
+test "diag object-is var negzero in hot loop":
+  check runJsVanCode("""
+    var c = 0;
+    for (var i = 0; i < 20000; i++) {
+      var z = -0;
+      if (Object.is(z, z)) c += 2;
+      if (Object.is(0, z)) c += 100000;
+    }
+    c;
+  """).output == "40000"
+
+test "diag object-is negzero cold":
+  check runJsVanCode("""
+    (Object.is(0, -0) ? "t" : "f") + "|" + (Object.is(-0, -0) ? "t" : "f") +
+    "|" + (Object.is(0, 0) ? "t" : "f") + "|" + (1 / -0);
+  """).output == "f|t|t|-Infinity"
+
 test "vancode js adapter: core neg/not/typeof ops in hot loops":
   check runJsVanCode("""
     var s = 0;
