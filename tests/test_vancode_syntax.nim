@@ -323,6 +323,12 @@ test "vancode syntax: pattern defaults fire only on undefined":
   check runJsVanCode("function f([x = 5]) { return x; } f([undefined]);").output == "5"
   check runJsVanCode("function* g({a = 5}) { yield a; } g({a: null}).next().value === null;").output == "true"
 
+test "vancode syntax: compound assignment evaluates target once":
+  check runJsVanCode("let m = 0; function g() { m++; return 0; } const o = [10]; o[g()] += 5; m + ':' + o[0];").output == "1:15"
+  check runJsVanCode("let m = 0; function g() { m++; return {x: 1}; } g().x += 1; m;").output == "1"
+  check runJsVanCode("let m = 0; function g() { m++; return 0; } const o = [0]; o[g()] ||= 7; m + ':' + o[0];").output == "1:7"
+  check runJsVanCode("const o = {x: 1}; o.x += (o.x = 10); o.x;").output == "20"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

@@ -156,9 +156,8 @@
 # first `?.` (evaluated once; whole-chain short-circuit), with
 # per-link receiver re-reads only on optional calls (`a?.b?.c()`).
 # Known desugar caveats (documented in plans/js-native-vancode.md):
-# `??`/dynamic-key-rest evaluate
-# a side-effectful LHS twice, member compound assignment evaluates the
-# receiver twice, `??` may not mix with `&&`/`||` in real JS (accepted
+# `??` evaluates
+# a side-effectful LHS twice, `??` may not mix with `&&`/`||` in real JS (accepted
 # here), bare assignment
 # destructuring completes undefined (JS: the right-hand value), bare
 # patterns only assign to existing bindings (undeclared names stay
@@ -1604,6 +1603,45 @@ proc incDesugar(p: var Parser, target: Node, op: string,
     tup.add(writeNode)
     tup.add(ast.newIdent(tmp.ident))
     tup
+
+proc isPureMemberPart(n: Node): bool =
+  ## Receiver/key subtrees with no evaluation side effects.
+  n.kind in {nkIdent, nkInt, nkFloat, nkString, nkBool, nkNil}
+
+proc tempBindCompoundTarget(p: var Parser,
+    lhs: Node): tuple[binds: seq[Node], target: Node] =
+  ## Bind a compound-assignment target's receiver/key to temps so
+  ## they evaluate exactly once (JS evaluates the reference once,
+  ## then the RHS, then reads). Pure parts stay inline.
+  result.target = lhs
+  if lhs.kind == nkDot and lhs.len == 2:
+    if not isPureMemberPart(lhs[0]):
+      let tmp = p.freshTmp("rcv")
+      let tmpId = ast.newIdent(tmp.ident, lhs[0].ln, lhs[0].col)
+      result.binds.add(ast.newTree(nkInfix, ast.newIdent("="), tmpId, lhs[0]))
+      result.target = ast.newTree(nkDot, tmpId, copyTree(lhs[1]))
+  elif lhs.kind == nkBracket and lhs.len == 2:
+    var recv = lhs[0]
+    var key = lhs[1]
+    if not isPureMemberPart(recv):
+      let tmp = p.freshTmp("rcv")
+      let tmpId = ast.newIdent(tmp.ident, recv.ln, recv.col)
+      result.binds.add(ast.newTree(nkInfix, ast.newIdent("="), tmpId, recv))
+      recv = tmpId
+    if not isPureMemberPart(key):
+      let tmp = p.freshTmp("key")
+      let tmpId = ast.newIdent(tmp.ident, key.ln, key.col)
+      result.binds.add(ast.newTree(nkInfix, ast.newIdent("="), tmpId, key))
+      key = tmpId
+    if result.binds.len > 0:
+      result.target = ast.newTree(nkBracket, recv, key)
+  elif isPrivTarget(lhs):
+    if not isPureMemberPart(lhs[1]):
+      let tmp = p.freshTmp("rcv")
+      let tmpId = ast.newIdent(tmp.ident, lhs[1].ln, lhs[1].col)
+      result.binds.add(ast.newTree(nkInfix, ast.newIdent("="), tmpId, lhs[1]))
+      result.target = ast.newTree(nkCall, ast.newIdent("jsPrivGet"),
+        tmpId, copyTree(lhs[2]), copyTree(lhs[3]))
 
 proc recordTy(p: var Parser, name: string, ty: JsTy) =
   ## Record a local's static type. Conflicting re-records decay to
@@ -4334,46 +4372,68 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
       lhs = assignDesugar(lhs, rhs)
     elif op in ["||=", "&&=", "??="]:
       # Logical assignment: `x ||= e` is `x = x || e` (likewise `&&`/`??`).
-      # The LHS tree is shared into the value, so member receivers evaluate
-      # twice (the documented compound-assignment caveat class).
+      # Member receivers/keys bind to temps first so they evaluate
+      # exactly once (tempBindCompoundTarget).
+      let (binds, target) = p.tempBindCompoundTarget(lhs)
       var val: Node
       case op
-      of "||=": val = ast.newTree(nkInfix, ast.newIdent("or"), lhs, rhs)
-      of "&&=": val = ast.newTree(nkInfix, ast.newIdent("and"), lhs, rhs)
-      else: val = desugarCoalesce(lhs, rhs)
+      of "||=": val = ast.newTree(nkInfix, ast.newIdent("or"), target, rhs)
+      of "&&=": val = ast.newTree(nkInfix, ast.newIdent("and"), target, rhs)
+      else: val = desugarCoalesce(target, rhs)
       if lhs.kind == nkIdent:
         p.recordTy(lhs.ident, p.inferTy(val))
-      lhs = assignDesugar(lhs, val)
+      let store = assignDesugar(target, val)
+      if binds.len > 0:
+        var tup = ast.newTree(nkTuple)
+        for b in binds: tup.add(b)
+        tup.add(store)
+        lhs = tup
+      else:
+        lhs = store
     elif op in ["+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=",
         "<<=", ">>=", ">>>="]:
       # x OP= e  ->  x = x OP e. Bitwise and `/` go through the core
       # dynamic operator (JS 32-bit/float semantics the builtins do
-      # not provide).
+      # not provide). Member receivers/keys bind to temps first so
+      # they evaluate exactly once; with binds present the RHS is
+      # also temp-bound so it evaluates before the read (spec order).
+      let (binds, target) = p.tempBindCompoundTarget(lhs)
+      # RHS temp-bind unconditionally: spec evaluates the RHS
+      # before reading the target (`o.x += (o.x = 10)` reads 10).
+      let rt = p.freshTmp("rhs")
+      let rhsBind = ast.newTree(nkInfix, ast.newIdent("="),
+        ast.newIdent(rt.ident, rhs.ln, rhs.col), rhs)
+      let rhsNode = ast.newIdent(rt.ident, rhs.ln, rhs.col)
       var val: Node
       case op
       of "/=":
-        val = dynOpNode("/", lhs, rhs)
+        val = dynOpNode("/", target, rhsNode)
       of "&=":
-        val = dynOpNode("&", lhs, rhs)
+        val = dynOpNode("&", target, rhsNode)
       of "|=":
-        val = dynOpNode("|", lhs, rhs)
+        val = dynOpNode("|", target, rhsNode)
       of "^=":
-        val = dynOpNode("^", lhs, rhs)
+        val = dynOpNode("^", target, rhsNode)
       of "<<=":
-        val = dynOpNode("<<", lhs, rhs)
+        val = dynOpNode("<<", target, rhsNode)
       of ">>=":
-        val = dynOpNode(">>", lhs, rhs)
+        val = dynOpNode(">>", target, rhsNode)
       of ">>>=":
-        val = dynOpNode(">>>", lhs, rhs)
+        val = dynOpNode(">>>", target, rhsNode)
       else:
         let baseOp = if op == "**=": "**" else: $op[0]
         if baseOp in ["+", "-", "*", "%", "**"]:
-          val = p.dynOp(baseOp, lhs, rhs)
+          val = p.dynOp(baseOp, target, rhsNode)
         else:
-          val = ast.newTree(nkInfix, ast.newIdent(baseOp), lhs, rhs)
+          val = ast.newTree(nkInfix, ast.newIdent(baseOp), target, rhsNode)
       if lhs.kind == nkIdent:
         p.recordTy(lhs.ident, p.inferTy(val))
-      lhs = assignDesugar(lhs, val)
+      let store = assignDesugar(target, val)
+      var tup = ast.newTree(nkTuple)
+      for b in binds: tup.add(b)
+      tup.add(rhsBind)
+      tup.add(store)
+      lhs = tup
     else:
       # JS `/` is float division; route every `/` through the core
       # dynamic operator (the int-division builtin would truncate).
