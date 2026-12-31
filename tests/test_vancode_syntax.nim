@@ -315,6 +315,14 @@ test "vancode syntax: default derived constructors forward arguments":
   check runJsVanCode("class B { constructor(a) { this.s = a; } } class D extends B {} class E extends D {} new E(9).s;").output == "9"
   check runJsVanCode("class B { constructor(...a) { this.n = a.length; } } class D extends B {} new D(1, 2, 3).n;").output == "3"
 
+test "vancode syntax: pattern defaults fire only on undefined":
+  check runJsVanCode("const {a = 5} = {a: null}; a === null;").output == "true"
+  check runJsVanCode("const {a = 5} = {}; a;").output == "5"
+  check runJsVanCode("const [x = 5] = [null]; x === null;").output == "true"
+  check runJsVanCode("function f({a = 5}) { return a; } f({a: null}) === null;").output == "true"
+  check runJsVanCode("function f([x = 5]) { return x; } f([undefined]);").output == "5"
+  check runJsVanCode("function* g({a = 5}) { yield a; } g({a: null}).next().value === null;").output == "true"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

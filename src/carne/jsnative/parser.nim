@@ -159,8 +159,7 @@
 # `??`/dynamic-key-rest evaluate
 # a side-effectful LHS twice, member compound assignment evaluates the
 # receiver twice, `??` may not mix with `&&`/`||` in real JS (accepted
-# here), destructuring defaults apply to null as well as undefined
-# (nil conflation; parameter defaults do not), bare assignment
+# here), bare assignment
 # destructuring completes undefined (JS: the right-hand value), bare
 # patterns only assign to existing bindings (undeclared names stay
 # block-local, like all bare block-level assignments), `yield*` does
@@ -1993,6 +1992,15 @@ proc dynOpNode(op: string, a, b: Node): Node =
   ## semantics for statically-`any` operands, replacing the old
   ## `jsAdd`/`jsSub`/... host calls.
   ast.newTree(nkDynOp, ast.newIdent(op), a, b)
+
+proc desugarPatDefault(read, dflt: Node): Node =
+  ## Destructuring defaults fire only on `undefined` (strict), like
+  ## parameter defaults — not on `null` (the `??` desugar).
+  ast.newTree(nkIf,
+    dynOpNode("===", read,
+      ast.newTree(nkCall, ast.newIdent("__sysUndefined"))),
+    ast.newTree(nkBlock, dflt),
+    ast.newTree(nkBlock, read))
 
 proc dynUnNode(op: string, a: Node): Node =
   ## Core dynamic unary operator (`nkDynOp` with one operand).
@@ -5290,7 +5298,7 @@ proc patBindName(p: var Parser, mode: PatBind, stmts: var seq[Node],
   if dflt == nil:
     stmts.add(bindNode(mode, nm, read))
   else:
-    stmts.add(bindNode(mode, nm, desugarCoalesce(read, dflt)))
+    stmts.add(bindNode(mode, nm, desugarPatDefault(read, dflt)))
 
 proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
     pos: Tok, mode: PatBind) =
@@ -5350,7 +5358,7 @@ proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
         if dflt == nil:
           stmts.add(bindNode(pbLet, ntId, bound))
         else:
-          stmts.add(bindNode(pbLet, ntId, desugarCoalesce(bound, dflt)))
+          stmts.add(bindNode(pbLet, ntId, desugarPatDefault(bound, dflt)))
         for s in sub: stmts.add(s)
       elif p.atPunct("["):
         discard p.next()
@@ -5364,7 +5372,7 @@ proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
         if dflt == nil:
           stmts.add(bindNode(pbLet, ntId, bound))
         else:
-          stmts.add(bindNode(pbLet, ntId, desugarCoalesce(bound, dflt)))
+          stmts.add(bindNode(pbLet, ntId, desugarPatDefault(bound, dflt)))
         for s in sub: stmts.add(s)
       else:
         let vt = p.next()
@@ -5441,7 +5449,7 @@ proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
       if dflt == nil:
         stmts.add(bindNode(pbLet, ntId, read))
       else:
-        stmts.add(bindNode(pbLet, ntId, desugarCoalesce(read, dflt)))
+        stmts.add(bindNode(pbLet, ntId, desugarPatDefault(read, dflt)))
       for s in sub: stmts.add(s)
     elif p.atPunct("["):
       discard p.next()
@@ -5454,7 +5462,7 @@ proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
       if dflt == nil:
         stmts.add(bindNode(pbLet, ntId, read))
       else:
-        stmts.add(bindNode(pbLet, ntId, desugarCoalesce(read, dflt)))
+        stmts.add(bindNode(pbLet, ntId, desugarPatDefault(read, dflt)))
       for s in sub: stmts.add(s)
     else:
       let et = p.next()
