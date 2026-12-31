@@ -305,6 +305,10 @@ test "vancode syntax: empty string is falsy":
   check runJsVanCode("let x = 0; do { x = x + 1; } while (''); x;").output == "1"
   check runJsVanCode("let s = 'x'; let n = 0; let i = 0; while (i < 100000) { if (s) { n = n + 1; } s = ''; i = i + 1; } n;").output == "1"
 
+test "vancode syntax: var hoisted from loop body into condition":
+  check runJsVanCode("while (x != 1) { var x = 1; } x;").output == "1"
+  check runJsVanCode("do_out : while (1 === 1) { if (before) break do_out; var before = 'black'; } before;").output == "black"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
