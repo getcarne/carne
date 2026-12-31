@@ -1599,6 +1599,19 @@ proc buildDateSingleton*(p: ProcessState, rt: Runtime): Value =
 
 proc buildBigIntSingleton*(p: ProcessState, rt: Runtime): Value
 
+proc cellNumIsNaN(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.}
+proc cellNumIsFinite(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.}
+proc cellNumIsInteger(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.}
+proc cellNumIsSafeInteger(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.}
+
 proc primSlotKey(rt: Runtime, tag: string): KeyId =
   ## Hidden own-property key holding a wrapper's primitive value.
   let s = "\x01carnePrim" & tag
@@ -1780,6 +1793,18 @@ proc buildWrapperSingleton(p: ProcessState, rt: Runtime, name: string,
       fnPropSet(p, rt, ctor, sname, cell)
       fnPropSet(p, rt, cell, "name", newStringValueZ(rt, sname.cstring))
       fnPropSet(p, rt, cell, "length", int32Value(slen))
+  if name == "Number":
+    for (cname, cval) in [
+        ("MAX_VALUE", doubleValue(1.7976931348623157e308)),
+        ("MIN_VALUE", doubleValue(5e-324)),
+        ("NaN", doubleValue(0.0 / 0.0)),
+        ("POSITIVE_INFINITY", doubleValue(Inf)),
+        ("NEGATIVE_INFINITY", doubleValue(-Inf)),
+        ("EPSILON", doubleValue(2.220446049250313e-16)),
+        ("MAX_SAFE_INTEGER", doubleValue(9007199254740991.0)),
+        ("MIN_SAFE_INTEGER", doubleValue(-9007199254740991.0)),
+        ("MAX_INTEGER", doubleValue(9007199254740991.0))]:
+      fnPropSet(p, rt, ctor, cname, cval)
   fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, name.cstring))
   fnPropSet(p, rt, ctor, "length", int32Value(1))
   discard popRoot(rt)
@@ -1796,7 +1821,11 @@ proc buildNumberSingleton*(p: ProcessState, rt: Runtime): Value =
     cast[pointer](numberCtorCall), cast[pointer](numberValueOfCell),
     cast[pointer](numberToStringCell),
     @[("parseInt", cast[pointer](parseIntCell), 2'i32),
-      ("parseFloat", cast[pointer](parseFloatCell), 1'i32)])
+      ("parseFloat", cast[pointer](parseFloatCell), 1'i32),
+      ("isNaN", cast[pointer](cellNumIsNaN), 1'i32),
+      ("isFinite", cast[pointer](cellNumIsFinite), 1'i32),
+      ("isInteger", cast[pointer](cellNumIsInteger), 1'i32),
+      ("isSafeInteger", cast[pointer](cellNumIsSafeInteger), 1'i32)])
   p.numberCtor = ctor
   p.numberProto = proto
   ctor

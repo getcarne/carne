@@ -370,6 +370,8 @@ test "vancode syntax: boxed wrapper constructors":
   check runJsVanCode("Number('42');").output == "42"
   check runJsVanCode("Boolean('');").output == "false"
   check runJsVanCode("Number.parseInt('12x');").output == "12"
+  check runJsVanCode("Number.MAX_VALUE + Number.MAX_VALUE;").output == "Infinity"
+  check runJsVanCode("Number.isNaN(NaN);").output == "true"
 
 test "vancode syntax: pattern assignment in expression positions":
   check runJsVanCode("let a; let r = ({a} = {a: 5}); a + ':' + r.a;").output == "5:5"
