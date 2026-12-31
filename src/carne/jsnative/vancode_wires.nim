@@ -29,6 +29,11 @@ block extendVanCodeForJs:
     nkJsCallIndOwn
       # Dynamic method call that must dispatch through own properties first,
       # never through the builtin method table (CommonJS namespaces).
+    nkJsCallIndPriv
+      # `recv.#m(args...)`: nkJsCallInd shape [privGetCall, recv, args...]
+      # but the callee comes from the brand-checked jsPrivGet host
+      # call; argument layout matches jsDispatch (receiver before
+      # the argument block, excluded from declared params).
     nkClassCtor
       # [formalParams, body]
     nkClassField
@@ -342,6 +347,27 @@ block extendVanCodeForJs:
         gen.freeBlock(argBase, argc + 1)
         gen.freeSlot(callee)
         return result
+      if node.kind == nkJsCallIndPriv and node.len >= 2:
+        # Same layout as the jsGetMethod branch above: receiver in
+        # the slot before the argument block (thisValue), declared
+        # params filled from the user arguments only.
+        let recvSlot = gen.compileExpr(node[1])
+        let callee = gen.compileExpr(node[0])
+        let argc = max(0, node.len - 2)
+        let argBase = gen.allocBlock(argc + 1)
+        gen.emit(opMove, int32(argBase), int32(recvSlot), -1)
+        gen.freeSlot(recvSlot)
+        for i in 0 ..< argc:
+          let argSlot = gen.compileExpr(node[i + 2])
+          gen.emit(opMove, int32(argBase + 1 + i), int32(argSlot), -1)
+          gen.freeSlot(argSlot)
+        result = (true, gen.allocSlot())
+        gen.emit(opCall, int32(result.slot), int32(callee),
+          int32(argBase + 1), int64(argc),
+          flags = instrFlagIsCall or instrFlagThisBeforeArgs)
+        gen.freeBlock(argBase, argc + 1)
+        gen.freeSlot(callee)
+        return result
       if node.kind == nkJsCallIndOwn:
         # CommonJS namespace method: always look up the own field first.
         # Builtin method names (`join`, `push`, ...) must not hijack it.
@@ -443,6 +469,24 @@ block extendVanCodeForJs:
       ## Runtime brand id packed from the class-name source position
       ## (unique per declaration, no parser state).
       line * 1_000_000 + col
+
+    proc jsContainsYield(n: Node): bool =
+      ## Any `yield` under `n` outside nested function/class bodies
+      ## (those yields belong to their own generators).
+      if n == nil:
+        return false
+      case n.kind
+      of nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString, nkRegex,
+          nkIdent, nkVarTy, nkDocComment:
+        return false
+      of nkClassDef, nkProc, nkCoroutine, nkIterator:
+        return false
+      of nkYield:
+        return true
+      else:
+        for i in 0 ..< n.len:
+          if jsContainsYield(n[i]): return true
+        return false
 
     proc jsMemberProcName(line, col: int64, isStatic: bool, name: string,
         accKind: string = ""): string =
@@ -592,7 +636,18 @@ block extendVanCodeForJs:
     proc jsMemberName(m: Node, idx: int): string =
       ## Proc-name component for a member: plain name, or a unique
       ## placeholder for computed names (real key resolved at runtime).
-      if m[0].kind == nkBracket: "computed" & $idx else: m[0].ident
+      ## Private members get a `priv_` prefix: `#x` and `x` would
+      ## otherwise generate the same proc name and collide in the
+      ## module proc registry (wrapper calls then land on the
+      ## wrong member body).
+      if m[0].kind == nkBracket: "computed" & $idx
+      else:
+        # Private flag position differs by member kind (method
+        # node: [name, static, formal, body, priv, ...]; accessor
+        # and field nodes carry it at index 2).
+        let priv = if m.kind == nkClassMethod: m[4].boolVal
+          else: m[2].boolVal
+        (if priv: "priv_" else: "") & m[0].ident
 
     proc memberHasRestPack(n: Node, depth = 0): bool =
       ## Whether a member body packs a rest parameter (either
@@ -777,6 +832,18 @@ block extendVanCodeForJs:
       for b in staticBlocks:
         for s in b[0]:
           jsBindRefs(s, clsName, bindBaseName, false, true, dummy)
+
+      # Instance-field computed names evaluate at definition time,
+      # not in the ctor: hoist yield-bearing ones into temps here
+      # (enclosing proc) so generator suspension survives (R1b).
+      for fi, f in instanceFields:
+        if f[0].kind == nkBracket and f[0].len >= 1 and
+            jsContainsYield(f[0][0]):
+          let tmpName = base & "_fk" & $fi
+          let fkSlot = gen.compileExpr(ast.newTree(nkInfix,
+            ast.newIdent("="), ast.newIdent(tmpName), f[0][0]))
+          gen.freeSlot(fkSlot)
+          f[0][0] = ast.newIdent(tmpName)
 
       # Instance field initializers: `this.x = init` (private fields go
       # through the brand-checked setter with the raw name; the host
@@ -1303,7 +1370,7 @@ block extendVanCodeForJs:
         for i in 1 ..< node.len:
           argNodes.add(node[i])
         return (true, gen.jsHostCall(node[0].ident, argNodes))
-      if node.kind in {nkJsCallInd, nkJsCallIndOwn}:
+      if node.kind in {nkJsCallInd, nkJsCallIndOwn, nkJsCallIndPriv}:
         return gen.jsCallGuard(node)
       (false, -1)
 

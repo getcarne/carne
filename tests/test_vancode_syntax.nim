@@ -401,6 +401,11 @@ test "vancode syntax: boxed wrapper constructors":
   check runJsVanCode("var p = { m() { return 'base'; } }; var o = { __proto__: p, m() { return super.m() + '+own'; } }; var q = { __proto__: o }; q.m();").output == "base+own"
   check runJsVanCode("var proto = { method() { return 42; } }; var o = { *g() { yield super.method(); } }; Object.setPrototypeOf(o, proto); o.g().next().value;").output == "42"
   check runJsVanCode("var proto = { _x: 0, set x(v) { this._x = v; } }; var o = { set x(v) { super.x = v; } }; Object.setPrototypeOf(o, proto); o.x = 1; o._x + '|' + proto._x;").output == "1|0"
+  # Private/public same-name members must not collide in the proc
+  # registry (decl + expression forms, static + instance).
+  check runJsVanCode("class C { #x(v) { return v / 2; } x() { return this.#x(84); } } new C().x();").output == "42"
+  check runJsVanCode("var C = class { static #x(v) { return v * 2; } static x() { return this.#x(43); } }; C.x();").output == "86"
+  check runJsVanCode("Object.prototype.hasOwnProperty.call({a: 1}, 'a') + '|' + Object.prototype.hasOwnProperty.call({}, 'a');").output == "true|false"
 
 test "vancode syntax: pattern assignment in expression positions":
   check runJsVanCode("let a; let r = ({a} = {a: 5}); a + ':' + r.a;").output == "5:5"

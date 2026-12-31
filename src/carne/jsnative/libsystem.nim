@@ -1913,6 +1913,22 @@ proc objectCtorCall(ctx: pointer, rt: Runtime, thisValue: Value,
   discard popRoot(rt)
   hostCallHandled
 
+proc objProtoHasOwnCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.}
+
+proc objProtoToStringCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Object.prototype.toString`: "[object Object]" for plain
+  ## receivers (brand-specific results ride their own protos).
+  discard ctx
+  discard thisValue
+  discard args
+  discard argc
+  outValue[] = hostStringValue(rt, "[object Object]")
+  hostCallHandled
+
 proc buildObjectSingleton*(p: ProcessState, rt: Runtime): Value =
   ## Lazily built `Object` singleton cell (statics are patched in
   ## by patchSysCells on first sysObject access, like the other
@@ -1927,6 +1943,18 @@ proc buildObjectSingleton*(p: ProcessState, rt: Runtime): Value =
     return emptyValue()
   discard pushRoot(rt, ctor)
   let proto = fnPrototype(p, rt, ctor, true)
+  if isObjectValue(proto):
+    for (mname, mfn) in [("hasOwnProperty", objProtoHasOwnCell),
+        ("toString", objProtoToStringCell)]:
+      let mcell = newHostFunctionValue(rt, cast[pointer](p),
+        cast[pointer](mfn))
+      if not isEmpty(mcell):
+        discard pushRoot(rt, mcell)
+        setProp(rt, proto, mname, mcell)
+        fnPropSet(p, rt, mcell, "name",
+          newStringValueZ(rt, mname.cstring))
+        fnPropSet(p, rt, mcell, "length", int32Value(1))
+        discard popRoot(rt)
   fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, "Object".cstring))
   fnPropSet(p, rt, ctor, "length", int32Value(1))
   discard popRoot(rt)
@@ -2510,8 +2538,8 @@ proc superBaseMeta(ctx: Runtime, exception: ptr Value,
       exception, "TypeError")
   base
 
-proc implSysSuperGet*(ctx: Runtime, exception: ptr Value,
-    clsMeta, keyVal, receiver: Value): Value =
+proc implSysSuperGet*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, clsMeta, keyVal, receiver: Value): Value =
   ## `super.m` / `super[k]` read: base-meta methods lookup (accessor
   ## aware, receiver-threaded), receiver fallback for fields.
   let base = superBaseMeta(ctx, exception, clsMeta)
@@ -2523,7 +2551,9 @@ proc implSysSuperGet*(ctx: Runtime, exception: ptr Value,
     # Object-literal home object: the walk starts at the home
     # object's own prototype (empty shape prototype means
     # Object.prototype, which carries no methods here).
-    let homeProto = shapePrototype(ctx, objectShapeId(clsMeta))
+    var homeProto = shapePrototype(ctx, objectShapeId(clsMeta))
+    if isEmpty(homeProto):
+      homeProto = objectProtoOf(p, ctx)
     if isObjectValue(homeProto):
       let acc = objectLookupAccessor(ctx, homeProto, key)
       if acc.code == 2:
@@ -2562,8 +2592,8 @@ proc implSysSuperGet*(ctx: Runtime, exception: ptr Value,
       return rhit.value
   undefinedValue()
 
-proc implSysSuperSet*(ctx: Runtime, exception: ptr Value,
-    baseArg, keyVal, receiver, v: Value): Value =
+proc implSysSuperSet*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, baseArg, keyVal, receiver, v: Value): Value =
   ## `super.m = v`: run the setter found on the home prototype
   ## (object literals) or base-meta methods (classes) with the
   ## receiver as `this`; with no setter, define the property on
@@ -2578,6 +2608,8 @@ proc implSysSuperSet*(ctx: Runtime, exception: ptr Value,
     holder = getProp(ctx, baseArg, "methods")
   else:
     holder = shapePrototype(ctx, objectShapeId(baseArg))
+    if isEmpty(holder):
+      holder = objectProtoOf(p, ctx)
   if isObjectValue(holder):
     let acc = objectLookupAccessor(ctx, holder, key)
     if acc.code == 2:
@@ -2598,10 +2630,10 @@ proc superPackedArgs(ctx: Runtime, arr: Value): seq[Value] =
     for i in 0 ..< arrayLength(arr):
       result.add(arrayGet(arr, i))
 
-proc implSysSuperCall*(ctx: Runtime, exception: ptr Value,
-    clsMeta, keyVal, receiver, argsArr: Value): Value =
+proc implSysSuperCall*(p: ProcessState, ctx: Runtime,
+    exception: ptr Value, clsMeta, keyVal, receiver, argsArr: Value): Value =
   ## `super.m(args...)` dynamic form: look up, then call with receiver.
-  let fn = implSysSuperGet(ctx, exception, clsMeta, keyVal, receiver)
+  let fn = implSysSuperGet(p, ctx, exception, clsMeta, keyVal, receiver)
   if not isEmpty(exception[]):
     return emptyValue()
   let (res, st) = callFunction(ctx, fn, superPackedArgs(ctx, argsArr),
@@ -4799,6 +4831,16 @@ proc cellObjHasOwn(ctx: pointer, rt: Runtime, thisValue: Value,
   callImpl(rt, outValue,
     proc (c: Runtime, ex: ptr Value): Value {.closure.} =
       implSysObjHasOwn(p, c, ex, a, b))
+
+proc objProtoHasOwnCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Object.prototype.hasOwnProperty(k)`: receiver is `thisValue`.
+  let p = cast[ProcessState](ctx)
+  let k = valueArg(args, argc, 0)
+  callImpl(rt, outValue,
+    proc (c: Runtime, ex: ptr Value): Value {.closure.} =
+      implsysObjHasOwn(p, c, ex, thisValue, k))
 
 proc cellObjFromEntries(ctx: pointer, rt: Runtime, thisValue: Value,
     args: ptr UncheckedArray[Value], argc: int32,
@@ -8364,7 +8406,7 @@ proc superGetBuiltinImpl(p: ProcessState, rt: Runtime,
   discard p
   callImpl(rt, outValue,
     proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
-      implSysSuperGet(ctx, ex, valueArg(args, argc, 0),
+      implSysSuperGet(p, ctx, ex, valueArg(args, argc, 0),
         valueArg(args, argc, 1), valueArg(args, argc, 2)))
 
 proc superCallBuiltinImpl(p: ProcessState, rt: Runtime,
@@ -8374,7 +8416,7 @@ proc superCallBuiltinImpl(p: ProcessState, rt: Runtime,
   discard p
   callImpl(rt, outValue,
     proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
-      implSysSuperCall(ctx, ex, valueArg(args, argc, 0),
+      implSysSuperCall(p, ctx, ex, valueArg(args, argc, 0),
         valueArg(args, argc, 1), valueArg(args, argc, 2),
         valueArg(args, argc, 3)))
 
@@ -8385,7 +8427,7 @@ proc superSetBuiltinImpl(p: ProcessState, rt: Runtime,
   discard p
   callImpl(rt, outValue,
     proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
-      implSysSuperSet(ctx, ex, valueArg(args, argc, 0),
+      implSysSuperSet(p, ctx, ex, valueArg(args, argc, 0),
         valueArg(args, argc, 1), valueArg(args, argc, 2),
         valueArg(args, argc, 3)))
 

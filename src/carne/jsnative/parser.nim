@@ -3178,7 +3178,44 @@ proc parsePrimary(p: var Parser): Node =
       ast.newTree(nkFormalParams, ast.newIdent("any")),
       ast.newTree(nkBlock, decl, ast.newTree(nkReturn, retIdent)))
     p.hoists.add(procNode)
-    result = ast.newTree(nkCall, ast.newIdent(gname.ident, t.ln, t.col))
+    # Computed names containing `yield` (class defined in a
+    # generator) must evaluate in the ENCLOSING proc: the maker
+    # proc boundary would lose the suspension. Extract those key
+    # expressions into temps assigned before the maker call, in
+    # member order (heritage/order deviations confined to this
+    # exotic shape; R1b).
+    proc containsYield(n: Node): bool =
+      if n == nil:
+        return false
+      case n.kind
+      of nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString, nkRegex,
+          nkIdent, nkVarTy, nkDocComment:
+        return false
+      of nkClassDef, nkProc, nkCoroutine, nkIterator:
+        return false
+      of nkYield:
+        return true
+      else:
+        for i in 0 ..< n.len:
+          if containsYield(n[i]): return true
+        return false
+    var cpnTmpTree: Node = nil
+    for i in 4 ..< decl.len:
+      let m = decl[i]
+      if m.len >= 1 and m[0].kind == nkBracket and m[0].len >= 1 and
+          containsYield(m[0][0]):
+        let tmp = p.freshTmp("cpn")
+        if cpnTmpTree == nil:
+          cpnTmpTree = ast.newTree(nkTuple)
+        cpnTmpTree.add(ast.newTree(nkInfix, ast.newIdent("="),
+          ast.newIdent(tmp.ident, tmp.ln, tmp.col), m[0][0]))
+        m[0][0] = ast.newIdent(tmp.ident, tmp.ln, tmp.col)
+    if cpnTmpTree != nil:
+      cpnTmpTree.add(ast.newTree(nkCall,
+        ast.newIdent(gname.ident, t.ln, t.col)))
+      result = cpnTmpTree
+    else:
+      result = ast.newTree(nkCall, ast.newIdent(gname.ident, t.ln, t.col))
   of tkPunct:
     if t.s == "(":
       if p.isArrowParenAheadFrom():
@@ -3610,7 +3647,7 @@ proc privDispatch(recv, nameLit: Node, args: seq[Node]): Node =
   var tup = ast.newTree(nkTuple)
   tup.add(ast.newTree(nkInfix, ast.newIdent("="),
     ast.newIdent(tmp), recv))
-  var call = ast.newTree(nkJsCallInd,
+  var call = ast.newTree(nkJsCallIndPriv,
     ast.newTree(nkCall, ast.newIdent("jsPrivGet"),
       ast.newIdent(tmp), ast.newEmpty(), nameLit))
   call.add(ast.newIdent(tmp))
@@ -4782,6 +4819,11 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       if nt.kind != tkIdent:
         raise err(nt, "expected function name")
       ast.newIdent(nt.s, nt.ln, nt.col)
+  # Param defaults evaluate in the method context too (`super` in
+  # a method's formal defaults is grammatical), so the super
+  # context is installed before the parameter list.
+  let savedSuperCtxOuter = p.superCtx
+  p.superCtx = if superAllowed: 1 else: 0
   p.expectPunct("(")
   let (formal, specs, paramHoists) = p.parseParamList()
   p.expectPunct(")")
@@ -4862,6 +4904,7 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       p.arrowDepth = savedArrowDepth
       p.tyEnv = savedEnv
       b
+  p.superCtx = savedSuperCtxOuter
   if isGen:
     # Generator function: the declaration binds a factory proc that
     # mints the generator object around the hoisted body proc
