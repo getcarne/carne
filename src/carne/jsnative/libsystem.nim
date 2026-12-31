@@ -1573,6 +1573,236 @@ proc buildDateSingleton*(p: ProcessState, rt: Runtime): Value =
   p.dateProto = proto
   ctor
 
+# --- Boxed wrappers (Number/String/Boolean singletons) -------------------
+
+proc primSlotKey(rt: Runtime, tag: string): KeyId =
+  ## Hidden own-property key holding a wrapper's primitive value.
+  let s = "\x01carnePrim" & tag
+  internKey(rt, cast[ptr UncheckedArray[char]](addr s[0]), s.len)
+
+proc primSlotOf(rt: Runtime, obj: Value, tag: string): tuple[found: bool, v: Value] =
+  if not isObjectValue(obj):
+    return (false, emptyValue())
+  let found = objectLookupOwn(rt, obj, primSlotKey(rt, tag))
+  if found.found:
+    (true, found.value)
+  else:
+    (false, emptyValue())
+
+proc setPrimSlot(rt: Runtime, obj: Value, tag: string, v: Value) =
+  let key = primSlotKey(rt, tag)
+  discard objectAddProperty(rt, obj, key, v)
+  discard objectSetSlotHidden(rt, obj, key, true)
+
+proc wrapperIsNew(p: ProcessState, rt: Runtime, thisValue: Value,
+    proto: Value): bool =
+  ## `new Wrapper()` detection (Date pattern): the `__jsNew`
+  ## instance carries the singleton prototype as shape prototype.
+  if p == nil or not isObjectValue(thisValue) or isEmpty(proto):
+    return false
+  bitsOf(shapePrototype(rt, objectShapeId(thisValue))) == bitsOf(proto)
+
+proc numberCtorCall(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  var ex = emptyValue()
+  let arg0 = if argc > 0 and args != nil: args[0] else: undefinedValue()
+  let prim = toPrimitiveValue(rt, addr ex, arg0, false)
+  if not isEmpty(ex):
+    outValue[] = ex
+    return hostCallThrow
+  let num = jsToNumberWithBigInt(rt, prim)
+  if p != nil and wrapperIsNew(p, rt, thisValue, p.numberProto):
+    discard pushRoot(rt, thisValue)
+    setPrimSlot(rt, thisValue, "Num", doubleValue(num))
+    discard popRoot(rt)
+    outValue[] = thisValue
+  else:
+    outValue[] = doubleValue(num)
+  hostCallHandled
+
+proc stringCtorCall(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  var ex = emptyValue()
+  let arg0 = if argc > 0 and args != nil: args[0] else: undefinedValue()
+  let prim = toPrimitiveValue(rt, addr ex, arg0, true)
+  if not isEmpty(ex):
+    outValue[] = ex
+    return hostCallThrow
+  let s = jsToStringValue(rt, prim)
+  if p != nil and wrapperIsNew(p, rt, thisValue, p.stringProto):
+    discard pushRoot(rt, thisValue)
+    setPrimSlot(rt, thisValue, "Str", s)
+    discard popRoot(rt)
+    outValue[] = thisValue
+  else:
+    outValue[] = s
+  hostCallHandled
+
+proc booleanCtorCall(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  let arg0 = if argc > 0 and args != nil: args[0] else: undefinedValue()
+  let b = isTruthyValue(arg0)
+  if p != nil and wrapperIsNew(p, rt, thisValue, p.booleanProto):
+    discard pushRoot(rt, thisValue)
+    setPrimSlot(rt, thisValue, "Bool", boolValue(b))
+    discard popRoot(rt)
+    outValue[] = thisValue
+  else:
+    outValue[] = boolValue(b)
+  hostCallHandled
+
+proc numberValueOfCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard args
+  discard argc
+  let (found, v) = primSlotOf(rt, thisValue, "Num")
+  outValue[] = if found: v else: emptyValue()
+  hostCallHandled
+
+proc numberToStringCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard args
+  discard argc
+  let (found, v) = primSlotOf(rt, thisValue, "Num")
+  outValue[] = if found:
+    hostStringValue(rt, formatJsNumber(jsToNumberValue(v)))
+  else:
+    hostStringValue(rt, "[object Object]")
+  hostCallHandled
+
+proc stringValueOfCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard args
+  discard argc
+  let (found, v) = primSlotOf(rt, thisValue, "Str")
+  outValue[] = if found: v else: emptyValue()
+  hostCallHandled
+
+proc booleanValueOfCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard args
+  discard argc
+  let (found, v) = primSlotOf(rt, thisValue, "Bool")
+  outValue[] = if found: v else: emptyValue()
+  hostCallHandled
+
+proc booleanToStringCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard args
+  discard argc
+  let (found, v) = primSlotOf(rt, thisValue, "Bool")
+  outValue[] = hostStringValue(rt,
+    if found and asBool(v): "true" else: "false")
+  hostCallHandled
+
+proc parseIntCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  outValue[] = doubleValue(implSysParseIntValue(rt,
+    if argc > 0 and args != nil: args[0] else: undefinedValue(),
+    if argc > 1 and args != nil: args[1] else: undefinedValue()))
+  hostCallHandled
+
+proc parseFloatCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard thisValue
+  outValue[] = doubleValue(implSysParseFloatValue(rt,
+    if argc > 0 and args != nil: args[0] else: undefinedValue()))
+  hostCallHandled
+
+proc buildWrapperSingleton(p: ProcessState, rt: Runtime, name: string,
+    ctorFn: pointer, valueOfFn, toStringFn: pointer,
+    statics: seq[tuple[sname: string, sfn: pointer, slen: int32]]
+    ): tuple[ctor: Value, proto: Value] =
+  ## Shared singleton builder (Date shape): ctor cell + prototype
+  ## with valueOf/toString, statics as fn-props, name/length set.
+  if p == nil or rt == nil:
+    return (emptyValue(), emptyValue())
+  let ctor = newHostFunctionValue(rt, cast[pointer](p), ctorFn)
+  if isEmpty(ctor):
+    return (emptyValue(), emptyValue())
+  discard pushRoot(rt, ctor)
+  let proto = fnPrototype(p, rt, ctor, true)
+  if isObjectValue(proto):
+    for (mname, mfn) in [("valueOf", valueOfFn), ("toString", toStringFn)]:
+      let cell = newHostFunctionValue(rt, cast[pointer](p), mfn)
+      if not isEmpty(cell):
+        setProp(rt, proto, mname, cell)
+        fnPropSet(p, rt, cell, "name", newStringValueZ(rt, mname.cstring))
+        fnPropSet(p, rt, cell, "length", int32Value(0))
+  for (sname, sfn, slen) in statics:
+    let cell = newHostFunctionValue(rt, cast[pointer](p), sfn)
+    if not isEmpty(cell):
+      fnPropSet(p, rt, ctor, sname, cell)
+      fnPropSet(p, rt, cell, "name", newStringValueZ(rt, sname.cstring))
+      fnPropSet(p, rt, cell, "length", int32Value(slen))
+  fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, name.cstring))
+  fnPropSet(p, rt, ctor, "length", int32Value(1))
+  discard popRoot(rt)
+  rootAsyncValue(p, rt, ctor)
+  (ctor, proto)
+
+proc buildNumberSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Lazily built `Number` singleton cell (see buildDateSingleton).
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.numberCtor):
+    return p.numberCtor
+  let (ctor, proto) = buildWrapperSingleton(p, rt, "Number",
+    cast[pointer](numberCtorCall), cast[pointer](numberValueOfCell),
+    cast[pointer](numberToStringCell),
+    @[("parseInt", cast[pointer](parseIntCell), 2'i32),
+      ("parseFloat", cast[pointer](parseFloatCell), 1'i32)])
+  p.numberCtor = ctor
+  p.numberProto = proto
+  ctor
+
+proc buildStringSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Lazily built `String` singleton cell.
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.stringCtor):
+    return p.stringCtor
+  let (ctor, proto) = buildWrapperSingleton(p, rt, "String",
+    cast[pointer](stringCtorCall), cast[pointer](stringValueOfCell),
+    cast[pointer](stringValueOfCell), @[])
+  p.stringCtor = ctor
+  p.stringProto = proto
+  ctor
+
+proc buildBooleanSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Lazily built `Boolean` singleton cell.
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.booleanCtor):
+    return p.booleanCtor
+  let (ctor, proto) = buildWrapperSingleton(p, rt, "Boolean",
+    cast[pointer](booleanCtorCall), cast[pointer](booleanValueOfCell),
+    cast[pointer](booleanToStringCell), @[])
+  p.booleanCtor = ctor
+  p.booleanProto = proto
+  ctor
+
 # --- BigInt (host layer; brand helpers live in hostapi) -------------------
 
 proc implSysBigIntLit*(ctx: Runtime, exception: ptr Value,
@@ -4731,10 +4961,18 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
       discard args
       discard argc
       let rt = cast[Runtime](rtPtr)
-      if p.sysObject != nil:
-        outValue[] = p.sysObject(rt, name)
+      case name
+      of "Number":
+        outValue[] = buildNumberSingleton(p, rt)
+      of "String":
+        outValue[] = buildStringSingleton(p, rt)
+      of "Boolean":
+        outValue[] = buildBooleanSingleton(p, rt)
       else:
-        outValue[] = newObjectValue(rt)
+        if p.sysObject != nil:
+          outValue[] = p.sysObject(rt, name)
+        else:
+          outValue[] = newObjectValue(rt)
       hostCallHandled
 
   for (exportName, procName) in [("Math", "__sysMath"),

@@ -357,6 +357,20 @@ test "vancode syntax: object valueOf/toString coercion":
   check runJsVanCode("({valueOf: function() { return '7'; }} < 10);").output == "true"
   check runJsVanCode("let r = ''; try { ({valueOf: function() { throw new Error('boom'); }} + 1); } catch (e) { r = e.name + ':' + e.message; } r;").output == "Error:boom"
 
+test "vancode syntax: boxed wrapper constructors":
+  check runJsVanCode("typeof Number;").output == "function"
+  check runJsVanCode("Number.name;").output == "Number"
+  check runJsVanCode("new Number(3) + 1;").output == "4"
+  check runJsVanCode("new Number(3).valueOf();").output == "3"
+  check runJsVanCode("new String('1') + 1;").output == "11"
+  check runJsVanCode("new String('x').valueOf();").output == "x"
+  check runJsVanCode("String(new String('y'));").output == "y"
+  check runJsVanCode("new Boolean(0).valueOf();").output == "false"
+  check runJsVanCode("new Boolean(1) ? 1 : 2;").output == "1"
+  check runJsVanCode("Number('42');").output == "42"
+  check runJsVanCode("Boolean('');").output == "false"
+  check runJsVanCode("Number.parseInt('12x');").output == "12"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

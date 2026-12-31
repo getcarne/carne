@@ -176,6 +176,18 @@ type
       ## empty until first `__sysDate()` access.
     dateProto*: Value
       ## The Date singleton's prototype object (instance brand).
+    numberCtor*: Value
+      ## Lazily built `Number` singleton constructor cell.
+    numberProto*: Value
+      ## The Number singleton's prototype object (instance brand).
+    stringCtor*: Value
+      ## Lazily built `String` singleton constructor cell.
+    stringProto*: Value
+      ## The String singleton's prototype object (instance brand).
+    booleanCtor*: Value
+      ## Lazily built `Boolean` singleton constructor cell.
+    booleanProto*: Value
+      ## The Boolean singleton's prototype object (instance brand).
     bigIntCtor*: Value
       ## Lazily built `BigInt` singleton constructor cell; empty until
       ## first `BigInt` global initialization.

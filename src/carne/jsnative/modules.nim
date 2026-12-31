@@ -510,6 +510,12 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
         case gname
         of "Date":
           cell = libsystem.buildDateSingleton(loader.process, grt)
+        of "Number":
+          cell = libsystem.buildNumberSingleton(loader.process, grt)
+        of "String":
+          cell = libsystem.buildStringSingleton(loader.process, grt)
+        of "Boolean":
+          cell = libsystem.buildBooleanSingleton(loader.process, grt)
         of "BigInt":
           cell = libsystem.buildBigIntSingleton(loader.process, grt)
         of "Set":
@@ -547,11 +553,7 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
             of "globalThis": "GlobalThis"
             else: gname
           let singleton = loader.process.sysObject(grt, expName)
-          if gname in ["Number", "Boolean", "String"]:
-            cell = libsystem.singletonFunctionCell(loader.process, grt,
-              gname, singleton)
-          else:
-            cell = singleton
+          cell = singleton
         if not isEmpty(cell):
           discard moduleSetGlobal(grt, uint64(module.id), int(slot), cell)
   discard loader.script.addProc(module, "jsGetMethod",
