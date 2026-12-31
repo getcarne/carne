@@ -554,6 +554,16 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
   let hookP = processStateOf(hookCtx)
   let bigProto = if hookP != nil: hookP.bigIntProto else: emptyValue()
 
+  template primOf(v: Value, preferString: bool): Value =
+    ## OrdinaryToPrimitive with throw propagation (returns from
+    ## the hook with hostCallThrow on conversion failure).
+    var ex = emptyValue()
+    let pv = libsystem.toPrimitiveValue(runtime, addr ex, v, preferString)
+    if not isEmpty(ex):
+      outValue[] = ex
+      return hostCallThrow
+    pv
+
   case instr.op
   of jsOpAwait:
     let p = cast[ProcessState](hookCtx)
@@ -631,8 +641,8 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       slot(instr.b), outValue)
     if powSt != 0:
       return powSt
-    outValue[] = doubleValue(pow(jsToNumberValue(slot(instr.a)),
-      jsToNumberValue(slot(instr.b))))
+    outValue[] = doubleValue(pow(jsToNumberValue(primOf(slot(instr.a), false)),
+      jsToNumberValue(primOf(slot(instr.b), false))))
     return 1
   of jsOpNeg, opNegNumber:
     # Non-number negation coercion (core opNegNumber delegates here;
@@ -640,7 +650,7 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     let negSt = jsBigIntUnary(runtime, bigProto, instr.op, slot(instr.a), outValue)
     if negSt != 0:
       return negSt
-    outValue[] = doubleValue(-jsToNumberValue(slot(instr.a)))
+    outValue[] = doubleValue(-jsToNumberValue(primOf(slot(instr.a), false)))
     return 1
   of jsOpNot:
     outValue[] = boolValue(not isTruthyValue(slot(instr.a)))
@@ -651,10 +661,10 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     if isBigIntValue(runtime, slot(instr.a)):
       return throwJsError(runtime, outValue, "TypeError",
         "Cannot convert a BigInt value to a number")
-    outValue[] = doubleValue(jsToNumberValue(slot(instr.a)))
+    outValue[] = doubleValue(jsToNumberValue(primOf(slot(instr.a), false)))
     return 1
   of jsOpToString:
-    outValue[] = jsToStringValue(runtime, slot(instr.a))
+    outValue[] = jsToStringValue(runtime, primOf(slot(instr.a), true))
     return 1
   of opEq:
     let (bEqH, bEq) = jsBigIntStrictEq(runtime, slot(instr.a),
@@ -1195,22 +1205,24 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
       slot(instr.b), outValue)
     if addSt != 0:
       return addSt
-    outValue[] = jsAddValues(runtime, slot(instr.a), slot(instr.b))
+    outValue[] = jsAddValues(runtime, primOf(slot(instr.a), false),
+      primOf(slot(instr.b), false))
     return 1
   of opSubNumber, opMulNumber, opDivNumber, opModNumber:
     let arithSt = jsBigIntBinary(runtime, bigProto, instr.op, slot(instr.a),
       slot(instr.b), outValue)
     if arithSt != 0:
       return arithSt
-    outValue[] = jsArithValues(instr.op, slot(instr.a), slot(instr.b))
+    outValue[] = jsArithValues(instr.op, primOf(slot(instr.a), false),
+      primOf(slot(instr.b), false))
     return 1
   of opBitAnd, opBitOr, opBitXor, opShl, opShr, opUShr:
     let bitSt = jsBigIntBinary(runtime, bigProto, instr.op, slot(instr.a),
       slot(instr.b), outValue)
     if bitSt != 0:
       return bitSt
-    let ia = jsToInt32Value(slot(instr.a))
-    let ib = jsToInt32Value(slot(instr.b))
+    let ia = jsToInt32Value(primOf(slot(instr.a), false))
+    let ib = jsToInt32Value(primOf(slot(instr.b), false))
     let sh = uint32(ib) and 31'u32
     outValue[] = case instr.op
       of opBitAnd: int32Value(ia and ib)
@@ -1224,7 +1236,7 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     let notSt = jsBigIntUnary(runtime, bigProto, instr.op, slot(instr.a), outValue)
     if notSt != 0:
       return notSt
-    outValue[] = int32Value(not jsToInt32Value(slot(instr.a)))
+    outValue[] = int32Value(not jsToInt32Value(primOf(slot(instr.a), false)))
     return 1
   of opLt, opLe, opGt, opGe:
     let a = slot(instr.a)
@@ -1236,15 +1248,18 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
         outValue[] = boolValue(false)
         return 1
       cmp = bCmp
-    elif isStringCellValue(a) and isStringCellValue(b):
-      cmp = cmpNimStr(stringBytes(rt, a), stringBytes(rt, b))
     else:
-      let fa = jsToNumberValue(a)
-      let fb = jsToNumberValue(b)
-      cmp = if fa < fb: -1 elif fa > fb: 1 else: 0
-      if fa != fa or fb != fb:
-        outValue[] = boolValue(false)
-        return 1
+      let pa = primOf(a, false)
+      let pb = primOf(b, false)
+      if isStringCellValue(pa) and isStringCellValue(pb):
+        cmp = cmpNimStr(stringBytes(rt, pa), stringBytes(rt, pb))
+      else:
+        let fa = jsToNumberValue(pa)
+        let fb = jsToNumberValue(pb)
+        cmp = if fa < fb: -1 elif fa > fb: 1 else: 0
+        if fa != fa or fb != fb:
+          outValue[] = boolValue(false)
+          return 1
     outValue[] = boolValue(case instr.op
       of opLt: cmp < 0
       of opLe: cmp <= 0

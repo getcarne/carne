@@ -909,6 +909,69 @@ proc isDateValue*(rt: Runtime, obj: Value): bool =
   ## brand check; forgery via the hidden key is a known deviation).
   dateTsOf(rt, obj).found
 
+proc toPrimitiveValue*(rt: Runtime, ex: ptr Value, v: Value,
+    preferString: bool): Value =
+  ## OrdinaryToPrimitive: for object/function/array cells, call
+  ## `valueOf` then `toString` (number hint; reversed for string
+  ## hint) until a primitive comes back. Brand shortcuts: BigInt
+  ## wrappers stay as-is (callers convert), Dates yield their
+  ## timestamp (their valueOf). On throw, `ex` receives the thrown
+  ## value (or a TypeError when both methods return objects) and
+  ## emptyValue is returned. Non-objects pass through unchanged.
+  if not isCell(v):
+    return v
+  let kind = kindOfCell(v)
+  if kind == cellString:
+    return v
+  if kind notin {cellObject, cellArray, cellFunction}:
+    return v
+  if isBigIntValue(rt, v):
+    return v
+  if kind == cellObject and not preferString:
+    let (isDate, ts) = dateTsOf(rt, v)
+    if isDate:
+      return doubleValue(ts)
+  let methods = if preferString: ["toString", "valueOf"]
+    else: ["valueOf", "toString"]
+  if preferString and kind == cellObject:
+    # Plain objects have no Object.prototype.toString in their
+    # chain here; JS would find it and produce "[object Object]"
+    # before ever consulting valueOf. Emulate when toString is
+    # absent but valueOf is present (own or inherited).
+    let ts = getProp(rt, v, "toString")
+    if isEmpty(ts) or isUndefined(ts):
+      let vo = getProp(rt, v, "valueOf")
+      if isCell(vo) and kindOfCell(vo) == cellFunction:
+        return hostStringValue(rt, "[object Object]")
+  var foundAny = false
+  for mname in methods:
+    let m = getProp(rt, v, mname)
+    if isEmpty(m) or isUndefined(m):
+      continue
+    foundAny = true
+    if not (isCell(m) and kindOfCell(m) == cellFunction):
+      ex[] = makeJsErrorValue(rt, "TypeError", mname & " is not a function")
+      return emptyValue()
+    let (res, st) = callJsFunction(rt, m, [], v)
+    if st == runUncaughtThrow:
+      ex[] = res
+      return emptyValue()
+    if not isRunOk(st):
+      continue
+    if isCell(res) and kindOfCell(res) in {cellObject, cellArray,
+        cellFunction}:
+      continue
+    return res
+  if not foundAny:
+    # No conversion methods in the chain (plain objects whose
+    # prototype carries none here): the observable JS result is
+    # the default string conversion (then NaN for numeric use).
+    # Genuine both-return-objects cases still TypeError below.
+    return jsToStringValue(rt, v)
+  ex[] = makeJsErrorValue(rt, "TypeError",
+    "Cannot convert object to primitive value")
+  emptyValue()
+
 proc setDateTs(rt: Runtime, obj: Value, ms: float64) =
   let key = dateTsKey(rt)
   discard objectAddProperty(rt, obj, key, doubleValue(ms))
@@ -6846,7 +6909,12 @@ proc toStrImpl(p: ProcessState, rt: Runtime,
       outValue[] = hostStringValue(rt,
         formatNumberRadix(asNumber(args[0]), radix))
       return 1
-  outValue[] = jsToStringValue(rt, args[0])
+  var ex = emptyValue()
+  let prim = toPrimitiveValue(rt, addr ex, args[0], true)
+  if not isEmpty(ex):
+    outValue[] = ex
+    return hostCallThrow
+  outValue[] = jsToStringValue(rt, prim)
   return 1
 
 proc numToFixedImpl(p: ProcessState, rt: Runtime,

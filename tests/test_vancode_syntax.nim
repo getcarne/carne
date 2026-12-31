@@ -348,6 +348,15 @@ test "vancode syntax: function names and error ctor identity":
   check runJsVanCode("let c; try { 1n + 1; } catch (e) { c = e; } c.constructor === TypeError;").output == "true"
   check runJsVanCode("Math.max.name;").output == "max"
 
+test "vancode syntax: object valueOf/toString coercion":
+  check runJsVanCode("({valueOf: function() { return 3; }} % 2);").output == "1"
+  check runJsVanCode("({valueOf: function() { return 3; }} + 1);").output == "4"
+  check runJsVanCode("({toString: function() { return '5'; }} * 2);").output == "10"
+  check runJsVanCode("'' + {toString: function() { return 'x'; }};").output == "x"
+  check runJsVanCode("String({valueOf: function() { return 9; }});").output == "[object Object]"
+  check runJsVanCode("({valueOf: function() { return '7'; }} < 10);").output == "true"
+  check runJsVanCode("let r = ''; try { ({valueOf: function() { throw new Error('boom'); }} + 1); } catch (e) { r = e.name + ':' + e.message; } r;").output == "Error:boom"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
