@@ -257,6 +257,11 @@ test "vancode syntax: new on literal and function callees":
   check runJsVanCode("const c = new function() { this.x = 7; }; c.x;").output == "7"
   check runJsVanCode("const c = new class { constructor() { this.x = 8; } }; c.x;").output == "8"
 
+test "vancode syntax: rest target as nested pattern":
+  check runJsVanCode("const f = ([...[x, y, z]]) => x + y + z; f([3, 4, 5]);").output == "12"
+  check runJsVanCode("const [...[a, b]] = [10, 20, 30]; a + ':' + b;").output == "10:20"
+  check runJsVanCode("function f([first, ...[x, y]]) { return first + x + y; } f([1, 2, 3]);").output == "6"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

@@ -5297,11 +5297,28 @@ proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
       continue
     if p.peek().kind == tkOp and p.peek().s == "...":
       discard p.next()
-      let rt = p.next()
-      if rt.kind != tkIdent:
-        raise err(rt, "expected identifier after '...' in pattern")
-      stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col),
-        patOpNode("arrTail", src, ast.newIntLit(idx.int64))))
+      let tail = patOpNode("arrTail", src, ast.newIntLit(idx.int64))
+      if p.atPunct("{") or p.atPunct("["):
+        # Rest target is a nested pattern (`[...[x, y]]`, `[...{a}]`):
+        # bind the rest array to a temp, then unwrap the pattern.
+        let isObj = p.atPunct("{")
+        discard p.next()
+        let nt = p.freshTmp("dst")
+        let ntId = ast.newIdent(nt.ident, pos.ln, pos.col)
+        var sub: seq[Node] = @[]
+        if isObj:
+          p.parseObjPat(ntId, sub, pos, mode)
+          p.expectPunct("}")
+        else:
+          p.parseArrPat(ntId, sub, pos, mode)
+          p.expectPunct("]")
+        stmts.add(bindNode(pbLet, ntId, tail))
+        for s in sub: stmts.add(s)
+      else:
+        let rt = p.next()
+        if rt.kind != tkIdent:
+          raise err(rt, "expected identifier after '...' in pattern")
+        stmts.add(bindNode(mode, ast.newIdent(rt.s, rt.ln, rt.col), tail))
       restSeen = true
       if p.atPunct(","):
         discard p.next()
