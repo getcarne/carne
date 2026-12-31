@@ -19,6 +19,10 @@ import std/[os, unittest]
 
 import ./test262_runner
 
+let inCi = getEnv("GITHUB_ACTIONS") == "true"
+  ## CI clones the corpus in test.yml's pre-test step; a missing
+  ## clone there is a wiring failure, not a skip.
+
 const knownPassing = [
   "test/language/expressions/modulus/S11.5.3_A2.4_T1.js",
   "test/language/expressions/modulus/S11.5.3_A2.4_T2.js",
@@ -198,7 +202,7 @@ suite "test262":
         "--filter=blob:none --sparse https://github.com/tc39/test262.git ",
         "tests/test262 && git -C tests/test262 sparse-checkout set ",
         "test/language harness"
-      check true
+      check (not inCi)
 
   test "curated known-passing tests still pass":
     let root = defaultRoot()
@@ -215,15 +219,22 @@ suite "test262":
       check failures.len == 0
     else:
       echo "WARNING: test262 not cloned; skipping curated corpus"
-      check true
+      check (not inCi)
 
   test "runner classification is not vacuous":
     let root = defaultRoot()
     if dirExists(root / "test" / "language"):
-      # A known engine gap must still classify as a runtime failure
-      # (modulus zero-sign: `1 % 1` yields -0 here, JS requires +0).
-      let bad = runOne(root,
-        "test/language/expressions/modulus/S11.5.3_A4_T2.js", "run", @[])
+      # Deterministic classifications (not tied to engine gaps,
+      # which move as fixes land): missing file, and a synthetic
+      # throwing test written into the (gitignored) clone.
+      let miss = runOne(root,
+        "test/language/zz-no-such-file.js", "run", @[])
+      check miss.verdict == "fail"
+      check miss.category == "missing-file"
+      let tmpRel = "test/language/zz-t262-classify-tmp.js"
+      writeFile(root / tmpRel, "throw new Error('classify');\n")
+      let bad = runOne(root, tmpRel, "run", @[])
+      removeFile(root / tmpRel)
       check bad.verdict == "fail"
       check bad.category == "runtime-error"
       # Denied features skip without executing (this file segfaults
@@ -241,4 +252,4 @@ suite "test262":
       check modRes.category == "skip-module"
     else:
       echo "WARNING: test262 not cloned; skipping classification checks"
-      check true
+      check (not inCi)
