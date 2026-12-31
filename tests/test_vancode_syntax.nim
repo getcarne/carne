@@ -406,6 +406,12 @@ test "vancode syntax: boxed wrapper constructors":
   check runJsVanCode("class C { #x(v) { return v / 2; } x() { return this.#x(84); } } new C().x();").output == "42"
   check runJsVanCode("var C = class { static #x(v) { return v * 2; } static x() { return this.#x(43); } }; C.x();").output == "86"
   check runJsVanCode("Object.prototype.hasOwnProperty.call({a: 1}, 'a') + '|' + Object.prototype.hasOwnProperty.call({}, 'a');").output == "true|false"
+  # Unicode property escapes (u) + v-mode set operations
+  check runJsVanCode("[ /\\p{Letter}/u.test('a'), /\\p{Letter}/u.test('5'), /\\p{Lu}/u.test('Z'), /\\pL/u.test('q') ].join('|');").output == "true|false|true|true"
+  check runJsVanCode("[ /[\\p{Nd}]/u.test('7'), /\\P{Letter}/u.test('5') ].join('|');").output == "true|true"
+  check runJsVanCode("try { /\\p{sc=Greek}/u.test('a'); 'no'; } catch(e) { e.name; }").output == "SyntaxError"
+  check runJsVanCode("try { /\\p{Frobnicate}/u; 'no'; } catch(e) { e.name; }").output == "SyntaxError"
+  check runJsVanCode("[ /[\\p{Letter}--[aeiou]]/v.test('b'), /[\\p{Letter}--[aeiou]]/v.test('a'), /[a-z&&[^aeiou]]/v.test('b'), /[a-z&&[^aeiou]]/v.test('e') ].join('|');").output == "true|false|true|false"
 
 test "vancode syntax: pattern assignment in expression positions":
   check runJsVanCode("let a; let r = ({a} = {a: 5}); a + ':' + r.a;").output == "5:5"

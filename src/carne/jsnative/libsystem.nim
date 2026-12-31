@@ -12,7 +12,7 @@
 # behind a registration table); console/process singletons are
 # Slice 3. See plans/libsystem-jsbuiltins-plan.md.
 
-import std/[math, random, strutils, tables, times]
+import std/[algorithm, math, random, strutils, tables, times]
 
 import pkg/openparser/json as ojson
 import bigints
@@ -26,6 +26,7 @@ import vancode/ffi/client
 
 import ./hostapi
 import ./promises as jsPromises
+import ./unicoderanges
 import ../bridge
 import pkg/openparser/regex/[parser, compiler, vm]
 
@@ -6298,6 +6299,388 @@ proc jsEscapeClassBrackets(pat: string): string =
     result.add(c)
     inc i
 
+# --- Unicode property / set-operation translation -----------------------
+# With the u or v flag, `\p{...}`/`\P{...}` escapes and (for v)
+# class set operations are evaluated over codepoint range sets
+# here and rewritten to plain classes of \x{...} ranges the regex
+# VM understands. Non-ASCII matching stays byte-oriented in the VM
+# (documented engine deviation); ASCII behavior is exact.
+
+proc utf8DecodeAt(s: string, i: int): tuple[cp: int32, size: int]
+
+type RxRange = tuple[lo, hi: int32]
+
+const rxWhiteSpaceRanges: array[10, RxRange] = [
+  (0x09'i32, 0x0D'i32), (0x20'i32, 0x20'i32), (0x85'i32, 0x85'i32),
+  (0xA0'i32, 0xA0'i32), (0x1680'i32, 0x1680'i32),
+  (0x2000'i32, 0x200A'i32), (0x2028'i32, 0x2029'i32),
+  (0x202F'i32, 0x202F'i32), (0x205F'i32, 0x205F'i32),
+  (0x3000'i32, 0x3000'i32)]
+
+proc rxNormRanges(rs: seq[RxRange]): seq[RxRange] =
+  if rs.len == 0:
+    return @[]
+  var sorted = rs
+  sorted.sort(proc (a, b: RxRange): int =
+    if a.lo != b.lo: int(a.lo - b.lo) else: int(a.hi - b.hi))
+  result = @[sorted[0]]
+  for r in sorted[1 ..< sorted.len]:
+    let last = result[^1]
+    if r.lo <= last.hi + 1:
+      if r.hi > last.hi:
+        result[^1] = (last.lo, r.hi)
+    else:
+      result.add(r)
+
+proc rxUnionRanges(a, b: seq[RxRange]): seq[RxRange] =
+  rxNormRanges(a & b)
+
+proc rxIntersectRanges(a, b: seq[RxRange]): seq[RxRange] =
+  var i, j = 0
+  while i < a.len and j < b.len:
+    let lo = max(a[i].lo, b[j].lo)
+    let hi = min(a[i].hi, b[j].hi)
+    if lo <= hi:
+      result.add((lo, hi))
+    if a[i].hi < b[j].hi: inc i else: inc j
+
+proc rxSubtractRanges(a, b: seq[RxRange]): seq[RxRange] =
+  for r in a:
+    var parts = @[r]
+    for s in b:
+      var kept: seq[RxRange] = @[]
+      for p in parts:
+        if s.hi < p.lo or s.lo > p.hi:
+          kept.add(p)
+        else:
+          if p.lo < s.lo:
+            kept.add((p.lo, s.lo - 1))
+          if s.hi < p.hi:
+            kept.add((s.hi + 1, p.hi))
+      parts = kept
+      if parts.len == 0:
+        break
+    result.add(parts)
+
+proc rxComplementRanges(a: seq[RxRange]): seq[RxRange] =
+  var nextLo: int32 = 0
+  for r in rxNormRanges(a):
+    if r.lo > nextLo:
+      result.add((nextLo, r.lo - 1))
+    nextLo = max(nextLo, r.hi + 1)
+    if nextLo > 0x10FFFF:
+      return
+  if nextLo <= 0x10FFFF:
+    result.add((nextLo, 0x10FFFF'i32))
+
+proc rxRangesText(rs: seq[RxRange]): string =
+  # Unpadded hex: the regex lexer misreads zero-padded \x{...}
+  # escapes in classes (observed compile rejection).
+  proc hexOf(v: int32): string =
+    if v == 0:
+      return "0"
+    var x = v
+    var rev = ""
+    while x > 0:
+      rev.add("0123456789ABCDEF"[x and 0xF])
+      x = x shr 4
+    for i in countdown(rev.len - 1, 0):
+      result.add(rev[i])
+  for r in rs:
+    if r.lo == r.hi:
+      result.add("\\x{" & hexOf(r.lo) & "}")
+    else:
+      result.add("\\x{" & hexOf(r.lo) & "}-\\x{" & hexOf(r.hi) & "}")
+
+proc rxNormalizePropName(s: string): string =
+  ## Loose Unicode property-name matching: case-insensitive and
+  ## ignoring spaces, underscores, and hyphens.
+  for c in s:
+    if c in {' ', '_', '-', '\t'}:
+      continue
+    result.add(c.toLowerAscii())
+
+proc rxPropertyRanges(raw: string): tuple[ok: bool, rs: seq[RxRange]] =
+  ## Ranges for a `\p{...}` body (or single-char property name).
+  var name = raw.strip()
+  var value = name
+  let eq = name.find('=')
+  if eq >= 0:
+    let key = rxNormalizePropName(name[0 ..< eq])
+    value = name[eq + 1 ..< name.len]
+    if key in ["gc", "generalcategory"]:
+      discard
+    else:
+      # Script/binary properties beyond the supported set.
+      return (false, @[])
+  let norm = rxNormalizePropName(value)
+  case norm
+  of "ascii":
+    return (true, @[(0'i32, 0x7F'i32)])
+  of "whitespace":
+    return (true, @rxWhiteSpaceRanges)
+  of "assigned":
+    return (true, rxComplementRanges(unicodePropertyRanges("cn")))
+  else:
+    let rs = unicodePropertyRanges(norm)
+    if rs.len > 0:
+      return (true, rs)
+  (false, @[])
+
+proc rxParseVClass(pat: string, idx: var int):
+    tuple[ok: bool, rs: seq[RxRange], msg: string]
+
+proc rxHexVal(c: char): int =
+  case c
+  of '0' .. '9': int(c) - int('0')
+  of 'a' .. 'f': int(c) - int('a') + 10
+  of 'A' .. 'F': int(c) - int('A') + 10
+  else: -1
+
+proc rxEscapeClassRanges(c: char): seq[RxRange] =
+  ## Unicode-aware \d \s \w sets for v-mode classes.
+  case c
+  of 'd': result = unicodePropertyRanges("nd")
+  of 's': result = @rxWhiteSpaceRanges
+  of 'w':
+    result = unicodePropertyRanges("alphabetic")
+    result = rxUnionRanges(result, unicodePropertyRanges("m"))
+    result = rxUnionRanges(result, unicodePropertyRanges("nd"))
+    result = rxUnionRanges(result, unicodePropertyRanges("pc"))
+    result = rxUnionRanges(result, @[(0x200C'i32, 0x200D'i32)])
+  else: discard
+
+proc rxParseVItem(pat: string, idx: var int):
+    tuple[ok: bool, rs: seq[RxRange], single: bool, cp: int32, msg: string] =
+  ## One v-mode class item at `idx`: escape, nested class, or a
+  ## single char (UTF-8 decoded). `single`/`cp` mark range
+  ## endpoints.
+  if idx >= pat.len:
+    return (false, @[], false, 0, "unterminated character class")
+  let c = pat[idx]
+  if c == '[':
+    let (ok, rs, msg) = rxParseVClass(pat, idx)
+    return (ok, rs, false, 0, msg)
+  if c == '\\':
+    if idx + 1 >= pat.len:
+      return (false, @[], false, 0, "trailing \\ in character class")
+    let e = pat[idx + 1]
+    inc idx, 2
+    case e
+    of 'p', 'P':
+      var pname = ""
+      if idx < pat.len and pat[idx] == '{':
+        let close = pat.find('}', idx)
+        if close < 0:
+          return (false, @[], false, 0, "unterminated Unicode property")
+        pname = pat[idx + 1 ..< close]
+        idx = close + 1
+      elif idx < pat.len:
+        pname = $pat[idx]
+        inc idx
+      else:
+        return (false, @[], false, 0, "incomplete Unicode property")
+      let (ok, rs) = rxPropertyRanges(pname)
+      if not ok:
+        return (false, @[], false, 0,
+          "invalid Unicode property name: " & pname)
+      return (true, if e == 'P': rxComplementRanges(rs) else: rs,
+        false, 0, "")
+    of 'd', 's', 'w':
+      return (true, rxEscapeClassRanges(e), false, 0, "")
+    of 'D', 'S', 'W':
+      return (true, rxComplementRanges(
+        rxEscapeClassRanges(e.toLowerAscii())), false, 0, "")
+    of 'x', 'u':
+      var cp: int32 = 0
+      if idx < pat.len and pat[idx] == '{':
+        if e == 'x':
+          return (false, @[], false, 0, "invalid \\x escape")
+        let close = pat.find('}', idx)
+        if close < 0:
+          return (false, @[], false, 0, "unterminated \\u escape")
+        let hex = pat[idx + 1 ..< close]
+        if hex.len == 0:
+          return (false, @[], false, 0, "empty \\u escape")
+        for h in hex:
+          let d = rxHexVal(h)
+          if d < 0:
+            return (false, @[], false, 0, "invalid \\u escape")
+          cp = int32(int(cp) * 16 + d)
+          if cp > 0x10FFFF:
+            return (false, @[], false, 0, "\\u escape out of range")
+        idx = close + 1
+      else:
+        let need = if e == 'x': 2 else: 4
+        if idx + need > pat.len:
+          return (false, @[], false, 0, "incomplete escape")
+        for k in 0 ..< need:
+          let d = rxHexVal(pat[idx + k])
+          if d < 0:
+            return (false, @[], false, 0, "invalid escape")
+          cp = int32(int(cp) * 16 + d)
+        idx += need
+      return (true, @[(cp, cp)], true, cp, "")
+    of 'n': return (true, @[(10'i32, 10'i32)], true, 10, "")
+    of 'r': return (true, @[(13'i32, 13'i32)], true, 13, "")
+    of 't': return (true, @[(9'i32, 9'i32)], true, 9, "")
+    of 'f': return (true, @[(12'i32, 12'i32)], true, 12, "")
+    of 'v': return (true, @[(11'i32, 11'i32)], true, 11, "")
+    of '0': return (true, @[(0'i32, 0'i32)], true, 0, "")
+    else:
+      let cp = int32(uint8(e))
+      return (true, @[(cp, cp)], true, cp, "")
+  let (cp, size) = utf8DecodeAt(pat, idx)
+  inc idx, size
+  (true, @[(cp, cp)], true, cp, "")
+
+proc rxParseVUnion(pat: string, idx: var int):
+    tuple[ok: bool, rs: seq[RxRange], msg: string] =
+  ## Items until `]` or a set operator at this level.
+  var rs: seq[RxRange] = @[]
+  var first = true
+  while idx < pat.len:
+    let c = pat[idx]
+    if c == ']':
+      break
+    if not first and c in {'&', '~', '-'} and idx + 1 < pat.len and
+        pat[idx + 1] == c:
+      break
+    let (ok, itemRs, single, cp, msg) = rxParseVItem(pat, idx)
+    if not ok:
+      return (false, @[], msg)
+    first = false
+    var item = itemRs
+    if single and idx < pat.len and pat[idx] == '-' and
+        idx + 1 < pat.len and pat[idx + 1] != ']' and
+        pat[idx + 1] != '-':
+      inc idx
+      let (ok2, _, single2, cp2, msg2) = rxParseVItem(pat, idx)
+      if not ok2:
+        return (false, @[], msg2)
+      if not single2:
+        return (false, @[], "invalid character class range")
+      if cp2 < cp:
+        return (false, @[], "character class range out of order")
+      item = @[(cp, cp2)]
+    rs = rxUnionRanges(rs, item)
+  (true, rs, "")
+
+proc rxParseVExpr(pat: string, idx: var int):
+    tuple[ok: bool, rs: seq[RxRange], msg: string] =
+  ## Set expression: union operands joined by &&, --, ~~ (left
+  ## associative, equal precedence).
+  let (ok0, rs0, msg0) = rxParseVUnion(pat, idx)
+  if not ok0:
+    return (false, @[], msg0)
+  var rs = rs0
+  while idx + 1 < pat.len and pat[idx] == pat[idx + 1] and
+      pat[idx] in {'&', '-', '~'}:
+    let op = pat[idx]
+    inc idx, 2
+    let (ok, rhs, msg) = rxParseVUnion(pat, idx)
+    if not ok:
+      return (false, @[], msg)
+    case op
+    of '&': rs = rxIntersectRanges(rs, rhs)
+    of '-': rs = rxSubtractRanges(rs, rhs)
+    else: rs = rxUnionRanges(rxSubtractRanges(rs, rhs), rhs)
+  (true, rs, "")
+
+proc rxParseVClass(pat: string, idx: var int):
+    tuple[ok: bool, rs: seq[RxRange], msg: string] =
+  ## `[` already at `idx`: parse a full v-mode class (negation
+  ## applied) and advance past the closing `]`.
+  inc idx
+  var neg = false
+  if idx < pat.len and pat[idx] == '^':
+    neg = true
+    inc idx
+  let (ok, rs, msg) = rxParseVExpr(pat, idx)
+  if not ok:
+    return (false, @[], msg)
+  if idx >= pat.len or pat[idx] != ']':
+    return (false, @[], "unterminated character class")
+  inc idx
+  (true, if neg: rxComplementRanges(rs) else: rs, "")
+
+proc rxTranslateUnicode(pat: string, flags: RxFlags):
+    tuple[ok: bool, text: string, msg: string] =
+  ## Rewrite \p escapes (and v-mode class sets) in `pat` to plain
+  ## range classes. Only called with the u or v flag set.
+  var result = ""
+  var i = 0
+  var inClass = false
+  var firstInClass = false
+  while i < pat.len:
+    let c = pat[i]
+    if c == '\\' and i + 1 < pat.len and pat[i + 1] in {'p', 'P'}:
+      let negated = pat[i + 1] == 'P'
+      var j = i + 2
+      var pname = ""
+      if j < pat.len and pat[j] == '{':
+        let close = pat.find('}', j)
+        if close < 0:
+          return (false, "", "unterminated Unicode property")
+        pname = pat[j + 1 ..< close]
+        j = close + 1
+      elif j < pat.len:
+        pname = $pat[j]
+        inc j
+      else:
+        return (false, "", "incomplete Unicode property")
+      let (ok, rs0) = rxPropertyRanges(pname)
+      if not ok:
+        return (false, "", "invalid Unicode property name: " & pname)
+      if inClass:
+        let rs = if negated: rxComplementRanges(rs0) else: rs0
+        result.add(rxRangesText(rs))
+      else:
+        result.add("[")
+        if negated:
+          result.add('^')
+        result.add(rxRangesText(rs0))
+        result.add(']')
+      i = j
+      firstInClass = false
+      continue
+    if c == '[' and not inClass:
+      if flags.unicodeSets:
+        var j = i
+        let (ok, rs, msg) = rxParseVClass(pat, j)
+        if not ok:
+          return (false, "", msg)
+        if rs.len == 0:
+          # Empty set: match nothing (inverted full range).
+          result.add("[^\\x{0}-\\x{10FFFF}]")
+        else:
+          result.add("[")
+          result.add(rxRangesText(rs))
+          result.add(']')
+        i = j
+        continue
+      inClass = true
+      firstInClass = true
+      result.add(c)
+      inc i
+      continue
+    if c == ']' and inClass and not firstInClass:
+      inClass = false
+      result.add(c)
+      inc i
+      continue
+    if c == '\\' and i + 1 < pat.len:
+      result.add(pat[i])
+      result.add(pat[i + 1])
+      i += 2
+      firstInClass = false
+      continue
+    result.add(c)
+    if inClass and not (firstInClass and c == '^'):
+      firstInClass = false
+    inc i
+  (true, result, "")
+
 var rxProgramCache = initTable[string, Program]()
 
 proc rxProgram(pat: string, flags: RxFlags): tuple[ok: bool,
@@ -6305,7 +6688,13 @@ proc rxProgram(pat: string, flags: RxFlags): tuple[ok: bool,
   let key = $int(rxFlagsBits(flags)) & "\0" & pat
   if rxProgramCache.hasKey(key):
     return (true, rxProgramCache[key], "")
-  let res = tryCompile(jsEscapeClassBrackets(pat), rxOpts(flags))
+  var patText = pat
+  if flags.unicode or flags.unicodeSets:
+    let (tok, translated, tmsg) = rxTranslateUnicode(pat, flags)
+    if not tok:
+      return (false, Program(), tmsg)
+    patText = translated
+  let res = tryCompile(jsEscapeClassBrackets(patText), rxOpts(flags))
   if not res.ok:
     return (false, res.prog, rxErrLine(res.error.msg))
   rxProgramCache[key] = res.prog
