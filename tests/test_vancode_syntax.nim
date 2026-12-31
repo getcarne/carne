@@ -263,6 +263,10 @@ test "vancode syntax: rest target as nested pattern":
   check runJsVanCode("const [...[a, b]] = [10, 20, 30]; a + ':' + b;").output == "10:20"
   check runJsVanCode("function f([first, ...[x, y]]) { return first + x + y; } f([1, 2, 3]);").output == "6"
 
+test "vancode syntax: immediately-invoked function in var initializer":
+  check runJsVanCode("var it = function*() { yield 1; }(); it.next().value;").output == "1"
+  check runJsVanCode("const v = function() { return 3; }(); v;").output == "3"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

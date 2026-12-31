@@ -5002,6 +5002,61 @@ proc recordPatNames(p: var Parser, stmts: seq[Node]) =
         s[1].kind == nkIdent:
       p.recordTy(s[1].ident, jtUnknown)
 
+proc functionInitInvoked(p: var Parser): bool =
+  ## Whether the `function`/`async function` at the cursor is
+  ## immediately invoked (`var x = function() {...}()`). Token-scan
+  ## (state restored afterwards): skip header, balance the body
+  ## block, then check for `(`. Immediate invocation must take the
+  ## generic expression path in parseVarDecl: the special named-proc
+  ## path would bind the function itself, leaving the call behind.
+  let savePos = p.pos
+  let saveLn = p.ln
+  let saveCol = p.col
+  let saveAhead = @(p.ahead)
+  let saveRegex = p.regexAllowed
+  defer:
+    p.pos = savePos
+    p.ln = saveLn
+    p.col = saveCol
+    p.ahead = saveAhead
+    p.regexAllowed = saveRegex
+  if p.peek().kind == tkIdent and p.peek().s == "async":
+    discard p.next()
+  if p.peek().kind != tkFunction:
+    return false
+  discard p.next()
+  if p.peek().kind == tkOp and p.peek().s == "*":
+    discard p.next()
+  if p.peek().kind == tkIdent:
+    discard p.next()
+  if not p.atPunct("("):
+    return false
+  var depth = 0
+  var sawBodyBrace = false
+  while true:
+    let t = p.next()
+    if t.kind == tkEof:
+      return false
+    if t.kind == tkPunct and t.s == "(":
+      inc depth
+    elif t.kind == tkPunct and t.s == ")":
+      dec depth
+    elif depth == 0 and t.kind == tkPunct and t.s == "{":
+      sawBodyBrace = true
+      break
+  if not sawBodyBrace:
+    return false
+  depth = 1
+  while depth > 0:
+    let t = p.next()
+    if t.kind == tkEof:
+      return false
+    if t.kind == tkPunct and t.s == "{":
+      inc depth
+    elif t.kind == tkPunct and t.s == "}":
+      dec depth
+  result = p.atPunct("(")
+
 proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
   ## `let|const|var a [= init] [, ...]`, destructuring
   ## `let|const|var {a, ...} = init` / `let|const|var [a, ...] = init`
@@ -5060,9 +5115,10 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
       let nameNode = ast.newIdent(t.s, t.ln, t.col)
       if p.peek().kind == tkOp and p.peek().s == "=":
         discard p.next()
-        if p.peek().kind == tkFunction or
+        if (p.peek().kind == tkFunction or
             (p.peek().kind == tkIdent and p.peek().s == "async" and
-             p.peekAt(1).kind == tkFunction):
+             p.peekAt(1).kind == tkFunction)) and
+            not p.functionInitInvoked():
           # `let f = [async] function...` names the proc directly
           # (same shape as the arrow path; the name cannot be
           # reassigned afterwards)
