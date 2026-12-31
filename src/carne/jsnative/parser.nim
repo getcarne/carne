@@ -478,18 +478,28 @@ proc readTemplate(p: var Parser, startLn, startCol: int): Tok =
   raise (ref JsParseError)(msg: "unterminated template literal",
     ln: startLn, col: startCol)
 
+proc radixDigit(ch: char): int =
+  if ch in '0'..'9': ord(ch) - ord('0')
+  elif ch in 'a'..'f': ord(ch) - ord('a') + 10
+  elif ch in 'A'..'F': ord(ch) - ord('A') + 10
+  else: raise newException(ValueError, "bad digit in numeric literal")
+
 proc parseRadixInt(digits: string, base: int): int64 =
-  ## Integer literal in an explicit radix (wraps on overflow).
+  ## Integer literal in an explicit radix. Raises OverflowDefect
+  ## past int64 range (callers fall back to float/BigInt text).
   result = 0
   for ch in digits:
-    let d =
-      if ch in '0'..'9': ord(ch) - ord('0')
-      elif ch in 'a'..'f': ord(ch) - ord('a') + 10
-      elif ch in 'A'..'F': ord(ch) - ord('A') + 10
-      else: raise newException(ValueError, "bad digit in numeric literal")
+    let d = radixDigit(ch)
     if d >= base:
       raise newException(ValueError, "bad digit in numeric literal")
     result = result * base.int64 + d.int64
+
+proc radixToFloat(digits: string, base: int): float64 =
+  ## Overflow fallback for huge radix literals: fold as double
+  ## (matches JS Number rounding for all but pathological ties).
+  result = 0
+  for ch in digits:
+    result = result * base.float64 + radixDigit(ch).float64
 
 proc isOctDigit(c: char): bool = c in {'0'..'7'}
 
@@ -773,13 +783,18 @@ proc readTok(p: var Parser): Tok =
       if digits.len == 0:
         raise (ref JsParseError)(msg: "bad numeric literal", ln: startLn, col: startCol)
       if j < p.src.len and p.src[j] == 'n':
-        # BigInt literal: validate digits for the radix (the package
-        # canonicalizes at evaluation), then hand the text to __sysBigInt.
-        try:
-          discard parseRadixInt(digits, base)
-        except ValueError:
-          raise (ref JsParseError)(msg: "bad numeric literal",
-            ln: startLn, col: startCol)
+        # BigInt literal: validate digit ranges only (values may
+        # exceed int64; the package canonicalizes at evaluation),
+        # then hand the text to __sysBigInt.
+        for ch in digits:
+          var d = -1
+          try:
+            d = radixDigit(ch)
+          except ValueError:
+            discard
+          if d < 0 or d >= base:
+            raise (ref JsParseError)(msg: "bad numeric literal",
+              ln: startLn, col: startCol)
         let text = p.src[p.pos .. p.pos + 1] & digits
         inc p.col, (j + 1) - p.pos
         p.pos = j + 1
@@ -789,6 +804,11 @@ proc readTok(p: var Parser): Tok =
         inc p.col, j - p.pos
         p.pos = j
         return Tok(kind: tkInt, i: v, ln: startLn, col: startCol)
+      except OverflowDefect:
+        inc p.col, j - p.pos
+        p.pos = j
+        return Tok(kind: tkFloat, f: radixToFloat(digits, base),
+          ln: startLn, col: startCol)
       except ValueError:
         raise (ref JsParseError)(msg: "bad numeric literal", ln: startLn, col: startCol)
     var j = p.pos
@@ -834,6 +854,12 @@ proc readTok(p: var Parser): Tok =
           inc p.pos, width
           inc p.col, width
           return Tok(kind: tkInt, i: v, ln: startLn, col: startCol)
+        except OverflowDefect:
+          let width = j - p.pos
+          inc p.pos, width
+          inc p.col, width
+          return Tok(kind: tkFloat, f: radixToFloat(lex, 8),
+            ln: startLn, col: startCol)
         except ValueError:
           discard
     let width = j - p.pos

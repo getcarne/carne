@@ -291,6 +291,12 @@ test "vancode syntax: reserved-word and setter-default member names":
   check runJsVanCode("class C { set a(_ = 5) { this._v = _; } get a() { return this._v; } } const c = new C(); c.a = undefined; c.a;").output == "5"
   check runJsVanCode("const o = { set x(v = 6) { this._v = v; }, get x() { return this._v; } }; o.x = undefined; o.x;").output == "6"
 
+test "vancode syntax: huge radix literals":
+  check runJsVanCode("(0xFFFFFFFFFFFFFFFFn).toString();").output == "18446744073709551615"
+  check runJsVanCode("0xFFFFFFFFFFFFFFFFF === 295147905179352825856;").output == "true"
+  expect JsParseError:
+    discard runJsVanCode("0b102n;")
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
