@@ -2820,11 +2820,8 @@ proc parsePrimary(p: var Parser): Node =
       calleeNode = p.parseExpr()
       p.expectPunct(")")
       nt = Tok(kind: tkIdent, s: "", ln: calleeNode.ln, col: calleeNode.col)
-    else:
+    elif p.peek().kind == tkIdent:
       nt = p.next()
-      if nt.kind != tkIdent:
-        raise err(nt, "expected a constructor name or expression " &
-          "after 'new' in the Carne engine")
       # Member callee (`new ns.C()`, `new a[b]()`): dot/bracket chain on the
       # plain name, lowered through the same nkJsNew path as `new (expr)`.
       # A lone identifier keeps the plain-name special cases below.
@@ -2843,6 +2840,12 @@ proc parsePrimary(p: var Parser): Node =
           chain = ast.newTree(nkBracket, chain, idx)
       if chain.kind != nkIdent:
         calleeNode = chain
+    else:
+      # Literal/function/class callee (`new true`, `new function(){}`,
+      # `new class {}`): delegate to primary parsing; the shared
+      # nkJsNew path throws TypeError at runtime for non-constructors.
+      calleeNode = p.parsePrimary()
+      nt = Tok(kind: tkIdent, s: "", ln: calleeNode.ln, col: calleeNode.col)
     var segs: seq[tuple[node: Node, spread: bool]] = @[]
     if p.atPunct("("):
       segs = p.parseCallArgs()

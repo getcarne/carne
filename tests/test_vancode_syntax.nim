@@ -252,6 +252,11 @@ test "vancode syntax: named function expressions (plain/async/generator)":
   check runJsVanCode("const f = function* g() { yield 1; yield 2; }; [...f()].join(',');").output == "1,2"
   check runCodeEx("const f = async function* g() { yield 3; }; (await f().next()).value;").output == "3"
 
+test "vancode syntax: new on literal and function callees":
+  check runJsVanCode("let r = ''; try { new true; r = 'no'; } catch (e) { r = e.name; } r;").output == "TypeError"
+  check runJsVanCode("const c = new function() { this.x = 7; }; c.x;").output == "7"
+  check runJsVanCode("const c = new class { constructor() { this.x = 8; } }; c.x;").output == "8"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
