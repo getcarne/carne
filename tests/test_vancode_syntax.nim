@@ -383,6 +383,12 @@ test "vancode syntax: boxed wrapper constructors":
   check runJsVanCode("class C extends null {} Object.getPrototypeOf(C) === Function.prototype;").output == "true"
   check runJsVanCode("try { class C extends null {} new C(); 'no'; } catch(e) { e.name; }").output == "TypeError"
   check runJsVanCode("try { class C extends null { constructor() {} } new C(); 'no'; } catch(e) { e.name; }").output == "ReferenceError"
+  # RegExp d-flag indices + named groups + v flag surface
+  check runJsVanCode("var m = /a(b)/d.exec('xab'); m.indices[0].join('-') + '|' + m.indices[1].join('-') + '|' + m.index;").output == "1-3|2-3|1"
+  check runJsVanCode("var m = /a(?<mid>b)/d.exec('ab'); m.groups.mid + '|' + m.indices.groups.mid.join('-');").output == "b|1-2"
+  check runJsVanCode("var m = /(a)|b/d.exec('b'); String(m.indices[1]) + '|' + String(m[1]);").output == "undefined|undefined"
+  check runJsVanCode("var r = /a/v; r.flags + '|' + r.unicode + '|' + r.unicodeSets;").output == "v|false|true"
+  check runJsVanCode("try { new RegExp('a', 'uv'); 'no'; } catch(e) { e.name; }").output == "SyntaxError"
 
 test "vancode syntax: pattern assignment in expression positions":
   check runJsVanCode("let a; let r = ({a} = {a: 5}); a + ':' + r.a;").output == "5:5"

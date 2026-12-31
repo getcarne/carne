@@ -5965,6 +5965,7 @@ proc strSubstrImpl(p: ProcessState, rt: Runtime,
 
 type RxFlags = object
   global, ignoreCase, multiline, dotAll, sticky, unicode, hasIndices: bool
+  unicodeSets: bool
 
 proc rxFlagsFromBits(bits: int): RxFlags =
   result.global = (bits and int(rxFlagGlobal)) != 0
@@ -5974,6 +5975,7 @@ proc rxFlagsFromBits(bits: int): RxFlags =
   result.sticky = (bits and int(rxFlagSticky)) != 0
   result.unicode = (bits and int(rxFlagUnicode)) != 0
   result.hasIndices = (bits and int(rxFlagHasIndices)) != 0
+  result.unicodeSets = (bits and int(rxFlagUnicodeSets)) != 0
 
 proc rxFlagsBits(f: RxFlags): uint8 =
   if f.global: result = result or rxFlagGlobal
@@ -5983,6 +5985,7 @@ proc rxFlagsBits(f: RxFlags): uint8 =
   if f.sticky: result = result or rxFlagSticky
   if f.unicode: result = result or rxFlagUnicode
   if f.hasIndices: result = result or rxFlagHasIndices
+  if f.unicodeSets: result = result or rxFlagUnicodeSets
 
 proc rxOpts(f: RxFlags): RegexOptions =
   RegexOptions(caseInsensitive: f.ignoreCase, multiLine: f.multiline,
@@ -6147,9 +6150,17 @@ proc rxNextBoundary(s: string, pos: int): int =
 proc rxSlice(s: string, lo, hi: int): string =
   if hi > lo: s[lo ..< hi] else: ""
 
+proc rxGroupNames(rt: Runtime, v: Value, flags: RxFlags): seq[string] =
+  ## Capture-group names for a pattern value (cache hit on the
+  ## already-compiled program; "" entries for unnamed groups).
+  let pat = if isRegExpValue(v): asString(rt, regexPattern(v))
+    else: asString(rt, jsToStringValue(rt, v))
+  let (ok, prog, _) = rxProgram(pat, flags)
+  if ok: prog.groupNames else: @[]
+
 proc buildMatchArray(p: ProcessState, rt: Runtime, subj: Value,
     text: string, maps: tuple[byteToUnit: seq[int], unitToByte: seq[int]],
-    m: MatchResult): Value =
+    m: MatchResult, hasIndices: bool, groupNames: seq[string]): Value =
   let nGroups = groupCount(m)
   let arr = newArrayValue(rt, 1 + nGroups)
   discard pushRoot(rt, arr)
@@ -6170,7 +6181,73 @@ proc buildMatchArray(p: ProcessState, rt: Runtime, subj: Value,
   arrPropSet(p, rt, arr, "index",
     int32Value(int32(maps.byteToUnit[clamp(m.start, 0, text.len)])))
   arrPropSet(p, rt, arr, "input", subj)
-  arrPropSet(p, rt, arr, "groups", undefinedValue())
+  proc unitAt(bytePos: int): int =
+    maps.byteToUnit[clamp(bytePos, 0, text.len)]
+  proc spanOf(lo, hi: int, matched: bool): Value =
+    if not matched:
+      return undefinedValue()
+    let pair = newArrayValue(rt, 2)
+    discard pushRoot(rt, pair)
+    arrayPush(pair, int32Value(int32(unitAt(lo))))
+    arrayPush(pair, int32Value(int32(unitAt(hi))))
+    discard popRoot(rt)
+    pair
+  proc nameOf(gi: int): string =
+    if gi - 1 < groupNames.len: groupNames[gi - 1] else: ""
+  var hasNamed = false
+  for gi in 1 .. nGroups:
+    if nameOf(gi).len > 0:
+      hasNamed = true
+      break
+  # `groups` object (named captures) or undefined.
+  if hasNamed:
+    let groups = newObjectValue(rt)
+    discard pushRoot(rt, groups)
+    for gi in 1 .. nGroups:
+      let nm = nameOf(gi)
+      if nm.len > 0:
+        let g = m.group(gi)
+        let v = if g.matched:
+          hostStringValue(rt, rxSlice(text, g.start, g.stop))
+        else:
+          undefinedValue()
+        discard pushRoot(rt, v)
+        setProp(rt, groups, nm, v)
+        discard popRoot(rt)
+    arrPropSet(p, rt, arr, "groups", groups)
+    discard popRoot(rt)
+  else:
+    arrPropSet(p, rt, arr, "groups", undefinedValue())
+  # `indices` array ([start, end] unit pairs) with the d flag.
+  if hasIndices:
+    let indices = newArrayValue(rt, 1 + nGroups)
+    discard pushRoot(rt, indices)
+    proc pushSpan(lo, hi: int, matched: bool) =
+      let v = spanOf(lo, hi, matched)
+      discard pushRoot(rt, v)
+      arrayPush(indices, v)
+      discard popRoot(rt)
+    pushSpan(m.start, m.stop, m.matched)
+    for gi in 1 .. nGroups:
+      let g = m.group(gi)
+      pushSpan(g.start, g.stop, g.matched)
+    if hasNamed:
+      let igroups = newObjectValue(rt)
+      discard pushRoot(rt, igroups)
+      for gi in 1 .. nGroups:
+        let nm = nameOf(gi)
+        if nm.len > 0:
+          let g = m.group(gi)
+          let v = spanOf(g.start, g.stop, g.matched)
+          discard pushRoot(rt, v)
+          setProp(rt, igroups, nm, v)
+          discard popRoot(rt)
+      arrPropSet(p, rt, indices, "groups", igroups)
+      discard popRoot(rt)
+    else:
+      arrPropSet(p, rt, indices, "groups", undefinedValue())
+    arrPropSet(p, rt, arr, "indices", indices)
+    discard popRoot(rt)
   discard popRoot(rt)
   discard popRoot(rt)
   arr
@@ -6209,7 +6286,8 @@ proc regexExecImpl(p: ProcessState, rt: Runtime,
     return 1
   if useLast:
     setRegexLastIndex(rx, int64(maps.byteToUnit[m.stop]))
-  outValue[] = buildMatchArray(p, rt, subjStr, text, maps, m)
+  outValue[] = buildMatchArray(p, rt, subjStr, text, maps, m,
+    flags.hasIndices, rxGroupNames(rt, rx, flags))
   return 1
 
 proc regexTestImpl(p: ProcessState, rt: Runtime,
@@ -6279,7 +6357,8 @@ proc strMatchImpl(p: ProcessState, rt: Runtime,
   if not m.matched:
     outValue[] = nullValue()
     return 1
-  outValue[] = buildMatchArray(p, rt, subj, text, maps, m)
+  outValue[] = buildMatchArray(p, rt, subj, text, maps, m,
+    flags.hasIndices, rxGroupNames(rt, args[1], flags))
   return 1
 
 proc strSearchImpl(p: ProcessState, rt: Runtime,
@@ -8407,6 +8486,8 @@ proc regexpPropValue*(rt: Runtime, v: Value,
   of "unicode": (true, boolValue((bits and int(rxFlagUnicode)) != 0))
   of "hasIndices":
     (true, boolValue((bits and int(rxFlagHasIndices)) != 0))
+  of "unicodeSets":
+    (true, boolValue((bits and int(rxFlagUnicodeSets)) != 0))
   of "lastIndex":
     let n = regexLastIndex(v)
     (true, if n >= int64(low(int32)) and n <= int64(high(int32)):

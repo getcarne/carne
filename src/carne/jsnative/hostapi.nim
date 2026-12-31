@@ -926,15 +926,17 @@ const
   rxFlagSticky* = 16'u8
   rxFlagUnicode* = 32'u8
   rxFlagHasIndices* = 64'u8
+  rxFlagUnicodeSets* = 128'u8
 
 proc regExpFlagsString*(bits: int): string =
-  ## Canonical JS flag order: d g i m s u y.
+  ## Canonical JS flag order: d g i m s u v y.
   if (bits and int(rxFlagHasIndices)) != 0: result.add('d')
   if (bits and int(rxFlagGlobal)) != 0: result.add('g')
   if (bits and int(rxFlagIgnoreCase)) != 0: result.add('i')
   if (bits and int(rxFlagMultiline)) != 0: result.add('m')
   if (bits and int(rxFlagDotAll)) != 0: result.add('s')
   if (bits and int(rxFlagUnicode)) != 0: result.add('u')
+  if (bits and int(rxFlagUnicodeSets)) != 0: result.add('v')
   if (bits and int(rxFlagSticky)) != 0: result.add('y')
 
 proc parseRegExpFlags*(s: string): tuple[ok: bool, bits: int,
@@ -953,10 +955,12 @@ proc parseRegExpFlags*(s: string): tuple[ok: bool, bits: int,
     of 'm': result.bits = result.bits or int(rxFlagMultiline)
     of 's': result.bits = result.bits or int(rxFlagDotAll)
     of 'u': result.bits = result.bits or int(rxFlagUnicode)
-    of 'v': result.bits = result.bits or int(rxFlagUnicode)
+    of 'v': result.bits = result.bits or int(rxFlagUnicodeSets)
     of 'y': result.bits = result.bits or int(rxFlagSticky)
     else:
       return (false, 0, "invalid regular expression flag")
+  if 'u' in seen and 'v' in seen:
+    return (false, 0, "unicode and unicode-set flags are mutually exclusive")
 
 proc jsToStringValue*(rt: Runtime, v: Value): Value =
   if isCell(v) and kindOfCell(v) == cellString:
