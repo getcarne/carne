@@ -405,6 +405,14 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
           args[1]))
         return 1
       if isCell(args[1]) and kindOfCell(args[1]) == cellFunction:
+        # Error-family singleton ctors: brand check by error name.
+        let (intrName, _) = hostFnIntrinsic(rt, args[1])
+        if intrName.len > 0 and intrName in
+            ["Error", "TypeError", "RangeError", "SyntaxError",
+             "ReferenceError", "URIError", "EvalError"]:
+          outValue[] = boolValue(libsystem.isErrorInstanceOf(rt, args[0],
+            intrName))
+          return 1
         # Plain constructor: walk the LHS shape-prototype chain for
         # the RHS's `.prototype` object.
         let proto = fnPrototype(p, rt, args[1], false)
@@ -459,6 +467,11 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
             isArrayValue(args[0]) or isBytesValue(args[0]) or
             isArrayBufferValue(args[0]) or
             (isCell(args[0]) and kindOfCell(args[0]) == cellFunction))
+          return 1
+        if ctorName in ["Error", "TypeError", "RangeError",
+            "SyntaxError", "ReferenceError", "URIError", "EvalError"]:
+          outValue[] = boolValue(libsystem.isErrorInstanceOf(rt,
+            args[0], ctorName))
           return 1
     return 0
   of "jsGetMethod":

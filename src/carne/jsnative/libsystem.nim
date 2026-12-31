@@ -909,6 +909,28 @@ proc isDateValue*(rt: Runtime, obj: Value): bool =
   ## brand check; forgery via the hidden key is a known deviation).
   dateTsOf(rt, obj).found
 
+proc errorNameOf*(rt: Runtime, obj: Value): string =
+  ## The `name` brand string of an engine error object ("" when
+  ## the value carries no string `name` property).
+  if not isObjectValue(obj):
+    return ""
+  let found = objectLookup(rt, obj, internKeyZ(rt, "name".cstring))
+  if found.found and isCell(found.value) and
+      kindOfCell(found.value) == cellString:
+    asString(rt, found.value)
+  else:
+    ""
+
+proc isErrorInstanceOf*(rt: Runtime, obj: Value, ctorName: string): bool =
+  ## `obj instanceof <ErrorFamily>` by brand: the error's `name`
+  ## matches, or any family member when ctorName is "Error".
+  let nm = errorNameOf(rt, obj)
+  if nm.len == 0:
+    return false
+  nm == ctorName or (ctorName == "Error" and nm in
+    ["TypeError", "RangeError", "SyntaxError", "ReferenceError",
+     "URIError", "EvalError"])
+
 proc toPrimitiveValue*(rt: Runtime, ex: ptr Value, v: Value,
     preferString: bool): Value =
   ## OrdinaryToPrimitive: for object/function/array cells, call

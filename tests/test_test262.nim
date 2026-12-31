@@ -20,11 +20,8 @@ import std/[os, unittest]
 import ./test262_runner
 
 const knownPassing = [
-  "test/language/expressions/modulus/S11.5.3_A2.1_T2.js",
-  "test/language/expressions/modulus/S11.5.3_A2.1_T3.js",
   "test/language/expressions/modulus/S11.5.3_A2.4_T1.js",
   "test/language/expressions/modulus/S11.5.3_A2.4_T2.js",
-  "test/language/expressions/modulus/S11.5.3_A2.4_T3.js",
   "test/language/expressions/modulus/S11.5.3_A2.4_T4.js",
   "test/language/expressions/modulus/S11.5.3_A3_T1.4.js",
   "test/language/expressions/modulus/S11.5.3_A3_T1.5.js",
@@ -37,6 +34,21 @@ const knownPassing = [
   "test/language/expressions/modulus/S11.5.3_A4_T4.js",
   "test/language/expressions/modulus/S11.5.3_A4_T7.js",
   "test/language/expressions/modulus/line-terminator.js",
+  "test/language/expressions/modulus/S11.5.3_A2.1_T1.js",
+  "test/language/expressions/modulus/S11.5.3_A2.3_T1.js",
+  "test/language/expressions/modulus/S11.5.3_A3_T1.2.js",
+  "test/language/expressions/modulus/S11.5.3_A3_T1.3.js",
+  "test/language/expressions/modulus/S11.5.3_A3_T2.1.js",
+  "test/language/expressions/modulus/S11.5.3_A3_T2.2.js",
+  "test/language/expressions/modulus/S11.5.3_A3_T2.3.js",
+  "test/language/expressions/modulus/S11.5.3_A3_T2.5.js",
+  "test/language/expressions/modulus/S11.5.3_A3_T2.7.js",
+  "test/language/expressions/modulus/S11.5.3_A3_T2.9.js",
+  "test/language/expressions/modulus/bigint-and-number.js",
+  "test/language/expressions/modulus/bigint-arithmetic.js",
+  "test/language/expressions/modulus/bigint-errors.js",
+  "test/language/expressions/modulus/bigint-modulo-zero.js",
+  "test/language/expressions/modulus/bigint-toprimitive.js",
   "test/language/literals/numeric/S7.8.3_A1.1_T1.js",
   "test/language/literals/numeric/S7.8.3_A1.1_T2.js",
   "test/language/literals/numeric/S7.8.3_A1.2_T1.js",
@@ -191,7 +203,7 @@ suite "test262":
   test "curated known-passing tests still pass":
     let root = defaultRoot()
     if dirExists(root / "test" / "language"):
-      check knownPassing.len == 119
+      check knownPassing.len == 131
       var failures: seq[string] = @[]
       for rel in knownPassing:
         let r = runOne(root, rel, "run", @[])
@@ -208,9 +220,10 @@ suite "test262":
   test "runner classification is not vacuous":
     let root = defaultRoot()
     if dirExists(root / "test" / "language"):
-      # A known engine gap must still classify as a runtime failure.
+      # A known engine gap must still classify as a runtime failure
+      # (modulus zero-sign: `1 % 1` yields -0 here, JS requires +0).
       let bad = runOne(root,
-        "test/language/expressions/modulus/S11.5.3_A3_T1.1.js", "run", @[])
+        "test/language/expressions/modulus/S11.5.3_A4_T2.js", "run", @[])
       check bad.verdict == "fail"
       check bad.category == "runtime-error"
       # Denied features skip without executing (this file segfaults
