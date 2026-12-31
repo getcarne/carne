@@ -274,6 +274,12 @@ test "vancode syntax: yield operand contexts":
   # codegen gap, not parse-level); the rhs-omitted forms above only
   # require the omitted-operand parse + suspension.
 
+test "vancode syntax: class empty elements, field ASI, exotic private names":
+  check runJsVanCode("class C { ; m() { return 1; } } new C().m();").output == "1"
+  check runJsVanCode("class C { *m() { yield 1; } #x = 2;; get() { return this.#x; } } new C().get();").output == "2"
+  check runJsVanCode("class C { a\nb = 42; } new C().b;").output == "42"
+  check runJsVanCode("class C { #℘_ = 7; get() { return this.#℘_; } } new C().get();").output == "7"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

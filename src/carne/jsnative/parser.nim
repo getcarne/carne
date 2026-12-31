@@ -506,6 +506,9 @@ proc isIdentStartRune(r: Rune): bool =
   let cp = int32(r)
   if cp < 0x80:
     return chr(cp) in {'a'..'z', 'A'..'Z', '_', '$'}
+  if cp in {0x2118'i32, 0x212E'i32, 0x309B'i32, 0x309C'i32}:
+    # Other_ID_Start codepoints inside otherwise-excluded blocks.
+    return true
   if cp in 0x2000'i32..0x2FFF'i32:
     return false
   if cp in 0x3000'i32..0x303F'i32:
@@ -5744,8 +5747,12 @@ proc parseClassMember(p: var Parser): Node =
   if p.peek().kind == tkOp and p.peek().s == "=":
     discard p.next()
     initN = p.parseExpr()
-  elif not (p.atPunct(";") or p.atPunct("}")):
-    raise err(p.peek(), "expected '=', ';', or '}' after class field")
+  else:
+    # ASI between class elements: a field name followed by a token
+    # on a later line ends the field (`a\nb = 42` is two fields).
+    let nameLn = if nameTok.s.len > 0: nameTok.ln else: nt.ln
+    if not (p.atPunct(";") or p.atPunct("}") or p.peek().ln > nameLn):
+      raise err(p.peek(), "expected '=', ';', or '}' after class field")
   p.optSemi()
   ast.newTree(nkClassField, memberName,
     ast.newBoolLit(isStatic), ast.newBoolLit(isPriv), initN)
@@ -5785,6 +5792,10 @@ proc parseClassDecl(p: var Parser, allowAnonymous: bool = false): Node =
   while not p.atPunct("}"):
     if p.peek().kind == tkEof:
       raise err(p.peek(), "unexpected end of input in class")
+    if p.atPunct(";"):
+      # Empty class element.
+      discard p.next()
+      continue
     result.add(p.parseClassMember())
   p.classBaseIsExpr = savedBaseExpr
   p.expectPunct("}")
