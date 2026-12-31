@@ -705,7 +705,7 @@ proc dynamicImportHostProc(loader: NativeLoader,
         errVal)
       outValue[] = promise
       hostCallHandled
-    if argc != 1 or args == nil or not isStringCellValue(args[0]):
+    if argc < 1 or args == nil or not isStringCellValue(args[0]):
       var errVal = emptyValue()
       discard loader.throwJs(addr errVal,
         "import: expected a string specifier")
@@ -769,7 +769,7 @@ proc requireFile(loader: NativeLoader, spec, path, cacheKey: string,
     @[paramDef("spec", ttyString)], ttyAny,
     requireHostProc(loader, importerDir))
   loader.script.addProc(module, "__sysDynamicImport",
-    @[paramDef("spec", ttyString)], ttyAny,
+    @[paramDef("spec", ttyString), paramDef("options", ttyAny)], ttyAny,
     dynamicImportHostProc(loader, importerDir))
   loader.declareErrorCtors(module)
   loader.declareTimers(module)
@@ -1167,7 +1167,7 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
     script.addProc(entry, "require", @[paramDef("spec", ttyString)], ttyAny,
       requireHostProc(loader, baseDir))
     script.addProc(entry, "__sysDynamicImport",
-      @[paramDef("spec", ttyString)], ttyAny,
+      @[paramDef("spec", ttyString), paramDef("options", ttyAny)], ttyAny,
       dynamicImportHostProc(loader, baseDir))
     loader.formatValue = formatValue
     loader.declareErrorCtors(entry)

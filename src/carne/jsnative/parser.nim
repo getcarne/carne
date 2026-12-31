@@ -2970,11 +2970,16 @@ proc parsePrimary(p: var Parser): Node =
       raise err(t, "static `import` and `import.meta` are not supported " &
         "in the Carne engine (CommonJS only)")
     let segs = p.parseCallArgs()
-    if segs.len != 1 or segs[0].spread:
-      raise err(t, "dynamic `import()` takes exactly one argument " &
-        "in the Carne engine")
+    if segs.len < 1 or segs.len > 2 or segs[0].spread or
+        (segs.len == 2 and segs[1].spread):
+      raise err(t, "dynamic `import()` takes one argument (plus an " &
+        "optional options argument) in the Carne engine")
     result = ast.newTree(nkCall,
       ast.newIdent("__sysDynamicImport", t.ln, t.col), segs[0].node)
+    if segs.len == 2:
+      # Options argument: parsed and evaluated; the CJS loader
+      # ignores it (no import attributes in CommonJS).
+      result.add(segs[1].node)
   of tkInstanceof:
     raise err(t, "'instanceof' needs a left-hand value " &
       "(like `x instanceof Array`) in the Carne engine")

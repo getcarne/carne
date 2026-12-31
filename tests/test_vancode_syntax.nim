@@ -220,6 +220,7 @@ test "vancode syntax: dynamic import":
   check runCodeEx("const m = require(\"std/uuid\"); const ns = await import(\"std/uuid\"); ns.default === m;").output == "true"
   check runCodeEx("let r = ''; try { await import(\"std/does-not-exist-xyz\"); r = 'no'; } catch (e) { r = e.name; } r;").output == "Error"
   check runCodeEx("let r = ''; try { await import(42); r = 'no'; } catch (e) { r = e.name; } r;").output == "Error"
+  check runCodeEx("const ns = await import('std/uuid', {with: {type: 'javascript'}}); typeof ns.uuid1;").output == "function"
   expect JsParseError:
     discard runJsVanCode("import x from 'y';")
   expect JsParseError:
