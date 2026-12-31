@@ -749,6 +749,15 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           if not isEmpty(bound):
             outValue[] = bound
             return 1
+      if keyName == "name":
+        let (hn, _) = hostFnIntrinsic(runtime, base)
+        if hn.len > 0:
+          outValue[] = hostStringValue(runtime, hn)
+          return 1
+        let nm = functionName(runtime, base)
+        if nm.len > 0:
+          outValue[] = hostStringValue(runtime, nm)
+          return 1
       if keyName == "length":
         let pc = functionParamCount(runtime, base)
         if pc >= 0:
@@ -911,6 +920,15 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
           if not isEmpty(bound):
             outValue[] = bound
             return 1
+      if keyName == "name":
+        let (hn, _) = hostFnIntrinsic(runtime, base)
+        if hn.len > 0:
+          outValue[] = hostStringValue(runtime, hn)
+          return 1
+        let nm = functionName(runtime, base)
+        if nm.len > 0:
+          outValue[] = hostStringValue(runtime, nm)
+          return 1
       if keyName == "length":
         let pc = functionParamCount(runtime, base)
         if pc >= 0:

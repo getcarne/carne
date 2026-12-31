@@ -3933,6 +3933,40 @@ proc mathTruncCell(ctx: pointer, rt: Runtime, thisValue: Value,
   outValue[] = doubleValue(trunc(d))
   hostCallHandled
 
+proc mathMaxCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard thisValue
+  var best = -Inf
+  if args != nil:
+    for i in 0 ..< int(argc):
+      let d = jsToNumberValue(args[i])
+      if d != d:
+        outValue[] = doubleValue(d)
+        return hostCallHandled
+      best = max(best, d)
+  outValue[] = doubleValue(best)
+  hostCallHandled
+
+proc mathMinCell(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  discard ctx
+  discard rt
+  discard thisValue
+  var best = Inf
+  if args != nil:
+    for i in 0 ..< int(argc):
+      let d = jsToNumberValue(args[i])
+      if d != d:
+        outValue[] = doubleValue(d)
+        return hostCallHandled
+      best = min(best, d)
+  outValue[] = doubleValue(best)
+  hostCallHandled
+
 proc valueArg(args: ptr UncheckedArray[Value], argc: int32, idx: int): Value =
   if args != nil and idx >= 0 and idx < int(argc): args[idx]
   else: undefinedValue()
@@ -4354,18 +4388,20 @@ proc patchMathCells*(p: ProcessState, rt: Runtime, mathObj: Value) =
   ## serve value positions (`const f = Math.floor`).
   if rt == nil or not isObjectValue(mathObj):
     return
-  proc install(name: string, cellFn: MathCellProc) =
+  proc install(name: string, cellFn: MathCellProc, len: int32 = 1) =
     let cell = newHostFunctionValue(rt, nil, cast[pointer](cellFn))
     setProp(rt, mathObj, name, cell)
     if p != nil and not isEmpty(cell):
       fnPropSet(p, rt, cell, "name", newStringValueZ(rt, name.cstring))
-      fnPropSet(p, rt, cell, "length", int32Value(1))
+      fnPropSet(p, rt, cell, "length", int32Value(len))
   install("floor", mathFloorCell)
   install("ceil", mathCeilCell)
   install("abs", mathAbsCell)
   install("sqrt", mathSqrtCell)
   install("round", mathRoundCell)
   install("trunc", mathTruncCell)
+  install("max", mathMaxCell, 2)
+  install("min", mathMinCell, 2)
 
 proc populateBuiltinPrototype*(p: ProcessState, rt: Runtime, obj: Value,
     kind: string)
@@ -4950,6 +4986,20 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
     hostCallHandled
 
   result.add(("__sysDate", dateAccessor))
+
+  proc errorCtorAccessor(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    ## `__sysErrorCtor(name)`: the singleton Error-family ctor cell
+    ## (parser rewrites bare `TypeError` etc. reads to this call).
+    let rt = cast[Runtime](rtPtr)
+    let nm = if argc > 0 and args != nil:
+      asString(rt, jsToStringValue(rt, args[0]))
+    else:
+      "Error"
+    outValue[] = errorCtorValue(rt, nm)
+    hostCallHandled
+
+  result.add(("__sysErrorCtor", errorCtorAccessor))
 
   proc undefinedProc(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =

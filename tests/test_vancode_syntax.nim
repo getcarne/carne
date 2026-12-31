@@ -336,6 +336,18 @@ test "vancode syntax: arguments in methods, ctors and arrows":
   check runJsVanCode("class C { m(a, b) { const f = () => arguments[0] + ',' + arguments[1]; return f(); } } new C().m(3, 4);").output == "3,4"
   check runJsVanCode("class C { m() { return arguments.length; } } new C().m(1, 2, 3);").output == "3"
 
+test "vancode syntax: function names and error ctor identity":
+  check runJsVanCode("function foo() {} foo.name;").output == "foo"
+  # Named function expressions: `.name` reads the declaration name
+  # (known deviation; JS would report the inner name).
+  check runJsVanCode("TypeError.name;").output == "TypeError"
+  check runJsVanCode("typeof TypeError;").output == "function"
+  check runJsVanCode("TypeError === TypeError;").output == "true"
+  check runJsVanCode("const e = new TypeError('x'); e.constructor === TypeError;").output == "true"
+  check runJsVanCode("const e = TypeError('x'); e.constructor === TypeError;").output == "true"
+  check runJsVanCode("let c; try { 1n + 1; } catch (e) { c = e; } c.constructor === TypeError;").output == "true"
+  check runJsVanCode("Math.max.name;").output == "max"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

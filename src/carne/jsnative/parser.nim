@@ -2892,6 +2892,18 @@ proc parsePrimary(p: var Parser): Node =
       return ast.newFloatLit(NaN)
     if t.s == "Infinity" and t.s notin p.tyEnv:
       return ast.newFloatLit(Inf)
+    if t.s in classlib.JsErrorCtors and t.s notin p.tyEnv:
+      # Bare Error-family ctor reads resolve to the singleton cell
+      # (host-proc global slots are never materialized, so a plain
+      # ident would read undefined; calls keep working via the
+      # cell). Assignment targets keep the plain ident.
+      let nx = p.peek()
+      let isTarget = nx.kind == tkOp and nx.s in
+        ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=",
+         "<<=", ">>=", ">>>=", "||=", "&&=", "??=", "++", "--"]
+      if not isTarget:
+        return ast.newTree(nkCall, ast.newIdent("__sysErrorCtor"),
+          ast.newStringLit(t.s))
     if t.s == "arguments":
       # `arguments` reads: in arrows, the enclosing non-arrow
       # function's captured temp (lexical scope); in methods/ctors,
@@ -3019,15 +3031,19 @@ proc parsePrimary(p: var Parser): Node =
       return result
     if nt.s in classlib.JsErrorCtors:
       # `new Error(...)` is the factory call (constructors build
-      # `{message, name}` objects; user classes stay nkJsNew).
+      # `{message, name}` objects; user classes stay nkJsNew). The
+      # callee is the singleton ctor cell (identity: error
+      # instances point back at it via `constructor`).
+      let ctorFn = ast.newTree(nkCall,
+        ast.newIdent("__sysErrorCtor", nt.ln, nt.col),
+        ast.newStringLit(nt.s))
       if hasSpread:
-        let idc = ast.newIdent(nt.s, nt.ln, nt.col)
         return spreadFirstArgCall(p, segs,
-          ast.newTree(nkCall, copyTree(idc), ast.newNil()),
+          ast.newTree(nkCall, copyTree(ctorFn), ast.newNil()),
           proc (first: Node): Node =
-            result = ast.newTree(nkCall, idc)
+            result = ast.newTree(nkCall, copyTree(ctorFn))
             result.add(first))
-      result = ast.newTree(nkCall, ast.newIdent(nt.s, nt.ln, nt.col))
+      result = ast.newTree(nkCall, copyTree(ctorFn))
       result.add(if args.len > 0: args[0] else: ast.newNil())
       return result
     result = ast.newTree(nkJsNew, ast.newIdent(nt.s, nt.ln, nt.col))
@@ -5310,6 +5326,7 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
             # anonymous path); the inner name becomes a body-local
             # binding initialized from it below (JS scopes the name
             # to the function body, where recursion references it).
+            # Known deviation: `.name` reads the declaration name.
             let nt = p.next()
             innerName = ast.newIdent(nt.s, nt.ln, nt.col)
           flushLet()

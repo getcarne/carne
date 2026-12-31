@@ -1058,24 +1058,102 @@ proc toIntIndex*(v: Value): int =
     return 0
   int(d)
 
+proc makeJsErrorValue*(rt: Runtime, name, msg: string): Value
+
+type
+  ErrorCtorTag = ref object
+    name: string
+
+var errorCtorCacheRt {.threadvar.}: pointer
+var errorCtorCache {.threadvar.}: Table[string, Value]
+var errorCtorTags {.threadvar.}: seq[ErrorCtorTag]
+
+proc errorCtorHostFn(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## Error-family constructor cell body (index-tagged via ctx tag):
+  ## `Error("msg")` / `new Error("msg")` build the standard object
+  ## with `constructor` pointing back at this singleton cell.
+  discard thisValue
+  let tag = cast[ErrorCtorTag](ctx)
+  var msg = ""
+  if argc > 0 and args != nil:
+    msg = asString(rt, jsToStringValue(rt, args[0]))
+  outValue[] = makeJsErrorValue(rt, tag.name, msg)
+  hostCallHandled
+
+proc errorCtorCellValid(rt: Runtime, cell: Value, name: string): bool =
+  ## Validate a cached error-ctor cell against the CURRENT runtime:
+  ## the threadvar cache is keyed by runtime pointer, and a freed
+  ## runtime's address can be recycled by a fresh one. A genuine
+  ## entry is a function cell whose host entry is our ctor proc
+  ## and whose context tag is the kept-alive tag for this name.
+  discard rt
+  if not isCell(cell) or kindOfCell(cell) != cellFunction:
+    return false
+  let prec = cast[ptr FunctionCellPrefix](asCell(cell))
+  if prec.hostFn != cast[pointer](errorCtorHostFn):
+    return false
+  for tag in errorCtorTags:
+    if tag.name == name and prec.hostCtx == cast[pointer](tag):
+      return true
+  false
+
+proc errorCtorValue*(rt: Runtime, name: string): Value =
+  ## The singleton constructor cell for an Error-family name in
+  ## this runtime (created lazily, permanently rooted). Identical
+  ## object every time, so `e.constructor === TypeError` holds.
+  if rt == nil:
+    return emptyValue()
+  if errorCtorCacheRt != cast[pointer](rt):
+    errorCtorCacheRt = cast[pointer](rt)
+    errorCtorCache = initTable[string, Value]()
+    errorCtorTags = @[]
+  if name in errorCtorCache and
+      errorCtorCellValid(rt, errorCtorCache[name], name):
+    return errorCtorCache[name]
+  let tag = ErrorCtorTag(name: name)
+  errorCtorTags.add(tag)
+  let cell = newHostFunctionValue(rt, cast[pointer](tag),
+    cast[pointer](errorCtorHostFn))
+  if isEmpty(cell):
+    return emptyValue()
+  discard pushRoot(rt, cell)
+  errorCtorCache[name] = cell
+  cell
+
+proc hostFnIntrinsic*(rt: Runtime, cell: Value): tuple[name: string, len: int] =
+  ## Intrinsic `name`/`length` fallback for the error-ctor host
+  ## cells (validated members of the singleton cache only).
+  if rt == nil or errorCtorCacheRt != cast[pointer](rt):
+    return ("", -1)
+  for name, cached in errorCtorCache.pairs:
+    if cached == cell and errorCtorCellValid(rt, cell, name):
+      return (name, 1)
+  ("", -1)
+
 proc makeJsErrorValue*(rt: Runtime, name, msg: string): Value =
+  let ctorVal = errorCtorValue(rt, name)
   let nameVal = hostStringValue(rt, name)
   discard pushRoot(rt, nameVal)
   let msgVal = hostStringValue(rt, msg)
   discard pushRoot(rt, msgVal)
-  let ctorObj = newObjectValue(rt)
-  discard pushRoot(rt, ctorObj)
+  let ctorObj = if isEmpty(ctorVal): newObjectValue(rt) else: ctorVal
+  if isEmpty(ctorVal):
+    discard pushRoot(rt, ctorObj)
   let nameKey = internKeyZ(rt, "name".cstring)
   let msgKey = internKeyZ(rt, "message".cstring)
   let ctorKey = internKeyZ(rt, "constructor".cstring)
-  discard objectAddProperty(rt, ctorObj, nameKey, nameVal)
+  if isEmpty(ctorVal):
+    discard objectAddProperty(rt, ctorObj, nameKey, nameVal)
   let obj = newObjectValue(rt)
   discard pushRoot(rt, obj)
   discard objectAddProperty(rt, obj, nameKey, nameVal)
   discard objectAddProperty(rt, obj, msgKey, msgVal)
   discard objectAddProperty(rt, obj, ctorKey, ctorObj)
   discard popRoot(rt)
-  discard popRoot(rt)
+  if isEmpty(ctorVal):
+    discard popRoot(rt)
   discard popRoot(rt)
   discard popRoot(rt)
   obj
