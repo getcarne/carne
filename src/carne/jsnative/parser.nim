@@ -5597,9 +5597,15 @@ proc parseClassMember(p: var Parser): Node =
             break
         inc j
     elif n1.kind == tkOp and n1.s == "*":
-      # `async *m() {}` / `async *[k]() {}`: async generator methods.
+      # `async *m() {}` / `async *[k]() {}` / `async *#m() {}`:
+      # async generator methods.
       let n2 = p.peekAt(2)
-      if n2.kind == tkIdent or isWordTok(n2):
+      if n2.kind == tkOp and n2.s == "#":
+        let n3 = p.peekAt(3)
+        let n4 = p.peekAt(4)
+        asyncOk = n3.kind == tkIdent and n4.kind == tkPunct and
+          n4.s == "("
+      elif n2.kind == tkIdent or isWordTok(n2):
         let n3 = p.peekAt(3)
         asyncOk = n3.kind == tkPunct and n3.s == "("
       elif n2.kind == tkPunct and n2.s == "[":
@@ -5699,7 +5705,7 @@ proc parseClassMember(p: var Parser): Node =
         raise err(pt, "expected private member name after '#'")
       isPriv = true
       nameTok = pt
-    elif nt.kind == tkIdent:
+    elif nt.kind == tkIdent or nt.kind == tkString:
       nameTok = nt
     elif nt.kind == tkInt:
       nameTok = Tok(kind: tkIdent, s: $nt.i, ln: nt.ln, col: nt.col)

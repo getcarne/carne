@@ -280,6 +280,11 @@ test "vancode syntax: class empty elements, field ASI, exotic private names":
   check runJsVanCode("class C { a\nb = 42; } new C().b;").output == "42"
   check runJsVanCode("class C { #℘_ = 7; get() { return this.#℘_; } } new C().get();").output == "7"
 
+test "vancode syntax: string-literal and async-generator private member names":
+  check runJsVanCode("class C { 'a'; \"b\"; 'c' = 39; \"d\" = 42; } const c = new C(); c.c + ':' + c.d;").output == "39:42"
+  check runJsVanCode("class C { 'm'() { return 6; } } new C().m();").output == "6"
+  check runCodeEx("class C { async * #method() { yield 1; } async go() { let s = ''; for await (const v of this.#method()) { s += v; } return s; } } await new C().go();").output == "1"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
