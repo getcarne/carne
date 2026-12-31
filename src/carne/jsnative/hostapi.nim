@@ -188,6 +188,10 @@ type
       ## Lazily built `Boolean` singleton constructor cell.
     booleanProto*: Value
       ## The Boolean singleton's prototype object (instance brand).
+    objectCtor*: Value
+      ## Lazily built `Object` singleton constructor cell.
+    objectProto*: Value
+      ## The Object singleton's prototype object.
     bigIntCtor*: Value
       ## Lazily built `BigInt` singleton constructor cell; empty until
       ## first `BigInt` global initialization.
@@ -693,6 +697,12 @@ proc bigIntDecOf*(rt: Runtime, obj: Value): tuple[found: bool, dec: string] =
 proc isBigIntValue*(rt: Runtime, obj: Value): bool {.inline.} =
   ## Whether `obj` carries BigInt digits (the brand check).
   bigIntDecOf(rt, obj).found
+
+proc setBigIntDec*(rt: Runtime, obj: Value, dec: string) =
+  ## Stamp the BigInt brand slot (canonical decimal digits).
+  let key = bigIntKey(rt)
+  discard objectAddProperty(rt, obj, key, hostStringValue(rt, dec))
+  discard objectSetSlotHidden(rt, obj, key, true)
 
 proc newBigIntValue*(rt: Runtime, dec: string,
     proto: Value = emptyValue()): Value =

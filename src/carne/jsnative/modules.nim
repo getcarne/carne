@@ -516,6 +516,8 @@ proc declareSystemGlobals(loader: NativeLoader, module: Module) =
           cell = libsystem.buildStringSingleton(loader.process, grt)
         of "Boolean":
           cell = libsystem.buildBooleanSingleton(loader.process, grt)
+        of "Object":
+          cell = libsystem.buildObjectSingleton(loader.process, grt)
         of "BigInt":
           cell = libsystem.buildBigIntSingleton(loader.process, grt)
         of "Set":

@@ -1575,6 +1575,8 @@ proc buildDateSingleton*(p: ProcessState, rt: Runtime): Value =
 
 # --- Boxed wrappers (Number/String/Boolean singletons) -------------------
 
+proc buildBigIntSingleton*(p: ProcessState, rt: Runtime): Value
+
 proc primSlotKey(rt: Runtime, tag: string): KeyId =
   ## Hidden own-property key holding a wrapper's primitive value.
   let s = "\x01carnePrim" & tag
@@ -1801,6 +1803,85 @@ proc buildBooleanSingleton*(p: ProcessState, rt: Runtime): Value =
     cast[pointer](booleanToStringCell), @[])
   p.booleanCtor = ctor
   p.booleanProto = proto
+  ctor
+
+proc objectCtorCall(ctx: pointer, rt: Runtime, thisValue: Value,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint {.cdecl.} =
+  ## `Object` constructor cell: `new Object()` yields `this`;
+  ## `Object(x)` returns objects unchanged and boxes primitives
+  ## (number/string/boolean/bigint wrappers); null/undefined
+  ## produce a fresh ordinary object.
+  let p = if ctx != nil: cast[ProcessState](ctx) else: nil
+  let arg0 = if argc > 0 and args != nil: args[0] else: undefinedValue()
+  if p != nil and wrapperIsNew(p, rt, thisValue, p.objectProto):
+    outValue[] = thisValue
+    return hostCallHandled
+  if isCell(arg0) and kindOfCell(arg0) in {cellObject, cellArray,
+      cellFunction}:
+    outValue[] = arg0
+    return hostCallHandled
+  if isNull(arg0) or isUndefined(arg0) or isEmpty(arg0):
+    outValue[] = if p != nil and not isEmpty(p.objectProto):
+      newObjectWithPrototype(rt, p.objectProto)
+    else:
+      newObjectValue(rt)
+    return hostCallHandled
+  # Boxed primitives.
+  discard pushRoot(rt, arg0)
+  if isBigIntValue(rt, arg0):
+    discard buildBigIntSingleton(p, rt)
+    let obj = newObjectWithPrototype(rt, p.bigIntProto)
+    discard pushRoot(rt, obj)
+    setBigIntDec(rt, obj, bigIntDecOf(rt, arg0).dec)
+    discard popRoot(rt)
+    outValue[] = obj
+  elif isNumber(arg0):
+    discard buildNumberSingleton(p, rt)
+    let obj = newObjectWithPrototype(rt, p.numberProto)
+    discard pushRoot(rt, obj)
+    setPrimSlot(rt, obj, "Num", doubleValue(jsToNumberValue(arg0)))
+    discard popRoot(rt)
+    outValue[] = obj
+  elif isStringCellValue(arg0):
+    discard buildStringSingleton(p, rt)
+    let obj = newObjectWithPrototype(rt, p.stringProto)
+    discard pushRoot(rt, obj)
+    setPrimSlot(rt, obj, "Str", arg0)
+    discard popRoot(rt)
+    outValue[] = obj
+  elif isBool(arg0):
+    discard buildBooleanSingleton(p, rt)
+    let obj = newObjectWithPrototype(rt, p.booleanProto)
+    discard pushRoot(rt, obj)
+    setPrimSlot(rt, obj, "Bool", boolValue(asBool(arg0)))
+    discard popRoot(rt)
+    outValue[] = obj
+  else:
+    outValue[] = arg0
+  discard popRoot(rt)
+  hostCallHandled
+
+proc buildObjectSingleton*(p: ProcessState, rt: Runtime): Value =
+  ## Lazily built `Object` singleton cell (statics are patched in
+  ## by patchSysCells on first sysObject access, like the other
+  ## function singletons).
+  if p == nil or rt == nil:
+    return emptyValue()
+  if not isEmpty(p.objectCtor):
+    return p.objectCtor
+  let ctor = newHostFunctionValue(rt, cast[pointer](p),
+    cast[pointer](objectCtorCall))
+  if isEmpty(ctor):
+    return emptyValue()
+  discard pushRoot(rt, ctor)
+  let proto = fnPrototype(p, rt, ctor, true)
+  fnPropSet(p, rt, ctor, "name", newStringValueZ(rt, "Object".cstring))
+  fnPropSet(p, rt, ctor, "length", int32Value(1))
+  discard popRoot(rt)
+  rootAsyncValue(p, rt, ctor)
+  p.objectCtor = ctor
+  p.objectProto = proto
   ctor
 
 # --- BigInt (host layer; brand helpers live in hostapi) -------------------
@@ -4968,6 +5049,8 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
         outValue[] = buildStringSingleton(p, rt)
       of "Boolean":
         outValue[] = buildBooleanSingleton(p, rt)
+      of "Object":
+        outValue[] = buildObjectSingleton(p, rt)
       else:
         if p.sysObject != nil:
           outValue[] = p.sysObject(rt, name)

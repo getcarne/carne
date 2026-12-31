@@ -390,6 +390,15 @@ test "vancode syntax: BigInt arithmetic converts objects first":
   check runJsVanCode("({toString: function() { return 2n; }} + 1n);").output == "3"
   check runJsVanCode("let r = ''; try { 1n + {}; r = 'no'; } catch (e) { r = e.name; } r;").output == "TypeError"
 
+test "vancode syntax: Object() conversion":
+  check runJsVanCode("typeof Object;").output == "function"
+  check runJsVanCode("Object.name;").output == "Object"
+  check runJsVanCode("const o = {}; Object(o) === o;").output == "true"
+  check runJsVanCode("Object(1n) + 1n;").output == "2"
+  check runJsVanCode("typeof Object(null);").output == "object"
+  check runJsVanCode("typeof Object(3);").output == "object"
+  check runJsVanCode("Object(3).valueOf();").output == "3"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
