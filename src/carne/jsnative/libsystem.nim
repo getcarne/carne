@@ -2282,6 +2282,23 @@ proc implSysObjSetPrototypeOf*(p: ProcessState, ctx: Runtime,
     setObjectPrototype(ctx, o, protoVal)
   o
 
+proc implSysObjSetProto*(ctx: Runtime, exception: ptr Value,
+    obj: Value, proto: Value): Value =
+  ## Object-literal `__proto__:` entry: install the shape
+  ## prototype on the fresh literal object. Non-object/non-null
+  ## prototypes are a TypeError (Annex B literal semantics).
+  if not isObjectValue(obj):
+    return throwError(ctx, "object prototype may only be set on an object",
+      exception, "TypeError")
+  if isNull(proto):
+    setObjectPrototype(ctx, obj, nullValue())
+    return obj
+  if isObjectValue(proto):
+    setObjectPrototype(ctx, obj, proto)
+    return obj
+  throwError(ctx, "object prototype may only be an Object or null",
+    exception, "TypeError")
+
 proc lockObjectSlots(ctx: Runtime, o: Value, bits: uint8) =
   ## OR `bits` into every own slot kind byte (freeze/seal state).
   for i in 0 ..< objectSlotCount(o):
@@ -2502,17 +2519,37 @@ proc implSysSuperGet*(ctx: Runtime, exception: ptr Value,
     return emptyValue()
   let keyName = jsDisplayString(ctx, keyVal)
   let key = internKeyZ(ctx, keyName.cstring)
-  let methods = getProp(ctx, base, "methods")
-  if isObjectValue(methods):
-    let acc = objectLookupAccessor(ctx, methods, key)
-    if acc.code == 2:
-      if isUndefined(acc.get) or isEmpty(acc.get):
-        return undefinedValue()
-      return privInvokeAccessor(ctx, exception, receiver, acc.get,
-        acc.set, undefinedValue(), true)
-    let hit = objectLookupOwn(ctx, methods, key)
-    if hit.found:
-      return hit.value
+  if not isClassMeta(ctx, clsMeta):
+    # Object-literal home object: the walk starts at the home
+    # object's own prototype (empty shape prototype means
+    # Object.prototype, which carries no methods here).
+    let homeProto = shapePrototype(ctx, objectShapeId(clsMeta))
+    if isObjectValue(homeProto):
+      let acc = objectLookupAccessor(ctx, homeProto, key)
+      if acc.code == 2:
+        if isUndefined(acc.get) or isEmpty(acc.get):
+          return undefinedValue()
+        return privInvokeAccessor(ctx, exception, receiver, acc.get,
+          acc.set, undefinedValue(), true)
+      let hit = objectLookup(ctx, homeProto, key)
+      if hit.found:
+        return hit.value
+    # No receiver fallback on the home path: super walks the
+    # home prototype chain only (a miss is undefined, even when
+    # the receiver shadows the name with an own property).
+    return undefinedValue()
+  else:
+    let methods = getProp(ctx, base, "methods")
+    if isObjectValue(methods):
+      let acc = objectLookupAccessor(ctx, methods, key)
+      if acc.code == 2:
+        if isUndefined(acc.get) or isEmpty(acc.get):
+          return undefinedValue()
+        return privInvokeAccessor(ctx, exception, receiver, acc.get,
+          acc.set, undefinedValue(), true)
+      let hit = objectLookupOwn(ctx, methods, key)
+      if hit.found:
+        return hit.value
   if isObjectValue(receiver):
     let racc = objectLookupAccessor(ctx, receiver, key)
     if racc.code == 2:
@@ -2524,6 +2561,35 @@ proc implSysSuperGet*(ctx: Runtime, exception: ptr Value,
     if rhit.found:
       return rhit.value
   undefinedValue()
+
+proc implSysSuperSet*(ctx: Runtime, exception: ptr Value,
+    baseArg, keyVal, receiver, v: Value): Value =
+  ## `super.m = v`: run the setter found on the home prototype
+  ## (object literals) or base-meta methods (classes) with the
+  ## receiver as `this`; with no setter, define the property on
+  ## the receiver itself. Returns the assigned value.
+  let base = superBaseMeta(ctx, exception, baseArg)
+  if isEmpty(base):
+    return emptyValue()
+  let keyName = jsDisplayString(ctx, keyVal)
+  let key = internKeyZ(ctx, keyName.cstring)
+  var holder = emptyValue()
+  if isClassMeta(ctx, baseArg):
+    holder = getProp(ctx, baseArg, "methods")
+  else:
+    holder = shapePrototype(ctx, objectShapeId(baseArg))
+  if isObjectValue(holder):
+    let acc = objectLookupAccessor(ctx, holder, key)
+    if acc.code == 2:
+      return privInvokeAccessor(ctx, exception, receiver, acc.get,
+        acc.set, v, false)
+  if isObjectValue(receiver):
+    discard pushRoot(ctx, receiver)
+    discard pushRoot(ctx, v)
+    setProp(ctx, receiver, keyName, v)
+    discard popRoot(ctx)
+    discard popRoot(ctx)
+  v
 
 proc superPackedArgs(ctx: Runtime, arr: Value): seq[Value] =
   ## Unpack a parser-packed argument array for super calls.
@@ -5571,6 +5637,17 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
 
   result.add(("__sysIteratorOf", iteratorOfImpl))
 
+  proc objSetProtoImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let o = valueArg(args, argc, 0)
+    let pr = valueArg(args, argc, 1)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysObjSetProto(ctx, ex, o, pr))
+
+  result.add(("__sysObjSetProto", objSetProtoImpl))
+
   proc taggedPartsImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =
     let rt = cast[Runtime](rtPtr)
@@ -8301,6 +8378,17 @@ proc superCallBuiltinImpl(p: ProcessState, rt: Runtime,
         valueArg(args, argc, 1), valueArg(args, argc, 2),
         valueArg(args, argc, 3)))
 
+proc superSetBuiltinImpl(p: ProcessState, rt: Runtime,
+    args: ptr UncheckedArray[Value], argc: int32,
+    outValue: ptr Value): cint =
+  ## By-name host dispatch (`__jsSuperSet` via the builtin table).
+  discard p
+  callImpl(rt, outValue,
+    proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+      implSysSuperSet(ctx, ex, valueArg(args, argc, 0),
+        valueArg(args, argc, 1), valueArg(args, argc, 2),
+        valueArg(args, argc, 3)))
+
 proc superCtorCallBuiltinImpl(p: ProcessState, rt: Runtime,
     args: ptr UncheckedArray[Value], argc: int32,
     outValue: ptr Value): cint =
@@ -8312,7 +8400,7 @@ proc superCtorCallBuiltinImpl(p: ProcessState, rt: Runtime,
         valueArg(args, argc, 1), valueArg(args, argc, 2),
         valueArg(args, argc, 3)))
 
-let builtinPairs: array[73, tuple[name: string, impl: BuiltinImpl]] = [
+let builtinPairs: array[74, tuple[name: string, impl: BuiltinImpl]] = [
   ("arrPush", arrPushImpl),
   ("arrPop", arrPopImpl),
   ("arrJoin", arrJoinImpl),
@@ -8385,6 +8473,7 @@ let builtinPairs: array[73, tuple[name: string, impl: BuiltinImpl]] = [
   ("dvSetFloat64", dvSetImpl(8, true)),
   ("__jsSuperGet", superGetBuiltinImpl),
   ("__jsSuperCall", superCallBuiltinImpl),
+  ("__jsSuperSet", superSetBuiltinImpl),
   ("__jsSuperCtorCall", superCtorCallBuiltinImpl)]
 proc buildBuiltinTable(): Table[string, BuiltinImpl] =
   result = initTable[string, BuiltinImpl]()

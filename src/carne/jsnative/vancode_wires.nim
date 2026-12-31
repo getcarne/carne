@@ -47,6 +47,12 @@ block extendVanCodeForJs:
       # [clsIdent|empty, nameIdent|nkBracket, args...]
     nkJsSuperGet
       # [clsIdent|empty, nameIdent|nkBracket] (dynamic super read)
+    nkJsSuperHomeGet
+      # [homeIdent, nameIdent|nkBracket] (object-literal super read:
+      # host walk starts at the home object's own prototype)
+    nkJsSuperHomeMethod
+      # [homeIdent, nameIdent|nkBracket, args...] (object-literal
+      # super call)
 
   extendModule VanCodeCodegenModule:
     const
@@ -1170,6 +1176,24 @@ block extendVanCodeForJs:
         @[jsSuperBaseArg(node), jsSuperKeyArg(node), jsMkIdent("this"),
           packed])
 
+    proc genJsSuperHomeGet(gen: VanCodeCodeGen, node: Node): int =
+      ## Object-literal `super.m` / `super[k]` read: the home object
+      ## itself (not its `.base`) goes to the host lookup, which
+      ## starts at the home object's prototype.
+      result = gen.jsHostCall("__jsSuperGet",
+        @[node[0], jsSuperKeyArg(node), jsMkIdent("this")])
+
+    proc genJsSuperHomeMethod(gen: VanCodeCodeGen, node: Node): int =
+      ## Object-literal `super.m(args...)` / `super[k](args...)`:
+      ## host lookup from the home prototype + call with receiver.
+      var packed = spreadPackedArg(node, 2)
+      if packed == nil:
+        packed = ast.newTree(nkArray)
+        for i in 2 ..< node.len:
+          packed.add(node[i])
+      result = gen.jsHostCall("__jsSuperCall",
+        @[node[0], jsSuperKeyArg(node), jsMkIdent("this"), packed])
+
     proc genJsSuperCtorDyn(gen: VanCodeCodeGen, node: Node) =
       ## Derived `super(args...)` with an expression base (or the
       ## synthesized forwarding call): host call into the base
@@ -1241,10 +1265,24 @@ block extendVanCodeForJs:
         for i in 1 ..< node.len:
           argNodes.add(node[i])
         return (true, gen.jsHostCall("__jsNew", argNodes))
+      if node.kind == nkInfix and node.len >= 3 and
+          node[0].kind == nkIdent and node[0].ident == "=" and
+          node[1].kind in {nkJsSuperGet, nkJsSuperHomeGet}:
+        # `super.m = v` / `super[k] = v`: host setter dispatch
+        # (valueslot is the assigned value, like JS assignment).
+        let target = node[1]
+        let baseArg = if target.kind == nkJsSuperHomeGet: target[0]
+          else: jsSuperBaseArg(target)
+        return (true, gen.jsHostCall("__jsSuperSet",
+          @[baseArg, jsSuperKeyArg(target), jsMkIdent("this"), node[2]]))
       if node.kind == nkJsSuperGet and node.len >= 2:
         return (true, gen.genJsSuperGet(node))
       if node.kind == nkJsSuperMethodDyn and node.len >= 2:
         return (true, gen.genJsSuperMethodDyn(node))
+      if node.kind == nkJsSuperHomeGet and node.len >= 2:
+        return (true, gen.genJsSuperHomeGet(node))
+      if node.kind == nkJsSuperHomeMethod and node.len >= 2:
+        return (true, gen.genJsSuperHomeMethod(node))
       if node.kind == nkJsSuperMethod and node.len >= 2:
         return (true, gen.genJsSuperMethod(node))
       if node.kind == nkAwait and node.len >= 1:

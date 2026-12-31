@@ -394,6 +394,13 @@ test "vancode syntax: boxed wrapper constructors":
   check runJsVanCode("var fin = ''; function* inner(){ try { yield 1; } finally { fin += 'F'; yield 2; } } function* outer(){ try { yield* inner(); } finally { fin += 'O'; } } var g = outer(); g.next(); var b = g.return(99); var c = g.next(); [b.value, b.done, c.done, fin].join(',');").output == "2,false,true,FO"
   check runJsVanCode("var q = {}; var got; q[Symbol.iterator] = function() { return { next: function() { return {done: false}; }, return: function(x) { got = x; return {done: true, value: 7}; } }; }; function* g() { yield* q; } var it = g(); it.next(); var r = it.return(42); [got, r.value, r.done].join(',');").output == "42,7,true"
   check runJsVanCode("function* g(){ yield* [10, 20]; } var it = g(); [it.next().value, it.next().value, it.next().done].join(',');").output == "10,20,true"
+  # Object-literal super (home object) + __proto__ literal
+  check runJsVanCode("var p = { x: 7, m() { return 'p' + this.x; } }; var o = { __proto__: p, m() { return super.m(); } }; o.m();").output == "p7"
+  check runJsVanCode("var p = { v: 42 }; var o = { __proto__: p, getV() { return super.v; } }; o.getV();").output == "42"
+  check runJsVanCode("var p = { a: 1 }; var o = { __proto__: p }; o.a;").output == "1"
+  check runJsVanCode("var p = { m() { return 'base'; } }; var o = { __proto__: p, m() { return super.m() + '+own'; } }; var q = { __proto__: o }; q.m();").output == "base+own"
+  check runJsVanCode("var proto = { method() { return 42; } }; var o = { *g() { yield super.method(); } }; Object.setPrototypeOf(o, proto); o.g().next().value;").output == "42"
+  check runJsVanCode("var proto = { _x: 0, set x(v) { this._x = v; } }; var o = { set x(v) { super.x = v; } }; Object.setPrototypeOf(o, proto); o.x = 1; o._x + '|' + proto._x;").output == "1|0"
 
 test "vancode syntax: pattern assignment in expression positions":
   check runJsVanCode("let a; let r = ({a} = {a: 5}); a + ':' + r.a;").output == "5:5"

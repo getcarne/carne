@@ -432,7 +432,7 @@ proc sysParamsFor(name: string): seq[TempParamDef] =
     @[paramDef("arr", ttyAny), paramDef("from", ttyAny)]
   of "__sysTaggedParts":
     @[paramDef("cooked", ttyAny), paramDef("raw", ttyAny)]
-  of "__sysYieldStarThrow", "__sysYieldStarReturn":
+  of "__sysYieldStarThrow", "__sysYieldStarReturn", "__sysObjSetProto":
     @[paramDef("it", ttyAny), paramDef("v", ttyAny)]
   of "__sysGenResumeInfo":
     @[]

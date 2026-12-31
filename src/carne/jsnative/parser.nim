@@ -300,6 +300,11 @@ type
       ## 1 inside a constructor body (`new.target` parses to the
       ## hidden `__newTarget` ident there); reset at nested plain
       ## function boundaries, inherited by arrows (like JS).
+    superCtx: int
+      ## >0 where `super.prop` is grammatical (class member bodies,
+      ## static blocks, field initializers, object-literal methods);
+      ## reset at nested plain function boundaries, inherited by
+      ## arrows. `super()` calls additionally require ctorDepth > 0.
     classBaseIsExpr: bool
       ## Innermost enclosing class has a non-identifier `extends`
       ## expression (super calls route to the dynamic host kinds).
@@ -1060,7 +1065,7 @@ proc parseBlock(p: var Parser): Node
 proc parseVarDecl(p: var Parser, kind: NodeKind): Node
 proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
     isAsync: bool = false, accessorKind: string = "",
-    isGen: bool = false): Node
+    isGen: bool = false, superAllowed: bool = false): Node
 proc parseClassDecl(p: var Parser, allowAnonymous: bool = false): Node
 proc parseArrow(p: var Parser, nameOpt: Node): Node
 proc parseArrowValue(p: var Parser): Node
@@ -3092,6 +3097,9 @@ proc parsePrimary(p: var Parser): Node =
     # (host lookup through the class meta at runtime).
     discard p.next()
     if p.atPunct("("):
+      if p.ctorDepth == 0:
+        raise err(t, "'super' call is only allowed in a derived " &
+          "class constructor")
       let segs = p.parseCallArgs()
       if segsHasSpread(segs):
         # Spread always takes the dynamic path (packed arguments);
@@ -3104,6 +3112,9 @@ proc parsePrimary(p: var Parser): Node =
           ast.newEmpty())
         for s in segs: result.add(s.node)
     elif p.atPunct(".") or p.atPunct("["):
+      if p.superCtx == 0:
+        raise err(t, "'super' property access is only allowed " &
+          "inside class or object methods")
       var keyNode: Node = nil
       var isComputed = false
       if p.atPunct("."):
@@ -3255,6 +3266,59 @@ proc parsePrimary(p: var Parser): Node =
       discard p.next()
       var pending: seq[Node] = @[]
       var acc: Node = nil
+      var protoVal: Node = nil
+        ## Plain `__proto__:` entry value (Annex B): installs the
+        ## literal's [[Prototype]] instead of an own property.
+      var litProcs: seq[Node] = @[]
+        ## Method/accessor proc nodes hoisted by this literal, for
+        ## object-literal `super` home-object binding below.
+      proc containsSuper(n: Node): bool =
+        ## Any unbound super placeholder under `n` (nested class
+        ## bodies excluded: they bind their own homes).
+        if n == nil:
+          return false
+        case n.kind
+        of nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString, nkRegex,
+            nkIdent, nkVarTy, nkDocComment:
+          return false
+        of nkClassDef:
+          return false
+        of nkJsSuperMethod, nkJsSuperMethodDyn, nkJsSuperGet:
+          if n.len >= 1 and n[0].kind == nkEmpty:
+            return true
+          for i in 1 ..< n.len:
+            if containsSuper(n[i]): return true
+          return false
+        else:
+          for i in 0 ..< n.len:
+            if containsSuper(n[i]): return true
+          return false
+      proc bindSuperHome(n: Node, homeName: string) =
+        ## Rewrite unbound super placeholders in a method body to
+        ## the object-literal home kinds bound to `homeName`.
+        if n == nil:
+          return
+        case n.kind
+        of nkEmpty, nkNil, nkBool, nkInt, nkFloat, nkString, nkRegex,
+            nkIdent, nkVarTy, nkDocComment:
+          return
+        of nkClassDef:
+          return
+        of nkJsSuperMethod, nkJsSuperMethodDyn:
+          if n.len >= 1 and n[0].kind == nkEmpty:
+            n.kind = nkJsSuperHomeMethod
+            n[0] = ast.newIdent(homeName)
+          for i in 1 ..< n.len:
+            bindSuperHome(n[i], homeName)
+        of nkJsSuperGet:
+          if n.len >= 1 and n[0].kind == nkEmpty:
+            n.kind = nkJsSuperHomeGet
+            n[0] = ast.newIdent(homeName)
+          for i in 1 ..< n.len:
+            bindSuperHome(n[i], homeName)
+        else:
+          for i in 0 ..< n.len:
+            bindSuperHome(n[i], homeName)
       if not p.atPunct("}"):
         while true:
           if p.atPunct("}"):
@@ -3353,12 +3417,18 @@ proc parsePrimary(p: var Parser): Node =
               raise err(kt, "generator methods cannot be accessors")
             let procNode = p.parseFunctionDecl(
               ast.newIdent(gtmp.ident, kt.ln, kt.col), isAsync = asyncM,
-              accessorKind = accKind, isGen = genM)
+              accessorKind = accKind, isGen = genM, superAllowed = true)
             let innerHoists = p.hoists
             p.hoists = savedHoists
             for h in innerHoists:
               p.hoists.add(h)
             p.hoists.add(procNode)
+            litProcs.add(procNode)
+            # Generator/async methods split into a wrapper proc
+            # plus an inner coroutine hoisted by parseFunctionDecl;
+            # the super placeholders live in the inner body.
+            for h in innerHoists:
+              litProcs.add(h)
             if accKind.len > 0 and procNode.len >= 3:
               # nkProc(name, genericParams, formal, body); formal
               # children after the return-type ident are the params.
@@ -3406,7 +3476,15 @@ proc parsePrimary(p: var Parser): Node =
               continue
             else: break
           p.expectPunct(":")
-          pending.add(ast.newTree(nkColon, mKey, p.parseExpr()))
+          let valNode = p.parseExpr()
+          if (mKey.kind == nkIdent and mKey.ident == "__proto__") or
+              (mKey.kind == nkString and mKey.stringVal == "__proto__"):
+            # Annex B `__proto__:` (plain-name or string-literal
+            # key only; computed/shorthand/method forms stay
+            # ordinary properties): diverted to the wrap below.
+            protoVal = valNode
+          else:
+            pending.add(ast.newTree(nkColon, mKey, valNode))
           if p.atPunct(","):
             discard p.next()
             continue
@@ -3417,6 +3495,33 @@ proc parsePrimary(p: var Parser): Node =
         result = acc
       else:
         result = ast.newTree(nkObjectStorage)
+      var homeNeeded = false
+      for pr in litProcs:
+        if containsSuper(pr):
+          homeNeeded = true
+          break
+      if protoVal != nil or homeNeeded:
+        # Evaluate the literal into a home temp first (methods
+        # cannot run before the literal completes), bind any
+        # `super` placeholders to it, then install an explicit
+        # `__proto__` prototype. The proto value evaluates after
+        # the other properties (documented order deviation).
+        # The temp is one slot per literal site: re-entrant
+        # evaluation of the same literal overwrites it (same
+        # caveat as dynamic class bindings).
+        let homeTmp = p.freshTmp("home")
+        var tup = ast.newTree(nkTuple)
+        tup.add(ast.newTree(nkInfix, ast.newIdent("="),
+          ast.newIdent(homeTmp.ident, homeTmp.ln, homeTmp.col), result))
+        if homeNeeded:
+          for pr in litProcs:
+            bindSuperHome(pr, homeTmp.ident)
+        if protoVal != nil:
+          tup.add(ast.newTree(nkCall, ast.newIdent("__sysObjSetProto"),
+            ast.newIdent(homeTmp.ident, homeTmp.ln, homeTmp.col),
+            protoVal))
+        tup.add(ast.newIdent(homeTmp.ident, homeTmp.ln, homeTmp.col))
+        result = tup
     else:
       raise err(t, "unexpected '" & t.s & "'")
   of tkOp:
@@ -4666,7 +4771,7 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
 
 proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
     isAsync: bool = false, accessorKind: string = "",
-    isGen: bool = false): Node =
+    isGen: bool = false, superAllowed: bool = false): Node =
   ## `function name(params) body`; params and return are `any` (dynamic).
   ## With `nameOpt` (from `let f = function...`), the name is supplied
   ## by the declaration site.
@@ -4697,12 +4802,14 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       let savedFunc = p.funcDepth
       let savedGen = p.genDepth
       let savedCtorDepth = p.ctorDepth
+      let savedSuperCtx = p.superCtx
       let savedArgTemp = p.argTemp
       let savedArgUsed = p.argTempUsed
       let savedArgOffset = p.argOffset
       let savedArrowDepth = p.arrowDepth
       inc p.funcDepth
       p.ctorDepth = 0
+      p.superCtx = if superAllowed: 1 else: 0
       p.asyncDepth = if isAsync: 1 else: 0
       p.genDepth = if isGen: 1 else: 0
       # Fresh arguments capture context for arrows nested in this
@@ -4748,6 +4855,7 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
       p.funcDepth = savedFunc
       p.genDepth = savedGen
       p.ctorDepth = savedCtorDepth
+      p.superCtx = savedSuperCtx
       p.argTemp = savedArgTemp
       p.argTempUsed = savedArgUsed
       p.argOffset = savedArgOffset
@@ -5955,13 +6063,16 @@ proc parseClassMember(p: var Parser): Node =
       let savedStaticFunc = p.funcDepth
       let savedStaticAsync = p.asyncDepth
       let savedCtorDepth = p.ctorDepth
+      let savedSuperCtx = p.superCtx
       inc p.funcDepth
       p.asyncDepth = 0
       p.ctorDepth = 0
+      p.superCtx = 1
       let blk = p.parseBlock()
       p.funcDepth = savedStaticFunc
       p.asyncDepth = savedStaticAsync
       p.ctorDepth = savedCtorDepth
+      p.superCtx = savedSuperCtx
       return ast.newTree(nkClassStaticBlock, blk)
   # `async` method marker: `async m()`, `async #m()`, `async [k]()`
   # (a method or field actually named `async` keeps the plain path).
@@ -6126,12 +6237,15 @@ proc parseClassMember(p: var Parser): Node =
     let isCtorMem = accKind.len == 0 and not isStatic and
       nameNode == nil and not isGenM and nameTok.s == "constructor"
     let savedCtorDepth = p.ctorDepth
+    let savedSuperCtx = p.superCtx
     p.ctorDepth = if isCtorMem: 1 else: 0
+    p.superCtx = 1
     let (formal, specs, paramHoists) = p.parseClassMethodParams()
     if not p.atPunct("{"):
       raise err(p.peek(), "expected '{' for class method body")
     let body = p.parseClassMethodBody(specs, isAsyncM, isGenM)
     p.ctorDepth = savedCtorDepth
+    p.superCtx = savedSuperCtx
     # Ctor formals carry a hidden `__newTarget` slot after `__this`
     # (see wires `jsClassMemberProc`), so rest packing skips both.
     prependStmts(body, paramHoists & paramPrologue(specs,
@@ -6158,7 +6272,10 @@ proc parseClassMember(p: var Parser): Node =
   var initN = ast.newEmpty()
   if p.peek().kind == tkOp and p.peek().s == "=":
     discard p.next()
+    let savedFieldSuper = p.superCtx
+    p.superCtx = 1
     initN = p.parseExpr()
+    p.superCtx = savedFieldSuper
   else:
     # ASI between class elements: a field name followed by a token
     # on a later line ends the field (`a\nb = 42` is two fields).
