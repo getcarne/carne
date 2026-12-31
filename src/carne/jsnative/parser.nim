@@ -939,6 +939,12 @@ proc fill(p: var Parser, n: int) {.inline.} =
     let t = p.readTok()
     p.ahead.add(t)
     p.regexAllowed = regexAllowedAfter(t)
+    if t.kind == tkIdent and t.s == "yield" and p.genDepth > 0:
+      # `yield /re/` in a generator: the slash starts the operand.
+      p.regexAllowed = true
+    elif t.kind == tkIdent and t.s == "await" and
+        (p.asyncDepth > 0 or (p.allowTopAwait and p.funcDepth == 0)):
+      p.regexAllowed = true
 
 proc peekAt(p: var Parser, i: int): Tok =
   p.fill(i + 1)
@@ -2770,7 +2776,7 @@ proc parsePrimary(p: var Parser): Node =
         star = true
       let nx = p.peek()
       let noOperand = nx.ln > t.ln or nx.kind == tkEof or
-        (nx.kind == tkPunct and nx.s in [";", ")", "]", "}", ","])
+        (nx.kind == tkPunct and nx.s in [";", ")", "]", "}", ",", ":"])
       let operand = if noOperand:
           ast.newTree(nkCall, ast.newIdent("__sysUndefined"))
         else:

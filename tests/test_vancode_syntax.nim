@@ -267,6 +267,13 @@ test "vancode syntax: immediately-invoked function in var initializer":
   check runJsVanCode("var it = function*() { yield 1; }(); it.next().value;").output == "1"
   check runJsVanCode("const v = function() { return 3; }(); v;").output == "3"
 
+test "vancode syntax: yield operand contexts":
+  check runJsVanCode("function* g() { yield /ABC/; } g().next().value.test('ABC');").output == "true"
+  check runJsVanCode("function* g() { (yield) ? yield : yield; } const it = g(); it.next().done;").output == "false"
+  # Resume values through ternary-branch yields are lost (generator
+  # codegen gap, not parse-level); the rhs-omitted forms above only
+  # require the omitted-operand parse + suspension.
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"
