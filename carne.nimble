@@ -11,7 +11,7 @@ binDir        = "bin"
 
 # Dependencies
 
-requires "nim >= 2.4.4"
+requires "nim >= 2.2.0"
 requires "datpkgr >= 0.1.15"
 requires "vancode >= 0.5.11"
 # bigints is vendored in vendor/bigints (see src/carne.nims path switch)
