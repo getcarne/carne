@@ -285,6 +285,12 @@ test "vancode syntax: string-literal and async-generator private member names":
   check runJsVanCode("class C { 'm'() { return 6; } } new C().m();").output == "6"
   check runCodeEx("class C { async * #method() { yield 1; } async go() { let s = ''; for await (const v of this.#method()) { s += v; } return s; } } await new C().go();").output == "1"
 
+test "vancode syntax: reserved-word and setter-default member names":
+  check runJsVanCode("class C { break() { return 1; } } new C().break();").output == "1"
+  check runJsVanCode("class C { \\u0062reak() { return 2; } } new C().break();").output == "2"
+  check runJsVanCode("class C { set a(_ = 5) { this._v = _; } get a() { return this._v; } } const c = new C(); c.a = undefined; c.a;").output == "5"
+  check runJsVanCode("const o = { set x(v = 6) { this._v = v; }, get x() { return this._v; } }; o.x = undefined; o.x;").output == "6"
+
 test "vancode syntax: class rest forwarding":
   check runJsVanCode("class D { m(...a) { return a.length + ':' + a[1]; } } new D().m(10, 20, 30);").output == "3:20"
   check runJsVanCode("class D { constructor(...a) { this.s = a.length + ':' + a[2]; } } new D(10, 20, 30).s;").output == "3:30"

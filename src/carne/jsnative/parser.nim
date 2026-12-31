@@ -352,6 +352,17 @@ proc isWordTok(t: Tok): bool {.inline.} =
   t.s.len > 0 and t.kind notin {tkEof, tkPunct, tkOp, tkInt, tkFloat,
     tkString, tkTemplate, tkBigInt}
 
+proc wordNameTok(t: Tok): Tok =
+  ## Any keyword/word token as an identifier token carrying its
+  ## IdentifierName text (member names may be reserved words,
+  ## including escape-decoded ones like `break`).
+  result = Tok(kind: tkIdent, ln: t.ln, col: t.col)
+  result.s = case t.kind
+    of tkBool: (if t.b: "true" else: "false")
+    of tkNull: "null"
+    of tkUndef: "undefined"
+    else: t.s
+
 proc skipWsAndComments(p: var Parser) =
   while p.pos < p.src.len:
     let c = p.src[p.pos]
@@ -4381,8 +4392,9 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
   if accessorKind == "get" and specs.len != 0:
     raise err(p.peek(), "getter must not have parameters")
   if accessorKind == "set" and
-      (specs.len != 1 or specs[0].kind == pkRest or
-        specs[0].defaultExpr != nil):
+      (specs.len != 1 or specs[0].kind == pkRest):
+    # A default on the single setter parameter is grammatical
+    # (and fires when the setter is called with undefined).
     raise err(p.peek(), "setter must have exactly one parameter")
   let body =
     block:
@@ -5701,12 +5713,14 @@ proc parseClassMember(p: var Parser): Node =
         # Private generator method `#*m() {}`.
         isGenM = true
         pt = p.next()
-      if pt.kind != tkIdent:
+      if pt.kind != tkIdent and not isWordTok(pt):
         raise err(pt, "expected private member name after '#'")
       isPriv = true
-      nameTok = pt
+      nameTok = wordNameTok(pt)
     elif nt.kind == tkIdent or nt.kind == tkString:
       nameTok = nt
+    elif isWordTok(nt):
+      nameTok = wordNameTok(nt)
     elif nt.kind == tkInt:
       nameTok = Tok(kind: tkIdent, s: $nt.i, ln: nt.ln, col: nt.col)
     elif nt.kind == tkFloat:
@@ -5737,7 +5751,7 @@ proc parseClassMember(p: var Parser): Node =
       if accKind == "get" and specs.len != 0:
         raise err(nameTok, "getter must not have parameters")
       if accKind == "set" and (specs.len != 1 or
-          specs[0].kind == pkRest or specs[0].defaultExpr != nil):
+          specs[0].kind == pkRest):
         raise err(nameTok, "setter must have exactly one parameter")
       return ast.newTree(nkClassAccessor, memberName,
         ast.newBoolLit(isStatic), ast.newBoolLit(isPriv),
