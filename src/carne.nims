@@ -1,4 +1,3 @@
-switch("path", "../vendor/bigints")
 --mm:arc
 --threads:on
 --define:boogieNoCrashHandlers

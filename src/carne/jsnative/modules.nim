@@ -967,10 +967,10 @@ proc requireStd(loader: NativeLoader, spec: string,
   let factory = findNativeStd(spec)
   if factory != nil:
     return loader.requireNativeStd(spec, factory, outValue)
-  if isNativeStd(spec):
-    return loader.throwJs(outValue, "require: \"" & spec &
-      "\" is a native std module but is not registered")
   when defined(features.carne.stdlib):
+    if isNativeStd(spec):
+      return loader.throwJs(outValue, "require: \"" & spec &
+        "\" is a native std module but is not registered")
     let name = spec["std/".len .. ^1]
     if name.len == 0 or name.find("..") >= 0 or '/' in name or '\\' in name or
         '\0' in name:

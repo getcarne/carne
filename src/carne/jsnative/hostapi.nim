@@ -16,7 +16,7 @@ import vancode/abi/instr
 import vancode/frontend/symbols
 import vancode/ffi/client
 import pkg/openparser/json as ojson
-import bigints
+import ../private/bigints
 
 type
   JsTimer* = object

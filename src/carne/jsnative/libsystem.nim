@@ -15,7 +15,7 @@
 import std/[algorithm, math, random, strutils, tables, times]
 
 import pkg/openparser/json as ojson
-import bigints
+import ../private/bigints
 
 import vancode/abi/value
 import vancode/abi/types
