@@ -251,6 +251,12 @@ type
       ## expressions do).
     tmpSeq: int
       ## Counter for hygienic `__baseN` temporaries.
+    patElemCount: int
+      ## Element count of the most recently completed array-pattern
+      ## parse (set at parseArrPat exit; callers snapshot it into
+      ## locals immediately, before any further parsing).
+    patHasRest: bool
+      ## Whether that pattern had a trailing rest element.
     loopDepth: int
       ## Lexical loop nesting (for/while/do). Reset to 0 inside function
       ## and arrow bodies (their `continue` never targets an outer loop).
@@ -2501,21 +2507,26 @@ type
     isRest: bool
       ## Pattern is a rest pattern (`...[a]` / `...{a}`): prologues
       ## bind the temp from the packed trailing arguments.
+    patPulls: int
+      ## Array-pattern pull limit for `patRootArr` (-1 = drain all):
+      ## element count when the pattern has no rest element.
 
 proc parsePatternTemp(p: var Parser, isObj: bool,
-    popen: Tok): tuple[nameNode: Node, stmts: seq[Node]] =
+    popen: Tok): tuple[nameNode: Node, stmts: seq[Node], pulls: int] =
   ## Fresh temp plus binding statements for an array/object pattern
   ## whose opening bracket has just been consumed.
   let tmp = p.freshTmp("prm")
   let tmpId = ast.newIdent(tmp.ident, popen.ln, popen.col)
   var stmts: seq[Node] = @[]
+  var pulls = -1
   if isObj:
     p.parseObjPat(tmpId, stmts, popen, pbLet)
     p.expectPunct("}")
   else:
     p.parseArrPat(tmpId, stmts, popen, pbLet)
+    pulls = if p.patHasRest: -1 else: p.patElemCount
     p.expectPunct("]")
-  (tmpId, stmts)
+  (tmpId, stmts, pulls)
 
 proc patBoundNames(stmts: seq[Node]): seq[string] =
   ## Bound names in pattern binding statements (declaration
@@ -2555,10 +2566,10 @@ proc parseParamList(p: var Parser): tuple[formal: Node,
         if p.atPunct("{") or p.atPunct("["):
           let isObj = p.atPunct("{")
           let popen = p.next()
-          let (tmpId, stmts) = p.parsePatternTemp(isObj, popen)
+          let (tmpId, stmts, pulls) = p.parsePatternTemp(isObj, popen)
           spec = ParamSpec(kind: pkPattern, name: tmpId.ident,
             nameNode: tmpId, patStmts: stmts, patIsObj: isObj,
-            isRest: true)
+            isRest: true, patPulls: pulls)
         else:
           let nt = p.next()
           if nt.kind != tkIdent:
@@ -2568,9 +2579,10 @@ proc parseParamList(p: var Parser): tuple[formal: Node,
       elif p.atPunct("{") or p.atPunct("["):
         let isObj = p.atPunct("{")
         let popen = p.next()
-        let (tmpId, stmts) = p.parsePatternTemp(isObj, popen)
+        let (tmpId, stmts, pulls) = p.parsePatternTemp(isObj, popen)
         spec = ParamSpec(kind: pkPattern, name: tmpId.ident,
-          nameNode: tmpId, patStmts: stmts, patIsObj: isObj)
+          nameNode: tmpId, patStmts: stmts, patIsObj: isObj,
+          patPulls: pulls)
       else:
         let pt = p.next()
         if pt.kind != tkIdent:
@@ -2654,8 +2666,15 @@ proc paramPrologue(specs: seq[ParamSpec], argBase: int = 0): seq[Node] =
         let assign = ast.newTree(nkInfix, ast.newIdent("="),
           spec.nameNode, spec.defaultExpr)
         result.add(ast.newTree(nkIf, cond, ast.newTree(nkBlock, assign)))
-      result.add(patOpNode(
-        if spec.patIsObj: "patRoot" else: "patRootArr", spec.nameNode))
+      if spec.patIsObj:
+        result.add(patOpNode("patRoot", spec.nameNode))
+      else:
+        # Assign back: protocol sources materialize/pull into a
+        # fresh array (arrays/strings pass through by identity).
+        result.add(ast.newTree(nkInfix, ast.newIdent("="),
+          spec.nameNode,
+          patOpNode("patRootArr", spec.nameNode,
+            ast.newIntLit(spec.patPulls.int64))))
       for s in spec.patStmts:
         result.add(s)
 
@@ -2701,8 +2720,15 @@ proc genParamPrologue(specs: seq[ParamSpec], argsId, thisId: Node):
       result.add(bindNode(pbLet, spec.nameNode, patSrc))
       if spec.defaultExpr != nil:
         result.add(undefGuard(spec.nameNode, spec.defaultExpr))
-      result.add(patOpNode(
-        if spec.patIsObj: "patRoot" else: "patRootArr", spec.nameNode))
+      if spec.patIsObj:
+        result.add(patOpNode("patRoot", spec.nameNode))
+      else:
+        # Assign back: protocol sources materialize/pull into a
+        # fresh array (arrays/strings pass through by identity).
+        result.add(ast.newTree(nkInfix, ast.newIdent("="),
+          spec.nameNode,
+          patOpNode("patRootArr", spec.nameNode,
+            ast.newIntLit(spec.patPulls.int64))))
       for s in spec.patStmts:
         result.add(s)
 
@@ -5153,12 +5179,12 @@ proc forHeaderKind(p: var Parser): char =
 proc forOfLoop(p: var Parser, arrTmp, idxTmp, stepTmp, iterable: Node,
     prefixIdx, prefixIter: seq[Node], body: Node,
     hoists: seq[Node] = @[], awaitEach: bool = false): Node =
-  ## Shared for-of/for-in loop shell. The iterable materializes via
-  ## `__sysIterableToArray` (arrays pass through, strings and
-  ## protocol iterables snapshot); generator values pass through
-  ## unmaterialized and instead drive the iterator branch
+  ## Shared for-of/for-in loop shell. Arrays pass through and
+  ## strings snapshot via `__sysIterableToArray`; generator values
+  ## and other protocol iterables drive the iterator branch live
   ## (`next()` per iteration in try/finally so break/return/throw
-  ## close the iterator exactly once). Everything else takes the
+  ## close the iterator exactly once; materializing an infinite
+  ## protocol iterator would hang). Everything else takes the
   ## indexed branch: `while (idx < arr.length) { prefix; body;
   ## idx++ }` with `continue` running the increment first. Prefixes
   ## run per iteration before the body (target store for plain
@@ -5166,6 +5192,7 @@ proc forOfLoop(p: var Parser, arrTmp, idxTmp, stepTmp, iterable: Node,
   ## from pattern defaults and the iterable) lead the block.
   let matTmp = p.freshTmp("mat")
   let matArrTmp = p.freshTmp("matarr")
+  let iterTmp = p.freshTmp("iter")
   proc idOf(t: Node): Node =
     ast.newIdent(t.ident, t.ln, t.col)
   let idxInc = ast.newTree(nkInfix, ast.newIdent("="), idxTmp,
@@ -5201,12 +5228,13 @@ proc forOfLoop(p: var Parser, arrTmp, idxTmp, stepTmp, iterable: Node,
   # skip silently).
   elseBlock.add(patOpNode("patRootArr", arrTmp))
   elseBlock.add(whileN)
-  # Iterator branch (generators): step-driven while in try/finally.
+  # Iterator branch (generators and protocol iterables):
+  # step-driven while in try/finally.
   # Body statements are copied so fixContinues mutations for the
   # indexed branch cannot leak in (plain `continue` here correctly
   # advances to the next step at the loop top).
   var iterBody = ast.newTree(nkBlock)
-  let nextCall = jsDispatch(idOf(matTmp), ast.newStringLit("next"), @[])
+  let nextCall = jsDispatch(idOf(iterTmp), ast.newStringLit("next"), @[])
   iterBody.add(ast.newTree(nkInfix, ast.newIdent("="), idOf(stepTmp),
     if awaitEach: ast.newTree(nkAwait, nextCall) else: nextCall))
   var doneBlk = ast.newTree(nkBlock)
@@ -5221,13 +5249,18 @@ proc forOfLoop(p: var Parser, arrTmp, idxTmp, stepTmp, iterable: Node,
   iterBlock.add(ast.newTree(nkLet, ast.newTree(nkBlock,
     ast.newTree(nkIdentDefs, stepTmp, ast.newIdent("any"),
       ast.newTree(nkCall, ast.newIdent("__sysUndefined"))))))
+  iterBlock.add(ast.newTree(nkLet, ast.newTree(nkBlock,
+    ast.newTree(nkIdentDefs, iterTmp, ast.newIdent("any"),
+      ast.newTree(nkCall, ast.newIdent("__sysGetIterator"),
+        idOf(matTmp))))))
   var tryBody = ast.newTree(nkBlock)
   tryBody.add(ast.newTree(nkWhile, ast.newBoolLit(true), iterBody))
   var finBody = ast.newTree(nkBlock)
   let closeCond = ast.newTree(nkPrefix, ast.newIdent("not"),
     ast.newTree(nkDot, idOf(stepTmp), ast.newIdent("done")))
   finBody.add(ast.newTree(nkIf, closeCond, ast.newTree(nkBlock,
-    ast.newTree(nkCall, ast.newIdent("__sysIteratorClose"), matTmp))))
+    ast.newTree(nkCall, ast.newIdent("__sysIteratorClose"),
+      idOf(iterTmp)))))
   var tryNode = ast.newTree(nkTry, tryBody, ast.newEmpty(),
     ast.newEmpty(), finBody)
   if p.tryDefer == 0:
@@ -5238,13 +5271,19 @@ proc forOfLoop(p: var Parser, arrTmp, idxTmp, stepTmp, iterable: Node,
     result.add(h)
   result.add(ast.newTree(nkLet, ast.newTree(nkBlock,
     ast.newTree(nkIdentDefs, matTmp, ast.newIdent("any"), iterable))))
+  let protoCond = ast.newTree(nkCall,
+    ast.newIdent("__sysIsProtocolIterable"), matTmp)
   let genCond: Node = if awaitEach:
       ast.newTree(nkInfix, ast.newIdent("or"),
-        ast.newTree(nkCall, ast.newIdent("__sysIsGenerator"), matTmp),
-        ast.newTree(nkCall, ast.newIdent("__sysIsAsyncGenerator"),
-          matTmp))
+        ast.newTree(nkInfix, ast.newIdent("or"),
+          ast.newTree(nkCall, ast.newIdent("__sysIsGenerator"), matTmp),
+          ast.newTree(nkCall, ast.newIdent("__sysIsAsyncGenerator"),
+            matTmp)),
+        protoCond)
     else:
-      ast.newTree(nkCall, ast.newIdent("__sysIsGenerator"), matTmp)
+      ast.newTree(nkInfix, ast.newIdent("or"),
+        ast.newTree(nkCall, ast.newIdent("__sysIsGenerator"), matTmp),
+        protoCond)
   result.add(ast.newTree(nkIf, genCond, iterBlock, elseBlock))
 
 proc astContainsIdent(n: Node, name: string): bool =
@@ -5417,16 +5456,20 @@ proc forPatPrefix(p: var Parser, declKind: NodeKind,
   else:
     p.parseArrPat(elemId, bindings, popen, mode)
     p.expectPunct("]")
+  let patPulls = if isObj or p.patHasRest: -1 else: p.patElemCount
   proc buildPrefix(src: Node): seq[Node] =
-    let check = if isObj: "patRoot" else: "patRootArr"
+    proc rootNode(srcN: Node): Node =
+      if isObj: patOpNode("patRoot", srcN)
+      else: patOpNode("patRootArr", srcN,
+        ast.newIntLit(patPulls.int64))
     if awaitEach:
       result.add(bindNode(pbLet, elemId, src))
       result.add(ast.newTree(nkInfix, ast.newIdent("="), elemId,
         ast.newTree(nkAwait,
           ast.newIdent(elemTmp.ident, popen.ln, popen.col))))
-      result.add(patOpNode(check, elemId))
+      result.add(rootNode(elemId))
     else:
-      result.add(bindNode(pbLet, elemId, patOpNode(check, src)))
+      result.add(bindNode(pbLet, elemId, rootNode(src)))
     for b in bindings:
       result.add(b)
   let prefixIdx = buildPrefix(srcIdx)
@@ -5719,14 +5762,17 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node =
       else:
         p.parseArrPat(tmpId, bindings, popen, mode)
         p.expectPunct("]")
+      let patPulls = if isObj or p.patHasRest: -1 else: p.patElemCount
       if p.peek().kind != tkOp or p.peek().s != "=":
         raise err(p.peek(), "expected '=' after destructuring pattern " &
           "(patterns need an initializer in the vancode engine)")
       discard p.next()
       let init = p.parseExpr()
-      let check = if isObj: "patRoot" else: "patRootArr"
+      let rootInit = if isObj: patOpNode("patRoot", init)
+        else: patOpNode("patRootArr", init,
+          ast.newIntLit(patPulls.int64))
       letBlk.add(ast.newTree(nkIdentDefs, tmpId, ast.newEmpty(),
-        patOpNode(check, init)))
+        rootInit))
       p.recordPatNames(bindings)
       for b in bindings:
         for d in b[0]:
@@ -6099,6 +6145,8 @@ proc parseArrPat(p: var Parser, src: Node, stmts: var seq[Node],
       discard p.next()
       continue
     break
+  p.patElemCount = idx
+  p.patHasRest = restSeen
 
 proc tryParsePatAssign(p: var Parser): Node =
   ## Attempt `PATTERN = rhs` (optionally paren-wrapped) as an assignment
@@ -6138,6 +6186,7 @@ proc tryParsePatAssign(p: var Parser): Node =
       p.parseObjPat(tmpId(popen.ln, popen.col), bindings, popen, pbAssign)
     else:
       p.parseArrPat(tmpId(popen.ln, popen.col), bindings, popen, pbAssign)
+    let patPulls = if isObj or p.patHasRest: -1 else: p.patElemCount
     p.expectPunct(if isObj: "}" else: "]")
     if p.peek().kind != tkOp or p.peek().s != "=":
       return fail()
@@ -6147,9 +6196,10 @@ proc tryParsePatAssign(p: var Parser): Node =
       p.expectPunct(")")
     p.recordPatNames(bindings)
     var blk = ast.newTree(nkBlock)
-    let check = if isObj: "patRoot" else: "patRootArr"
-    blk.add(bindNode(pbLet, tmpId(popen.ln, popen.col),
-      patOpNode(check, rhs)))
+    let rootRhs = if isObj: patOpNode("patRoot", rhs)
+      else: patOpNode("patRootArr", rhs,
+        ast.newIntLit(patPulls.int64))
+    blk.add(bindNode(pbLet, tmpId(popen.ln, popen.col), rootRhs))
     for b in bindings: blk.add(b)
     # NOTE: no trailing tmp read — a trailing ident read of a
     # call-initialized temp skips the file-mode discard upstream
