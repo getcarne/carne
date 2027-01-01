@@ -403,6 +403,57 @@ proc wordNameTok(t: Tok): Tok =
     of tkUndef: "undefined"
     else: t.s
 
+proc jsNumKey(d: float64): string =
+  ## Canonical JS Number-to-string for a numeric literal used as a
+  ## property/member name (`1E+9` -> "1000000000", `0.0000001` ->
+  ## "1e-7"). Nim's `$float` is already a shortest round-trip
+  ## rendering; re-render its digits under the ECMA rules.
+  if d != d:
+    return "NaN"
+  if d == Inf:
+    return "Infinity"
+  if d == -Inf:
+    return "-Infinity"
+  if d == 0.0:
+    return "0"
+  var s = $d
+  var neg = false
+  if s.startsWith("-"):
+    neg = true
+    s = s[1 ..< s.len]
+  var expPart = 0
+  let epos = s.find('e')
+  if epos >= 0:
+    expPart = parseInt(s[epos + 1 ..< s.len])
+    s = s[0 ..< epos]
+  let dot = s.find('.')
+  var digits = if dot >= 0: s[0 ..< dot] & s[dot + 1 ..< s.len] else: s
+  var e10 = expPart - (if dot >= 0: s.len - dot - 1 else: 0)
+  while digits.len > 1 and digits[0] == '0':
+    digits = digits[1 ..< digits.len]
+  while digits.len > 1 and digits[^1] == '0':
+    digits = digits[0 ..< digits.len - 1]
+    inc e10
+  let k = digits.len
+  let n = k + e10
+  var body: string
+  if k <= n and n <= 21:
+    body = digits & "0".repeat(n - k)
+  elif 0 < n and n <= 21:
+    body = digits[0 ..< n] & "." & digits[n ..< k]
+  elif -6 < n and n <= 0:
+    body = "0." & "0".repeat(-n) & digits
+  else:
+    body = digits[0] &
+      (if k > 1: "." & digits[1 ..< k] else: "") & "e" &
+      (if n - 1 >= 0: "+" else: "-") & $abs(n - 1)
+  if neg: "-" & body else: body
+
+proc isMemberNameTok(t: Tok): bool {.inline.} =
+  ## A token usable after `.`: an IdentifierName or a literal-name
+  ## keyword (`obj.false`, `super.null` are legal JS).
+  t.kind == tkIdent or isWordTok(t) or t.kind in {tkBool, tkNull, tkUndef}
+
 proc skipWsAndComments(p: var Parser) =
   while p.pos < p.src.len:
     let c = p.src[p.pos]
@@ -589,7 +640,16 @@ proc isIdentContinueRune(r: Rune): bool =
   if isIdentStartRune(r):
     return true
   cp == 0x200C'i32 or cp == 0x200D'i32 or
-    (cp >= 0x300'i32 and cp <= 0x36F'i32)
+    (cp >= 0x300'i32 and cp <= 0x36F'i32) or
+    # ID_Continue marks inside the start-excluded blocks above
+    # (Mn/Mc ranges from the Unicode 14 tables, plus the
+    # Other_ID_Continue underties).
+    (cp >= 0x20D0'i32 and cp <= 0x20F0'i32) or
+    (cp >= 0x2CEF'i32 and cp <= 0x2CF1'i32) or
+    cp == 0x2D7F'i32 or
+    (cp >= 0x2DE0'i32 and cp <= 0x2DFF'i32) or
+    (cp >= 0x302A'i32 and cp <= 0x302F'i32) or
+    cp in {0x203F'i32, 0x2040'i32, 0x2054'i32}
 
 proc decodeIdentEscape(s: string, pos: int, ln, col: int):
     tuple[r: Rune, nextPos: int] =
@@ -1342,7 +1402,7 @@ proc collectLabelRefs(n: Node, label: string, needBrk, needCont: var bool) =
       needCont = true
   of nkProc, nkIterator, nkCoroutine:
     return
-  of nkEmpty..nkIdent:
+  of nkEmpty..nkNil:
     # Leaf payloads (idents, literals): no children to scan.
     return
   else:
@@ -1431,7 +1491,7 @@ proc labelXf(p: var Parser, n: Node, label: string, brk, cont: Node,
     return blk
   of nkProc, nkIterator, nkCoroutine:
     return n
-  of nkEmpty..nkIdent:
+  of nkEmpty..nkNil:
     return n
   of nkWhile, nkFor:
     let bodyIdx = n.len - 1
@@ -2758,7 +2818,7 @@ proc infixPrec(op: string): int =
 
 proc objAccessorAhead(p: var Parser): bool =
   ## Whether the tokens ahead form an object-literal accessor key:
-  ## an identifier/string/int/reserved key or a computed `[expr]`
+  ## an identifier/string/int/float/reserved key or a computed `[expr]`
   ## key immediately followed by `(`. Used after a `get`/`set` key
   ## candidate so plain `{get: 1}` and method `{get() {}}` keep
   ## their ordinary meanings.
@@ -2779,7 +2839,7 @@ proc objAccessorAhead(p: var Parser): bool =
           return n.kind == tkPunct and n.s == "("
       inc j
     return false
-  if pk.kind in {tkIdent, tkString, tkInt} or isWordTok(pk):
+  if pk.kind in {tkIdent, tkString, tkInt, tkFloat} or isWordTok(pk):
     let n = p.peekAt(1)
     return n.kind == tkPunct and n.s == "("
   false
@@ -3000,9 +3060,10 @@ proc parsePrimary(p: var Parser): Node =
         if p.atPunct("."):
           discard p.next()
           let f = p.next()
-          if f.kind != tkIdent and not isWordTok(f):
+          if not isMemberNameTok(f):
             raise err(f, "expected field name after '.'")
-          chain = ast.newTree(nkDot, chain, ast.newIdent(f.s, f.ln, f.col))
+          chain = ast.newTree(nkDot, chain,
+            ast.newIdent(wordNameTok(f).s, f.ln, f.col))
         else:
           discard p.next()
           let idx = p.parseExpr()
@@ -3120,9 +3181,9 @@ proc parsePrimary(p: var Parser): Node =
       if p.atPunct("."):
         discard p.next()
         let mt = p.next()
-        if mt.kind != tkIdent and not isWordTok(mt):
+        if not isMemberNameTok(mt):
           raise err(mt, "expected field name after 'super.'")
-        keyNode = ast.newIdent(mt.s, mt.ln, mt.col)
+        keyNode = ast.newIdent(wordNameTok(mt).s, mt.ln, mt.col)
       else:
         discard p.next()
         keyNode = ast.newTree(nkBracket, p.parseExpr())
@@ -3424,8 +3485,8 @@ proc parsePrimary(p: var Parser): Node =
             mKey = ast.newStringLit($kt.i)
             mBase = $kt.i
           elif kt.kind == tkFloat:
-            mKey = ast.newStringLit($kt.f)
-            mBase = $kt.f
+            mKey = ast.newStringLit(jsNumKey(kt.f))
+            mBase = jsNumKey(kt.f)
           elif kt.kind == tkPunct and kt.s == "[":
             mDynKey = p.parseExpr()
             p.expectPunct("]")
@@ -4299,9 +4360,9 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         result = ast.newIdent(optTmpName, optTmpLn, optTmpCol)
       lastLinkOptional = true
       let f = p.next()
-      if f.kind == tkIdent or isWordTok(f):
+      if isMemberNameTok(f):
         result = ast.newTree(nkDot, result,
-          ast.newIdent(f.s, f.ln, f.col))
+          ast.newIdent(wordNameTok(f).s, f.ln, f.col))
       elif f.kind == tkString:
         result = ast.newTree(nkDot, result,
           ast.newIdent(f.s, f.ln, f.col))
@@ -4359,8 +4420,9 @@ proc parsePostfix(p: var Parser, base: Node): Node =
           result, ast.newEmpty(), ast.newStringLit(pf.s))
         dyn = true
         continue
-      if f.kind != tkIdent and not isWordTok(f):
+      if not isMemberNameTok(f):
         raise err(f, "expected field name after '.'")
+      let fname = wordNameTok(f).s
       var handledStatic = false
       if result.kind == nkIdent and
           classlib.findClass(result.ident).found:
@@ -4368,7 +4430,7 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         # callable statics read through the singleton object (the
         # direct-host-proc desugar is a call-site shape handled in
         # the call path, and impl idents have no loadable value).
-        let (sok, st) = classlib.findStatic(result.ident, f.s)
+        let (sok, st) = classlib.findStatic(result.ident, fname)
         if sok and st.kind == classlib.skConst:
           result = ast.newFloatLit(st.constVal)
           handledStatic = true
@@ -4382,13 +4444,13 @@ proc parsePostfix(p: var Parser, base: Node): Node =
         # (the engine has no Symbol global; iterator machinery
         # consults "@@iterator").
         if result.kind == nkIdent and result.ident == "Symbol" and
-            f.s in ["iterator", "asyncIterator"]:
+            fname in ["iterator", "asyncIterator"]:
           result = ast.newStringLit(
-            if f.s == "iterator": "@@iterator"
+            if fname == "iterator": "@@iterator"
             else: "@@asyncIterator")
         else:
           result = ast.newTree(nkDot, result,
-            ast.newIdent(f.s, f.ln, f.col))
+            ast.newIdent(fname, f.ln, f.col))
         lastLinkOptional = false
     elif t.kind == tkPunct and t.s == "[":
       discard p.next()
@@ -5115,7 +5177,7 @@ proc forOfLoop(p: var Parser, arrTmp, idxTmp, stepTmp, iterable: Node,
 proc astContainsIdent(n: Node, name: string): bool =
   ## Whether the subtree references identifier `name` (leaf-safe).
   case n.kind
-  of nkEmpty..nkIdent:
+  of nkEmpty..nkNil:
     result = n.kind == nkIdent and n.ident == name
   else:
     for c in n.children:
@@ -5135,7 +5197,7 @@ proc bodyCapturesName(n: Node, name: string): bool =
         if d.len > 0 and d[0].kind == nkIdent and d[0].ident == name:
           return false
     astContainsIdent(n, name)
-  of nkEmpty..nkIdent:
+  of nkEmpty..nkNil:
     false
   else:
     for c in n.children:
@@ -5159,7 +5221,7 @@ proc bodyHasAbruptExit(n: Node, loopDepth: int = 0): bool =
       if bodyHasAbruptExit(c, loopDepth + 1):
         return true
     false
-  of nkEmpty..nkIdent:
+  of nkEmpty..nkNil:
     false
   else:
     for c in n.children:
@@ -5783,7 +5845,7 @@ proc parseObjPat(p: var Parser, src: Node, stmts: var seq[Node],
     elif kt.kind == tkInt:
       keyNode = ast.newStringLit($kt.i)
     elif kt.kind == tkFloat:
-      keyNode = ast.newStringLit($kt.f)
+      keyNode = ast.newStringLit(jsNumKey(kt.f))
     elif kt.kind == tkPunct and kt.s == "[":
       keyNode = p.parseExpr()
       p.expectPunct("]")
@@ -6096,7 +6158,7 @@ proc parseClassMember(p: var Parser): Node =
   var isStatic = false
   if p.peek().kind == tkIdent and p.peek().s == "static":
     let nx = p.peekAt(1)
-    if nx.kind in {tkIdent, tkString} or
+    if nx.kind in {tkIdent, tkString, tkInt, tkFloat} or
         (nx.kind == tkOp and nx.s in ["#", "*"]) or
         (nx.kind == tkPunct and nx.s == "["):
       discard p.next()
@@ -6212,7 +6274,7 @@ proc parseClassMember(p: var Parser): Node =
       keyTok = p.peekAt(1)
       keyOk = keyTok.kind == tkIdent and
         p.peekAt(2).kind == tkPunct and p.peekAt(2).s == "("
-    elif p.peek().kind in {tkIdent, tkString, tkInt} or
+    elif p.peek().kind in {tkIdent, tkString, tkInt, tkFloat} or
         isWordTok(p.peek()):
       keyTok = p.peek()
       keyOk = p.peekAt(1).kind == tkPunct and p.peekAt(1).s == "("
@@ -6250,7 +6312,15 @@ proc parseClassMember(p: var Parser): Node =
         nameNode = ast.newTree(nkBracket, kexpr)
       else:
         discard p.next() # the key token; `(` stays for the method branch
-        nameTok = keyTok
+        # Numeric tokens carry no `s` text: canonicalize to the
+        # JS property key (`42`, `1E+9` -> "1000000000").
+        nameTok = if keyTok.kind == tkInt:
+          Tok(kind: tkIdent, s: $keyTok.i, ln: keyTok.ln, col: keyTok.col)
+        elif keyTok.kind == tkFloat:
+          Tok(kind: tkIdent, s: jsNumKey(keyTok.f),
+            ln: keyTok.ln, col: keyTok.col)
+        else:
+          keyTok
       accKind = nt.s
   if accKind.len == 0 and nameNode == nil:
     if nt.kind == tkOp and nt.s == "#":
@@ -6270,7 +6340,7 @@ proc parseClassMember(p: var Parser): Node =
     elif nt.kind == tkInt:
       nameTok = Tok(kind: tkIdent, s: $nt.i, ln: nt.ln, col: nt.col)
     elif nt.kind == tkFloat:
-      nameTok = Tok(kind: tkIdent, s: $nt.f, ln: nt.ln, col: nt.col)
+      nameTok = Tok(kind: tkIdent, s: jsNumKey(nt.f), ln: nt.ln, col: nt.col)
     else:
       raise err(nt, "expected class member name")
   let memberName: Node = if nameNode != nil: nameNode
@@ -6418,6 +6488,15 @@ proc parseStmt(p: var Parser): Node =
       p.peekAt(1).s == ":":
     let lt = p.next()
     discard p.next() # colon
+    block:
+      let nxt = p.peek()
+      # `let` is a lexical declaration only with a same-line binding
+      # (sloppy `L: let\nx` is a labeled identifier expression).
+      let letDecl = nxt.kind == tkLet and p.peekAt(1).ln == nxt.ln and
+        (p.peekAt(1).kind == tkIdent or
+         (p.peekAt(1).kind == tkPunct and p.peekAt(1).s in ["{", "["]))
+      if nxt.kind in {tkConst, tkClass} or letDecl:
+        raise err(nxt, "lexical declaration cannot be labeled")
     let isLoopish = p.peek().kind in {tkWhile, tkDo, tkFor}
     p.labels.add((name: lt.s, isLoop: isLoopish, ln: lt.ln, col: lt.col))
     let stmt = p.parseStmt()
