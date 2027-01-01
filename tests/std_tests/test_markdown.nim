@@ -11,7 +11,7 @@ proc mdProbe(call: string): string =
       return e.constructor.name + '|' + String(e.message).split('\n')[0]; } })()""")
 
 proc fixturesDir(): string =
-  currentSourcePath.parentDir / "fixtures"
+  currentSourcePath.parentDir / ".." / "fixtures"
 
 test "markdown toHtml heading with anchors":
   check runCode("require('std/markdown').toHtml('# hi')") ==

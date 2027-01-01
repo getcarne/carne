@@ -7,7 +7,7 @@ import carne/pkg/stdstore
 let stdHome = getTempDir() / "carne_std_bson"
 removeDir(stdHome)
 createDir(stdJsStore(stdHome))
-copyFile(currentSourcePath.parentDir() / ".." / "src" / "carne" /
+copyFile(currentSourcePath.parentDir() / ".." / ".." / "src" / "carne" /
   "std" / "js" / "bson.js", stdJsStore(stdHome) / "bson.js")
 setStdHome(stdHome)
 

@@ -9,7 +9,7 @@ import carne/pkg/stdstore
 let stdHome = getTempDir() / "carne_std_test"
 removeDir(stdHome)
 createDir(stdJsStore(stdHome))
-copyFile(currentSourcePath.parentDir() / ".." / "src" / "carne" /
+copyFile(currentSourcePath.parentDir() / ".." / ".." / "src" / "carne" /
   "std" / "js" / "test.js", stdJsStore(stdHome) / "test.js")
 setStdHome(stdHome)
 
@@ -190,6 +190,6 @@ test "resolveTestArg is file-only":
   removeDir(base)
 
 test "examples/test.js runs green":
-  let demo = currentSourcePath.parentDir() / ".." / "examples" / "test.js"
+  let demo = currentSourcePath.parentDir() / ".." / ".." / "examples" / "test.js"
   let res = runFileEx(demo)
   check res.code == 0

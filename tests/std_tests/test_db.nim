@@ -11,7 +11,7 @@ import carne/pkg/stdstore
 let stdHome = getTempDir() / "carne_std_db"
 removeDir(stdHome)
 createDir(stdJsStore(stdHome))
-copyFile(currentSourcePath.parentDir() / ".." / "src" / "carne" /
+copyFile(currentSourcePath.parentDir() / ".." / ".." / "src" / "carne" /
   "std" / "js" / "db.js", stdJsStore(stdHome) / "db.js")
 setStdHome(stdHome)
 

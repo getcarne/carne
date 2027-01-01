@@ -60,7 +60,7 @@ test "isKnownJs honors the local manifest":
   check not isKnownJs("nope", home)
 
 test "committed manifest matches committed js files":
-  let jsDir = currentSourcePath.parentDir() / ".." / "src" / "carne" /
+  let jsDir = currentSourcePath.parentDir() / ".." / ".." / "src" / "carne" /
     "std" / "js"
   let m = parseStdManifest(readFile(jsDir / "manifest.json"))
   check m.files.len == stdKnownJs.len
