@@ -158,17 +158,17 @@ test "vancode js adapter: tryRun embed API":
   check missing.error.len > 0
 
 test "vancode js adapter: getAst embed API":
-  let ast = getAst("let x = 1;")
+  let ast = getAst(parseJs("let x = 1;"))
   check ast.nodes.len == 1
   check ast.sourcePath == "script.js"
-  let cls = getAst("class C { m() { return 1; } }", sourceURL = "c.js")
+  let cls = getAst(parseJavaScript("class C { m() { return 1; } }", sourceURL = "c.js"))
   check cls.nodes[0].kind == nkClassDef
   check cls.sourcePath == "c.js"
-  let json = getAstJson("let x = 1;")
+  let json = getAstJson(parseJs("let x = 1;"))
   check json.contains("\"ident\":\"x\"")
   check json.contains("\"intVal\":1")
   expect CarneError:
-    discard getAst("x = ;")
+    discard parseJs("x = ;")
 
 test "vancode js adapter: modulo preserves negative zero":
   check runJsVanCode("1 / (-4 % 2);").output == "-Infinity"

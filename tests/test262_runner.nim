@@ -255,7 +255,7 @@ proc runOne*(root, relPath: string, mode: string,
     var pMsg = ""
     var pFailed = false
     try:
-      discard parseJsToVanCode(code, relPath)
+      discard parseJavaScript(code, relPath)
     except JsParseError as e:
       pFailed = true
       pMsg = e.msg

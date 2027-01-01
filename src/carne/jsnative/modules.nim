@@ -425,7 +425,7 @@ proc ensurePromiseFactory(loader: NativeLoader): bool =
       promiseParamsFor(name), ttyAny, impl)
   var program: Ast
   try:
-    program = parseJsToVanCode(jsPromises.promiseFactorySource,
+    program = parseJavaScript(jsPromises.promiseFactorySource,
       "<promise-factory>")
   except JsParseError:
     return false
@@ -710,7 +710,7 @@ proc ensureSystemModule(loader: NativeLoader): bool =
     return false
   var program: Ast
   try:
-    program = parseJsToVanCode(source, "<carne-system>")
+    program = parseJavaScript(source, "<carne-system>")
   except JsParseError:
     return false
   var loaded: SessionModule
@@ -831,7 +831,7 @@ proc requireFile(loader: NativeLoader, spec, path, cacheKey: string,
   loader.process.sources[path] = code
   var program: Ast
   try:
-    program = parseJsToVanCode(code, path)
+    program = parseJavaScript(code, path)
   except JsParseError as e:
     return loader.throwJs(outValue, "require: failed to load \"" & spec &
       "\": " & path & ":" & $e.ln & ":" & $e.col & ": " & e.msg)
@@ -936,7 +936,7 @@ proc requireNativeStd(loader: NativeLoader, spec: string,
       spec & "\": " & e.msg)
   var program: Ast
   try:
-    program = parseJsToVanCode(source, "<" & spec & ">")
+    program = parseJavaScript(source, "<" & spec & ">")
   except JsParseError as e:
     return loader.throwJs(outValue, "require: failed to load \"" & spec &
       "\": " & e.msg)
@@ -1266,7 +1266,7 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
     raise newException(ValueError, "vancode: failed to create runtime session")
   let session = loader.session
   try:
-    let program = parseJsToVanCode(code, sourceURL, allowTLA = true)
+    let program = parseJavaScript(code, sourceURL, allowTLA = true)
     let entry = newModule(sourceURL.extractFilename, some(sourceURL))
     discard registerModule(script, entry)
     discard script.declareGlobal(entry, "module", ttyAny)

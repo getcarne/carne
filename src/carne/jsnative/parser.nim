@@ -7270,7 +7270,7 @@ proc wrapTopLevelAsync(p: var Parser, nodes: seq[Node]): seq[Node] =
     ast.newIdent(gname.ident, gname.ln, gname.col))
   @[coro, ast.newTree(nkReturn, call)]
 
-proc parseJsToVanCode*(code: string, sourcePath = "script.js",
+proc parseJavaScript*(code: string, sourcePath = "script.js",
     allowTLA: bool = false): Ast =
   ## Parse JS subset into a VanCode `Ast`. Raises `JsParseError`.
   ## With `allowTLA` (entry scripts only), top-level await parses and
