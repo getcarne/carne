@@ -7,15 +7,15 @@
     },
     "str": {
       "file": "str.js",
-      "sha256": "961c26fbf4657bd66803a55404b14ca6a52a685579cb7daf110acc38d6fb4f4e"
+      "sha256": "cf9d049c2a0ac6effe0ae4181e2cb3db0d7377af1befdb6123d58bde4978986c"
     },
     "test": {
       "file": "test.js",
-      "sha256": "01f9046e360634e39f3d87f3d8f30d85466b75704bf9c365fb20fff33e0b612b"
+      "sha256": "46c3fe5c8decf02e7a2f201c8ebf7753976204c46de00bc3569244bb8357bdf7"
     },
     "db": {
       "file": "db.js",
-      "sha256": "737265ed014d57e284e5838c3fd112132ad984bbd72418dce863fd5ce55fffda"
+      "sha256": "363bef2446c85e3469fb5058beb09669658a953513a5fcf536067089feaa6352"
     },
     "url": {
       "file": "url.js",
@@ -23,7 +23,7 @@
     },
     "bson": {
       "file": "bson.js",
-      "sha256": "5d41e6000979caf36e16bd1cfe68fabea9e37bc1b2b811e43cab1c3d4fbadbb5"
+      "sha256": "cabecb40831f7cf10424ce7d82fab39d3d0b55b31ab1aada6c65b4d489c1ab3a"
     }
   }
 }

@@ -618,7 +618,12 @@ function slugify(s) {
   var points = Array.from(s.toLowerCase());
   for (var i = 0; i < points.length; i++) {
     var c = points[i];
-    if (/^[\p{L}\p{N}]$/u.test(c)) {
+    var cp = c.charCodeAt(0);
+    if (cp >= 0xD800 && cp <= 0xDBFF && c.length > 1) {
+      cp = 0x10000 + ((cp - 0xD800) * 0x400) + (c.charCodeAt(1) - 0xDC00);
+    }
+    if ((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) ||
+        (cp >= 97 && cp <= 122) || cp > 127) {
       out += c;
       dash = false;
       started = true;

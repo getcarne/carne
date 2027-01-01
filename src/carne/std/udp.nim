@@ -1,30 +1,27 @@
-# Carne std/udp: async UDP sockets via powpow.
+# Native std/udp provider for the vancode JS engine.
 #
-#   const udp = require("std/udp");
-#   const s = udp.bind(9001, (msg, rinfo) => s.sendTo("pong:" + msg.data, rinfo));
-#   const c = udp.connect("127.0.0.1", 9001, (msg) => console.log(msg.data));
-#   c.send("hi");
-#
-# bind creates a server socket, connect a connected client socket. Both
-# borrow the run's shared powpow loop and hold it alive until close (Node
-# semantics). Messages arrive as {data} (UTF-8 strings in v1, same rule
-# as std/http bodies); bind callbacks receive (msg, rinfo) with
-# rinfo = {address, port}, connect callbacks just (msg). sendTo accepts
-# a rinfo object or (host, port); send targets the connected peer (bind
-# sockets must use sendTo). close() is final and idempotent. No TLS on
-# UDP in v1 (powpow has no DTLS path).
+# Async UDP sockets via powpow. Member bodies mirror
+# `src/carne/std/udp.nim` (the JSC version): bind creates a server
+# socket, connect a connected client socket, both borrowing the
+# run's powpow loop and holding it alive until close. Messages
+# arrive as {data} strings; bind callbacks receive (msg, rinfo),
+# connect callbacks just (msg) by arity convention. Socket handles
+# are JS objects built by the wrapper factory over internal host
+# procs keyed by socket id.
 
-import std/[tables, json, math]
+import std/[math, tables]
 
-import javascriptcore
-
-from powpow/loop import stop
+import powpow/loop
 from powpow/net/tcp import formatIp
 import powpow/net/common
 import powpow/net/udp
 
+import vancode/abi/value
+import vancode/abi/instr
+from vancode/frontend/symbols import paramDef, ttyAny, ttyFloat, ttyString
+import vancode/ffi/client
+
 import ../bridge
-import ../modules
 
 when not defined(windows):
   import std/posix
@@ -46,98 +43,53 @@ when not defined(windows):
 
 type
   UdpEntry = object
-    ctx: JSContextRef
-    rt: Runtime
+    process: ProcessState
     sock: UdpSocket
-    handle: JSObjectRef
-    onMessage: JSObjectRef
+    onMessage: Value
     connected: bool
     peerHost: string
     peerPort: int
     closing: bool
     closed: bool
 
-var udpSockets {.threadvar.}: Table[pointer, UdpEntry]
+var udpSockets {.threadvar.}: Table[int, UdpEntry]
+var nextUdpId {.threadvar.}: int
 
-proc decPending(rt: Runtime) =
-  dec rt.pending
-  if rt.pending <= 0 and not rt.exitRequested:
-    rt.pending = 0
-    rt.loop.stop()
+proc ensureLoop(p: ProcessState): Loop =
+  if p.loop == nil:
+    p.loop = newLoop()
+  p.loop
 
-proc unprotectHandlers(ctx: JSContextRef; fns: varargs[JSObjectRef]) =
-  for f in fns:
-    if f != nil:
-      JSValueUnprotect(ctx, f)
+proc isFunctionValue(v: Value): bool =
+  isCell(v) and kindOfCell(v) == cellFunction
 
-proc cleanupSock(key: pointer) =
-  ## Releases one pending slot and drops the entry with its protected JS
-  ## refs. Safe to call twice (closed flag) and safe with missing keys.
-  if not udpSockets.hasKey(key):
+proc cleanupSock(id: int) =
+  ## Releases one pending slot and drops the entry (idempotent).
+  if not udpSockets.hasKey(id):
     return
-  var e = udpSockets[key]
-  let c = e.ctx
-  let h = e.handle
+  var e = udpSockets[id]
+  let p = e.process
+  udpSockets.del(id)
   if not e.closed:
     e.closed = true
-    udpSockets[key] = e
-    decPending(e.rt)
-  udpSockets.del(key)
-  if h != nil:
-    JSValueUnprotect(c, h)
-  unprotectHandlers(c, e.onMessage)
+    decPendingWork(p)
+  try:
+    e.sock.close()
+  except CatchableError:
+    discard
 
-proc fireCb(c: JSContextRef; rt: Runtime; fn: JSObjectRef;
-    args: varargs[JSValueRef]) =
-  ## Calls one user callback; a JS throw becomes the run's uncaught error.
-  if fn == nil:
-    return
-  var ex: JSValueRef = nil
-  if args.len == 0:
-    discard JSObjectCallAsFunction(c, fn, nil, 0, nil, addr ex)
-  else:
-    var argv = newSeq[JSValueRef](args.len)
-    for i in 0 ..< args.len:
-      argv[i] = args[i]
-    discard JSObjectCallAsFunction(c, fn, nil, csize_t(args.len),
-      addr argv[0], addr ex)
-  if ex != nil:
-    if rt.uncaught.len == 0:
-      rt.uncaught = valueToString(c, ex)
-      rt.exitCode = 1
-
-proc findSockByHandle(handle: JSObjectRef): pointer =
-  for k, e in udpSockets.pairs:
-    if e.handle == handle:
-      return k
-  nil
-
-proc rinfoToJS(ctx: JSContextRef; address: string; port: int;
-    name: string; exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "address", toJS(ctx, address), name,
-      exception):
-    return nil
-  if not setPropChecked(ctx, obj, "port", toJS(ctx, port), name,
-      exception):
-    return nil
-  obj
-
-proc udpDispatched(key: pointer; sender: Sockaddr_storage;
+proc udpDispatched(p: ProcessState, id: int; sender: Sockaddr_storage;
     data: openArray[byte]) =
-  ## Shared receive path: looks the socket entry up by key, builds
-  ## {data} + {address, port} and fires onMessage(msg, rinfo).
-  if key == nil or not udpSockets.hasKey(key):
+  ## Shared receive path: builds {data} + {address, port} and fires
+  ## onMessage(msg, rinfo).
+  if not udpSockets.hasKey(id):
     return
-  let e = udpSockets[key]
-  if e.closing or e.onMessage == nil:
+  let e = udpSockets[id]
+  if e.closing or not isFunctionValue(e.onMessage):
     return
   var s = newString(data.len)
   if data.len > 0:
     copyMem(addr s[0], unsafeAddr data[0], data.len)
-  let msg = jsonToJS(e.ctx, %*{"data": s})
-  if msg == nil:
-    return
   var address = ""
   var port = 0
   try:
@@ -146,307 +98,212 @@ proc udpDispatched(key: pointer; sender: Sockaddr_storage;
       port = sockaddrPort(sender)
   except CatchableError:
     discard
-  let rinfo = rinfoToJS(e.ctx, address, port, "udp", nil)
-  if rinfo == nil:
+  var msgT = initOrderedTable[string, HostValue]()
+  msgT["data"] = hvString(s)
+  var rinfoT = initOrderedTable[string, HostValue]()
+  rinfoT["address"] = hvString(address)
+  rinfoT["port"] = hvInt(int64(port))
+  let rt = p.rt
+  if rt == nil:
     return
-  fireCb(e.ctx, e.rt, e.onMessage, msg, rinfo)
+  let msg = fromHostValue(rt, hvObject(msgT))
+  discard pushRoot(rt, msg)
+  let rinfo = fromHostValue(rt, hvObject(rinfoT))
+  discard pushRoot(rt, rinfo)
+  fireJsCallback(p, e.onMessage, [msg, rinfo])
+  discard popRoot(rt)
+  discard popRoot(rt)
 
-proc readRinfo(ctx: JSContextRef; v: JSValueRef; name: string;
-    address: var string; port: var int;
-    exception: ptr JSValueRef): bool =
-  ## Reads a {address, port} target. False + JS throw on failure.
-  var err = ""
-  let a = getField(ctx, v, "address", err)
-  if err != "":
-    throwError(ctx, name & ": target.address " & err, exception)
+proc sockInfo(id: int; address: string; port: int): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["id"] = hvInt(int64(id))
+  obj["address"] = hvString(address)
+  obj["port"] = hvInt(int64(port))
+  hvObject(obj)
+
+proc findEntry(id: int64; fname: string;
+    outEntry: var UdpEntry): bool =
+  ## Shared closed-socket gate for send/sendTo bodies.
+  if not udpSockets.hasKey(int(id)):
     return false
-  if a.kind != nvkString or a.s.len == 0:
-    throwError(ctx, name & ": target.address must be a non-empty string",
-      exception)
-    return false
-  let p = getField(ctx, v, "port", err)
-  if err != "":
-    throwError(ctx, name & ": target.port " & err, exception)
-    return false
-  var n = 0
-  case p.kind
-  of nvkInt: n = int(p.i)
-  of nvkFloat:
-    if p.f != trunc(p.f):
-      throwError(ctx, name & ": target.port must be an integer 1..65535",
-        exception)
-      return false
-    n = int(p.f)
-  else:
-    throwError(ctx, name & ": target.port must be an integer 1..65535",
-      exception)
-    return false
-  if n < 1 or n > 65535:
-    throwError(ctx, name & ": target.port must be 1..65535", exception)
-    return false
-  address = a.s
-  port = n
-  true
+  outEntry = udpSockets[int(id)]
+  not (outEntry.closing or outEntry.closed or outEntry.sock == nil)
 
-registerFn(ctx, udpSendTo(text: string, target: JSValueRef,
-    portArg ?: int64)):
-  ## sock.sendTo(text, rinfo) or sock.sendTo(text, host, port).
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "sendTo: called on an invalid socket", exception)
-    return nil
-  let key = findSockByHandle(thisObject)
-  if key == nil:
-    throwError(ctx, "sendTo: socket is closed", exception)
-    return nil
-  let e = udpSockets[key]
-  if e.closing or e.closed or e.sock == nil:
-    throwError(ctx, "sendTo: socket is closed", exception)
-    return nil
-  var address = ""
-  var port = 0
-  let n = int(argumentCount)
-  if n == 2:
-    if JSValueGetType(ctx, target) != kJSTypeObject or
-        JSValueIsArray(ctx, target):
-      throwError(ctx, "sendTo: target must be a {address, port} object",
-        exception)
-      return nil
-    if not readRinfo(ctx, target, "sendTo", address, port, exception):
-      return nil
-  else:
-    var herr = ""
-    let h = fromJS(ctx, target, herr)
-    if herr != "" or h.kind != nvkString or h.s.len == 0:
-      throwError(ctx, "sendTo: host must be a non-empty string",
-        exception)
-      return nil
-    if portArg < 1 or portArg > 65535:
-      throwError(ctx, "sendTo: port must be 1..65535", exception)
-      return nil
-    address = h.s
-    port = int(portArg)
-  try:
-    discard e.sock.sendTo(text, address, port)
-  except CatchableError as err:
-    throwError(ctx, "sendTo: " & err.msg, exception)
-    return nil
-  toJS(ctx, true)
-
-registerFn(ctx, udpSend(text: string)):
-  ## sock.send(text): connected sockets (connect) only.
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "send: called on an invalid socket", exception)
-    return nil
-  let key = findSockByHandle(thisObject)
-  if key == nil:
-    throwError(ctx, "send: socket is closed", exception)
-    return nil
-  let e = udpSockets[key]
-  if e.closing or e.closed or e.sock == nil:
-    throwError(ctx, "send: socket is closed", exception)
-    return nil
-  if not e.connected:
-    throwError(ctx, "send: socket is not connected, use sendTo",
-      exception)
-    return nil
-  try:
-    discard e.sock.send(text)
-  except CatchableError as err:
-    throwError(ctx, "send: " & err.msg, exception)
-    return nil
-  toJS(ctx, true)
-
-registerFn(ctx, udpClose()):
-  ## sock.close(): final, idempotent; the pending slot is released now.
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "close: called on an invalid socket", exception)
-    return nil
-  let key = findSockByHandle(thisObject)
-  if key == nil:
-    return toJS(ctx, true)
-  var e = udpSockets[key]
-  e.closing = true
-  udpSockets[key] = e
-  let s = e.sock
-  cleanupSock(key)
-  try:
-    s.close()
-  except CatchableError:
-    discard
-  toJS(ctx, true)
-
-proc makeSockHandle(ctx: JSContextRef; address: string; port: int;
-    connected: bool; exception: ptr JSValueRef): JSObjectRef =
-  ## Fresh `{sendTo, send, close, address, port}` handle; caller protects
-  ## it via the entry. address/port is the local bind for bind sockets
-  ## and the remote peer for connected sockets.
-  result = newObject(ctx)
-  var ex: JSValueRef = nil
-  setProp(ctx, result, "sendTo",
-    makeFunction(ctx, "sendTo", udpSendTo), addr ex)
-  if ex != nil:
-    throwError(ctx, "udp: could not create socket handle", exception)
-    return nil
-  setProp(ctx, result, "send",
-    makeFunction(ctx, "send", udpSend), addr ex)
-  if ex != nil:
-    throwError(ctx, "udp: could not create socket handle", exception)
-    return nil
-  setProp(ctx, result, "close",
-    makeFunction(ctx, "close", udpClose), addr ex)
-  if ex != nil:
-    throwError(ctx, "udp: could not create socket handle", exception)
-    return nil
-  setProp(ctx, result, "address", toJS(ctx, address), addr ex)
-  if ex != nil:
-    throwError(ctx, "udp: could not create socket handle", exception)
-    return nil
-  setProp(ctx, result, "port", toJS(ctx, port), addr ex)
-  if ex != nil:
-    throwError(ctx, "udp: could not create socket handle", exception)
-    return nil
-
-proc closeAllUdp*() =
-  ## Closes every live socket. Runs at runtime teardown with entries
-  ## removed first, so late powpow events no-op. Safe with none live.
-  var keys: seq[pointer] = @[]
-  for k in udpSockets.keys:
-    keys.add(k)
-  for k in keys:
-    if not udpSockets.hasKey(k):
-      continue
-    let e = udpSockets[k]
-    udpSockets.del(k)
-    if not e.closed:
-      decPending(e.rt)
-    if e.handle != nil:
-      JSValueUnprotect(e.ctx, e.handle)
-    unprotectHandlers(e.ctx, e.onMessage)
-    if e.sock != nil:
-      try:
-        e.sock.close()
-      except CatchableError:
-        discard
-
-# Teardown hook: runs at runtime teardown when this module is linked in
-# (binary, or tests that register std/udp). Safe with none live.
-onTeardown.add(closeAllUdp)
-
-registerFn(ctx, udpBindFn(port: int64, hostOrFn: JSValueRef, onMessageFn ?: JSObjectRef)):
-  ## udp.bind(port[, host], onMessage) -> socket (port 0 binds an ephemeral port)
-  if port < 0 or port > 65535:
-    throwError(ctx, "bind: port must be 0..65535", exception)
-    return nil
-  let portNum = int(port)
-  let n = int(argumentCount)
-  var host = "127.0.0.1"
-  var fn: JSObjectRef = nil
-  if n == 2:
-    if JSValueGetType(ctx, hostOrFn) != kJSTypeObject or
-        not JSObjectIsFunction(ctx, hostOrFn):
-      throwError(ctx,
-        "bind: onMessage must be a function", exception)
-      return nil
-    fn = hostOrFn
-  else:
-    var herr = ""
-    let h = fromJS(ctx, hostOrFn, herr)
-    if herr != "" or h.kind != nvkString:
-      throwTypeMismatch(ctx, "bind", "host",
-        (if herr != "": "unreadable" else: jsTypeName(h.kind)),
-        "string", docBlock, exception)
-      return nil
-    host = h.s
-    if onMessageFn == nil:
-      throwError(ctx, "bind: onMessage is required", exception)
-      return nil
-    if not JSObjectIsFunction(ctx, onMessageFn):
-      throwError(ctx, "bind: onMessage must be a function",
-        exception)
-      return nil
-    fn = onMessageFn
-  let rt = currentRt()
-  var skey: pointer = nil
-  proc onRecv(sender: Sockaddr_storage;
-      data: openArray[byte]) {.closure, gcsafe.} =
-    {.cast(gcsafe).}:
-      udpDispatched(skey, sender, data)
-  var sock: UdpSocket
-  try:
-    sock = bindUdp(rt.ensureLoop(), host, portNum, onRecv)
-  except CatchableError as e:
-    throwError(ctx, "bind: " & e.msg, exception)
-    return nil
-  skey = cast[pointer](sock)
-  var actual = portNum
-  when not defined(windows):
-    if actual == 0:
-      actual = localPort(sock.fd)
-  let handle = makeSockHandle(ctx, host, actual, false, exception)
-  if handle == nil:
-    try:
-      sock.close()
-    except CatchableError:
-      discard
-    return nil
-  JSValueProtect(ctx, handle)
-  JSValueProtect(ctx, fn)
-  let key = skey
-  udpSockets[key] = UdpEntry(ctx: ctx, rt: rt, sock: sock,
-    handle: handle, onMessage: fn, connected: false,
-    peerHost: "", peerPort: 0, closing: false, closed: false)
-  inc rt.pending
-  handle
-
-## Builds the std/udp namespace object.
-init proc(module: Module) =
+bridge.init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn connect(host: string, port: int64,
-        onMessageFn ?: JSObjectRef):
-      ## udp.connect(host, port[, onMessage]) -> socket
-      if port < 1 or port > 65535:
-        throwError(ctx, "connect: port must be 1..65535", exception)
-        return nil
-      let portNum = int(port)
-      var fn: JSObjectRef = nil
-      if onMessageFn != nil:
-        if not JSObjectIsFunction(ctx, onMessageFn):
-          throwError(ctx, "connect: onMessage must be a function",
-            exception)
-          return nil
+    module.registerFn udpBind(port: int64, hostOrFn: Value,
+        onMessageFn ?: Value):
+      ## udp.bind(port[, host], onMessage) -> socket info (internal)
+      if port < 0 or port > 65535:
+        return throwError(ctx, "bind: port must be 0..65535", exception)
+      var host = "127.0.0.1"
+      var fn = emptyValue()
+      if isFunctionValue(onMessageFn):
+        if not isStringValue(hostOrFn):
+          return throwError(ctx,
+            "type mismatch parameter: `host`. Got `" &
+            valueTypeName(ctx, hostOrFn) & "`, expected `string`",
+            exception, "TypeError")
+        host = asString(ctx, hostOrFn)
         fn = onMessageFn
-      let rt = currentRt()
-      var skey: pointer = nil
+      elif isFunctionValue(hostOrFn):
+        fn = hostOrFn
+      elif isStringValue(hostOrFn):
+        return throwError(ctx, "bind: onMessage is required", exception)
+      else:
+        return throwError(ctx, "bind: onMessage must be a function",
+          exception)
+      let p = module.ctx.process
+      let rt2 = ctx
+      inc nextUdpId
+      let id = nextUdpId
       proc onRecv(sender: Sockaddr_storage;
-          data: openArray[byte]) {.closure, gcsafe.} =
-        {.cast(gcsafe).}:
-          udpDispatched(skey, sender, data)
+          data: openArray[byte]) {.closure.} =
+        udpDispatched(p, id, sender, data)
       var sock: UdpSocket
       try:
-        sock = connectUdp(rt.ensureLoop(), host, portNum, onRecv)
+        sock = bindUdp(ensureLoop(p), host, int(port), onRecv)
       except CatchableError as e:
-        throwError(ctx, "connect: " & e.msg, exception)
-        return nil
-      skey = cast[pointer](sock)
-      let handle = makeSockHandle(ctx, host, portNum, true, exception)
-      if handle == nil:
-        try:
-          sock.close()
-        except CatchableError:
-          discard
-        return nil
-      JSValueProtect(ctx, handle)
-      if fn != nil:
-        JSValueProtect(ctx, fn)
-      let key = skey
-      udpSockets[key] = UdpEntry(ctx: ctx, rt: rt, sock: sock,
-        handle: handle, onMessage: fn, connected: true,
-        peerHost: host, peerPort: portNum, closing: false, closed: false)
-      inc rt.pending
-      handle
+        return throwError(ctx, "bind: " & e.msg, exception)
+      var actual = int(port)
+      when not defined(windows):
+        if actual == 0:
+          actual = localPort(sock.fd)
+      rootAsyncValue(p, rt2, fn)
+      udpSockets[id] = UdpEntry(process: p, sock: sock, onMessage: fn,
+        connected: false, peerHost: "", peerPort: 0, closing: false,
+        closed: false)
+      inc p.pendingWork
+      toJS(ctx, sockInfo(id, host, actual))
 
-  # `bind` cannot be a registerFn name (Nim `bind` statement), so the
-  # definition-only callback above is attached manually here.
-  setProp(module.ctx, module.ns, "bind",
-    makeFunction(module.ctx, "bind", udpBindFn), nil)
+    module.registerFn udpConnect(host: string, port: int64,
+        onMessageFn ?: Value):
+      ## udp.connect(host, port[, onMessage]) -> socket info (internal)
+      if port < 1 or port > 65535:
+        return throwError(ctx, "connect: port must be 1..65535", exception)
+      var fn = emptyValue()
+      if not (isEmpty(onMessageFn) or isUndefined(onMessageFn) or
+          isNull(onMessageFn)):
+        if not isFunctionValue(onMessageFn):
+          return throwError(ctx, "connect: onMessage must be a function",
+            exception)
+        fn = onMessageFn
+      let p = module.ctx.process
+      let rt2 = ctx
+      inc nextUdpId
+      let id = nextUdpId
+      proc onRecv(sender: Sockaddr_storage;
+          data: openArray[byte]) {.closure.} =
+        udpDispatched(p, id, sender, data)
+      var sock: UdpSocket
+      try:
+        sock = connectUdp(ensureLoop(p), host, int(port), onRecv)
+      except CatchableError as e:
+        return throwError(ctx, "connect: " & e.msg, exception)
+      if isFunctionValue(fn):
+        rootAsyncValue(p, rt2, fn)
+      udpSockets[id] = UdpEntry(process: p, sock: sock, onMessage: fn,
+        connected: true, peerHost: host, peerPort: int(port),
+        closing: false, closed: false)
+      inc p.pendingWork
+      toJS(ctx, sockInfo(id, host, int(port)))
+
+    module.registerFn udpSendTo(id: int64, text: string, target: Value,
+        portArg ?: float):
+      ## sock.sendTo(text, rinfo) or sock.sendTo(text, host, port)
+      var e: UdpEntry
+      if not findEntry(id, "sendTo", e):
+        return throwError(ctx, "sendTo: socket is closed", exception)
+      var address = ""
+      var port = 0
+      if isCell(target) and kindOfCell(target) == cellObject:
+        try:
+          let snap = toHostValue(ctx, target)
+          if snap.kind != hvObject or "address" notin snap.objVal or
+              snap.objVal["address"].kind != hvString or
+              snap.objVal["address"].strVal.len == 0:
+            return throwError(ctx,
+              "sendTo: target.address must be a non-empty string",
+              exception)
+          address = snap.objVal["address"].strVal
+          if "port" notin snap.objVal:
+            return throwError(ctx,
+              "sendTo: target.port must be 1..65535", exception)
+          let pv = snap.objVal["port"]
+          case pv.kind
+          of hvInt:
+            port = int(pv.intVal)
+          of hvFloat:
+            if pv.floatVal != trunc(pv.floatVal):
+              return throwError(ctx,
+                "sendTo: target.port must be an integer 1..65535",
+                exception)
+            port = int(pv.floatVal)
+          else:
+            return throwError(ctx,
+              "sendTo: target.port must be an integer 1..65535",
+              exception)
+          if port < 1 or port > 65535:
+            return throwError(ctx, "sendTo: target.port must be 1..65535",
+              exception)
+        except CatchableError as ex:
+          return throwError(ctx, "sendTo: " & ex.msg, exception)
+      else:
+        if not isStringValue(target) or asString(ctx, target).len == 0:
+          return throwError(ctx,
+            "sendTo: host must be a non-empty string", exception)
+        address = asString(ctx, target)
+        let pa = int(portArg)
+        if pa < 1 or pa > 65535:
+          return throwError(ctx, "sendTo: port must be 1..65535",
+            exception)
+        port = pa
+      try:
+        discard e.sock.sendTo(text, address, port)
+      except CatchableError as err:
+        return throwError(ctx, "sendTo: " & err.msg, exception)
+      toJS(ctx, true)
+
+    module.registerFn udpSend(id: int64, text: string):
+      ## sock.send(text): connected sockets (connect) only.
+      var e: UdpEntry
+      if not findEntry(id, "send", e):
+        return throwError(ctx, "send: socket is closed", exception)
+      if not e.connected:
+        return throwError(ctx, "send: socket is not connected, use sendTo",
+          exception)
+      try:
+        discard e.sock.send(text)
+      except CatchableError as err:
+        return throwError(ctx, "send: " & err.msg, exception)
+      toJS(ctx, true)
+
+    module.registerFn udpClose(id: int64):
+      ## sock.close(): final, idempotent.
+      if udpSockets.hasKey(int(id)):
+        var e = udpSockets[int(id)]
+        e.closing = true
+        udpSockets[int(id)] = e
+        cleanupSock(int(id))
+      toJS(ctx, true)
+
+  # Socket handles are JS objects (closures over the socket id) built
+  # here; the internal exports are deleted so the surface is exactly
+  # {bind, connect} with handle methods.
+  module.addWrapperLine("""
+function __udpHandle(info) {
+  const id = info.id;
+  return {
+    address: info.address, port: info.port,
+    sendTo: function(text, target, port) { return __native_udpSendTo(id, text, target, port); },
+    send: function(text) { return __native_udpSend(id, text); },
+    close: function() { return __native_udpClose(id); }
+  };
+}
+exports.bind = function(port, hostOrFn, onMessage) { return __udpHandle(__native_udpBind(port, hostOrFn, onMessage)); };
+exports.connect = function(host, port, onMessage) { return __udpHandle(__native_udpConnect(host, port, onMessage)); };
+""")
+  for internal in ["udpBind", "udpConnect", "udpSendTo", "udpSend",
+      "udpClose"]:
+    module.addWrapperLine("delete exports." & internal & ";\n")

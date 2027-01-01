@@ -1,62 +1,52 @@
-# Carne std/nanoid: URL-friendly id generation via openparser.
-#
-#   const {nanoid} = require("std/nanoid");
-#   nanoid()                -> "V1StGXR8_Z5jdHi6B-myT" (21 chars)
-#   nanoid(10)              -> 10 chars from the URL alphabet
-#   const id = require("std/nanoid");
-#   id.customAlphabet("abc123", 8) -> 8 chars from "abc123"
-#   id.nanoidNonSecure()    -> same shape, non-secure PRNG (DOM keys etc)
-#
-# Sync only, no event loop. Validation errors throw a JS Error.
+# Native std/nanoid provider for the vancode JS engine.
 
-import javascriptcore
+import std/math
 
 import pkg/openparser/nanoid
 
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import ../bridge
 
-## Builds the std/nanoid namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn nanoid(size: default(int, defaultSize)):
-      ## nanoid.nanoid([size]) -> URL-safe id string
-      if size <= 0 or size > 1024:
-        throwError(ctx, "nanoid: size must be 1..1024, got " & $size,
-          exception)
-        return nil
+    module.property urlAlphabet = urlAlphabet
+    module.property defaultSize = defaultSize
+
+    module.registerFn nanoid(size: default(float, 21.0)):
+      ## nanoid.nanoid([size]) -> string
+      let n = int(size)
+      if size != trunc(size) or n <= 0 or n > 1024:
+        return throwError(ctx, "nanoid: size must be 1..1024, got " &
+          $n, exception)
       try:
-        toJS(ctx, nanoid(size))
+        toJS(ctx, nanoid(n))
       except CatchableError as e:
-        throwError(ctx, "nanoid: " & e.msg, exception)
-        nil
+        return throwError(ctx, "nanoid: " & e.msg, exception)
 
     module.registerFn customAlphabet(alphabet: string,
-        size: default(int, defaultSize)):
-      ## nanoid.customAlphabet(alphabet[, size]) -> id string
-      if size <= 0 or size > 1024:
-        throwError(ctx,
-          "customAlphabet: size must be 1..1024, got " & $size, exception)
-        return nil
+        size: default(float, 21.0)):
+      ## nanoid.customAlphabet(alphabet, [size]) -> string
+      let n = int(size)
+      if size != trunc(size) or n <= 0 or n > 1024:
+        return throwError(ctx, "customAlphabet: size must be " &
+          "1..1024, got " & $n, exception)
       try:
-        toJS(ctx, customAlphabet(alphabet, size))
+        toJS(ctx, customAlphabet(alphabet, n))
       except CatchableError as e:
-        throwError(ctx, "customAlphabet: " & e.msg, exception)
-        nil
+        return throwError(ctx, "customAlphabet: " & e.msg, exception)
 
-    module.registerFn nanoidNonSecure(size: default(int, defaultSize)):
-      ## nanoid.nanoidNonSecure([size]) -> id string (non-secure PRNG)
-      if size <= 0 or size > 1024:
-        throwError(ctx,
-          "nanoidNonSecure: size must be 1..1024, got " & $size, exception)
-        return nil
+    module.registerFn nanoidNonSecure(size: default(float, 21.0)):
+      ## nanoid.nanoidNonSecure([size]) -> string
+      let n = int(size)
+      if size != trunc(size) or n <= 0 or n > 1024:
+        return throwError(ctx, "nanoidNonSecure: size must be " &
+          "1..1024, got " & $n, exception)
       try:
-        toJS(ctx, nanoidNonSecure(size))
+        toJS(ctx, nanoidNonSecure(n))
       except CatchableError as e:
-        throwError(ctx, "nanoidNonSecure: " & e.msg, exception)
-        nil
-
-  setProp(module.ctx, module.ns, "urlAlphabet",
-    toJS(module.ctx, urlAlphabet), nil)
-  setProp(module.ctx, module.ns, "defaultSize",
-    toJS(module.ctx, defaultSize), nil)
+        return throwError(ctx, "nanoidNonSecure: " & e.msg, exception)

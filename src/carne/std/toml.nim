@@ -1,186 +1,95 @@
-# Carne std/toml: TOML parsing and serialization via openparser.
-#
-#   const toml = require("std/toml");
-#   toml.parse(text)      -> object (document root must be a table)
-#   toml.stringify(obj)   -> string
-#
-# TOML datetimes surface as strings (the literal as written) and
-# stringify back as TOML strings: the datetime type does not roundtrip.
+# Native std/toml provider for the vancode JS engine.
 
-import std/[math, tables]
-
-import javascriptcore
+import std/tables
 
 import pkg/openparser/toml
 
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import ../bridge
 
-proc tomlNodeToJS(ctx: JSContextRef; n: TomlNode): JSValueRef =
-  ## TomlNode -> live JS value, no JsonNode middle layer.
+proc tomlToHost(n: TomlNode): HostValue =
   case n.kind
-  of tvkString, tvkDateTime:
-    # Datetimes surface as the literal as written (documented).
-    result = toJS(ctx, if n.kind == tvkString: n.strVal else: n.dateRaw)
+  of tvkString:
+    hvString(n.strVal)
+  of tvkDateTime:
+    hvString(n.dateRaw)
   of tvkInteger:
-    result = toJS(ctx, n.intVal)
+    hvInt(n.intVal)
   of tvkFloat:
-    result = toJS(ctx, n.floatVal)
+    hvFloat(n.floatVal)
   of tvkBoolean:
-    result = toJS(ctx, n.boolVal)
+    hvBool(n.boolVal)
   of tvkArray:
-    var ex: JSValueRef = nil
-    let arr = JSObjectMakeArray(ctx, 0, nil, addr ex)
-    if ex != nil or arr == nil:
-      return nil
-    JSValueProtect(ctx, arr)
-    try:
-      var idx = 0
-      for item in n.arrayVal:
-        let j = tomlNodeToJS(ctx, item)
-        if j == nil:
-          return nil
-        JSObjectSetPropertyAtIndex(ctx, arr, cuint(idx), j, addr ex)
-        if ex != nil:
-          return nil
-        inc idx
-      result = arr
-    finally:
-      JSValueUnprotect(ctx, arr)
+    var xs: seq[HostValue] = @[]
+    for item in n.arrayVal:
+      xs.add(tomlToHost(item))
+    hvArray(xs)
   of tvkTable:
-    let obj = newObject(ctx)
-    if obj == nil:
-      return nil
-    JSValueProtect(ctx, obj)
-    try:
-      var ex: JSValueRef = nil
-      for k, v in n.tableVal.pairs:
-        let j = tomlNodeToJS(ctx, v)
-        if j == nil:
-          return nil
-        setProp(ctx, obj, k, j, addr ex)
-        if ex != nil:
-          return nil
-      result = obj
-    finally:
-      JSValueUnprotect(ctx, obj)
+    var obj = initOrderedTable[string, HostValue]()
+    for k, v in n.tableVal.pairs:
+      obj[k] = tomlToHost(v)
+    hvObject(obj)
 
-proc tomlErr(msg: string): ref CatchableError =
-  newException(CatchableError, msg)
+proc skipped(v: HostValue): bool =
+  v.kind in {hvUndefined, hvOther}
 
-proc jsScalarToToml(ctx: JSContextRef; v: JSValueRef): TomlNode =
-  ## Numbers/strings/bools only. Raises like the old jsonToToml.
-  case JSValueGetType(ctx, v)
-  of kJSTypeString:
-    var ex: JSValueRef = nil
-    let s = JSValueToStringCopy(ctx, v, addr ex)
-    if s == nil:
-      raise tomlErr("is not convertible to string")
-    defer: JSStringRelease(s)
-    TomlNode(kind: tvkString, strVal: $s)
-  of kJSTypeBoolean:
-    TomlNode(kind: tvkBoolean, boolVal: JSValueToBoolean(ctx, v))
-  of kJSTypeNumber:
-    var ex: JSValueRef = nil
-    let f = JSValueToNumber(ctx, v, addr ex)
-    if ex != nil:
-      raise tomlErr("is not a number")
+proc hostToToml(v: HostValue, depth: int): TomlNode =
+  if depth > maxHostValueDepth:
+    raise newException(CatchableError, "is too deeply nested or circular")
+  case v.kind
+  of hvUndefined, hvBytes, hvOther:
+    raise newException(CatchableError, "value is not TOML-serializable")
+  of hvNull:
+    raise newException(CatchableError, "null has no TOML representation")
+  of hvBool:
+    TomlNode(kind: tvkBoolean, boolVal: v.boolVal)
+  of hvInt:
+    TomlNode(kind: tvkInteger, intVal: v.intVal)
+  of hvFloat:
+    let f = v.floatVal
     if f != f or f == Inf or f == -Inf:
-      raise tomlErr("null has no TOML representation")
-    elif f == trunc(f) and abs(f) < 9223372036854775808.0:
-      TomlNode(kind: tvkInteger, intVal: int64(f))
-    else:
-      TomlNode(kind: tvkFloat, floatVal: f)
-  else:
-    raise tomlErr("has an unsupported value")
+      raise newException(CatchableError,
+        "null has no TOML representation")
+    TomlNode(kind: tvkFloat, floatVal: f)
+  of hvString:
+    TomlNode(kind: tvkString, strVal: v.strVal)
+  of hvArray:
+    let node = TomlNode(kind: tvkArray, arrayVal: @[], tableArray: false)
+    for item in v.arrVal:
+      if skipped(item):
+        raise newException(CatchableError,
+          "null has no TOML representation")
+      node.arrayVal.add(hostToToml(item, depth + 1))
+    node
+  of hvObject:
+    let node = TomlNode(kind: tvkTable,
+      tableVal: newOrderedTable[string, TomlNode]())
+    for k, item in v.objVal.pairs:
+      if skipped(item):
+        continue
+      node.tableVal[k] = hostToToml(item, depth + 1)
+    node
 
-proc jsToTomlNode(ctx: JSContextRef; v: JSValueRef; depth: int): TomlNode =
-  ## Live JS value -> TomlNode in one walk, feeding dumpTOML directly.
-  ## Null raises (TOML has no null); JSON holes follow bridge rules.
-  if v == nil:
-    raise tomlErr("is null")
-  if depth > maxDumpDepth:
-    raise tomlErr("is too deeply nested or circular")
-  if JSValueGetType(ctx, v) == kJSTypeNull:
-    raise tomlErr("null has no TOML representation")
-  if jsSkipped(ctx, v):
-    raise tomlErr("value is not TOML-serializable")
-  case JSValueGetType(ctx, v)
-  of kJSTypeObject:
-    if JSValueIsArray(ctx, v):
-      var ex: JSValueRef = nil
-      let lenKey = newJSString("length")
-      defer: JSStringRelease(lenKey)
-      let lenV = JSObjectGetProperty(ctx, v, lenKey, addr ex)
-      if ex != nil or lenV == nil:
-        raise tomlErr("has an unreadable length")
-      var ex2: JSValueRef = nil
-      let n = int(JSValueToNumber(ctx, lenV, addr ex2))
-      if ex2 != nil or n < 0:
-        raise tomlErr("has an unreadable length")
-      result = TomlNode(kind: tvkArray, arrayVal: @[], tableArray: false)
-      for idx in 0 ..< n:
-        var eEx: JSValueRef = nil
-        let item = JSObjectGetPropertyAtIndex(ctx, v, cuint(idx), addr eEx)
-        if eEx != nil or item == nil:
-          raise tomlErr("has an unreadable index " & $idx)
-        if jsSkipped(ctx, item):
-          raise tomlErr("null has no TOML representation")
-        result.arrayVal.add(jsToTomlNode(ctx, item, depth + 1))
-    else:
-      let names = JSObjectCopyPropertyNames(ctx, v)
-      if names == nil:
-        raise tomlErr("has unreadable properties")
-      defer: JSPropertyNameArrayRelease(names)
-      result = TomlNode(kind: tvkTable,
-        tableVal: newOrderedTable[string, TomlNode]())
-      let count = int(JSPropertyNameArrayGetCount(names))
-      for idx in 0 ..< count:
-        let jsName =
-          JSPropertyNameArrayGetNameAtIndex(names, csize_t(idx))
-        let key = $jsName
-        var pEx: JSValueRef = nil
-        let prop = JSObjectGetProperty(ctx, v, jsName, addr pEx)
-        if pEx != nil or prop == nil:
-          raise tomlErr("has an unreadable property \"" & key & "\"")
-        if jsSkipped(ctx, prop):
-          continue
-        result.tableVal[key] = jsToTomlNode(ctx, prop, depth + 1)
-  of kJSTypeBigInt:
-    raise tomlErr("value is not TOML-serializable")
-  else:
-    result = jsScalarToToml(ctx, v)
-
-## Builds the std/toml namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn parse(data: JSValueRef):
-      ## toml.parse(data) -> object (document root must be a table)
-      ## (data: string or Uint8Array)
-      var text = ""
-      if not readBytesParam(ctx, data, "parse", "data", docBlock,
-          exception, text):
-        return nil
+    module.registerFn parse(data: string):
+      ## toml.parse(data) -> object
       try:
-        let j = tomlNodeToJS(ctx, parseTOML(text))
-        if j == nil:
-          throwError(ctx, "parse: could not convert result to JS",
-            exception)
-          return nil
-        j
+        toJS(ctx, tomlToHost(parseTOML(data)))
       except CatchableError as e:
-        throwError(ctx, "parse: " & e.msg, exception)
-        nil
+        return throwError(ctx, "parse: " & e.msg, exception)
 
-    module.registerFn stringify(value: JSValueRef):
-      ## toml.stringify(obj) -> string
+    module.registerFn stringify(value: HostValue):
+      ## toml.stringify(value) -> string
+      if value.kind != hvObject:
+        return throwError(ctx,
+          "stringify: TOML document root must be an object", exception)
       try:
-        let node = jsToTomlNode(ctx, value, 0)
-        if node == nil or node.kind != tvkTable:
-          throwError(ctx, "stringify: TOML document root must be an object",
-            exception)
-          return nil
-        toJS(ctx, dumpTOML(node))
+        toJS(ctx, dumpTOML(hostToToml(value, 0)))
       except CatchableError as e:
-        throwError(ctx, "stringify: " & e.msg, exception)
-        nil
+        return throwError(ctx, "stringify: " & e.msg, exception)

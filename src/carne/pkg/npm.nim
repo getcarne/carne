@@ -31,7 +31,7 @@
 import std/[base64, options, os, osproc, sequtils, sets, strutils, tables]
 import pkg/openparser/json
 import pkg/semver
-import pkg/datpkgr/[config, install, operations, store, types]
+import pkg/datpkgr/[config, install, types]
 import pkg/nimcypher/hash
 
 const npmRegistryUrl* = "https://registry.npmjs.org"

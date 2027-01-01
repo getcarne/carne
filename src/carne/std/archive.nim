@@ -1,81 +1,45 @@
-# Carne std/archive: archive creation/extraction and compression.
+# Native std/archive provider for the vancode JS engine.
 #
-#   const archive = require("std/archive");
-#   archive.compress("gz", data[, level])          -> Uint8Array
-#   archive.decompress("gz", data)                 -> Uint8Array
-#   archive.compressFile("gz", src, dst[, level])  -> undefined
-#   archive.decompressFile("gz", src, dst)         -> undefined
-#   archive.create("tar", entries[, {compression}]) -> Uint8Array
-#   archive.createFile("tar", entries, out[, {compression}]) -> undefined
-#   archive.archiveDir("tar", srcDir, dst[, {compression, root}]) -> undefined
-#   archive.extract(path, outDir)                  -> undefined
-#   archive.list(path)                             -> [name]
-#   archive.read(path)                             -> [{name, data}]
-#   archive.identify(path)                         -> {archive, compression}
-#
-# Formats: archives "tar", "zip", "rar"; compression "gz", "zz"
-# (zlib), "lz4", "bz2", "br" (brotli, store-encode). Names are
-# case-insensitive with an optional leading dot ("GZ", ".gz"); common
-# aliases ("gzip", "zlib", "bzip2", "brotli") work too. A "tar.gz"
-# style pair is an archive plus {compression: "gz"}, never one name.
-#
-# `data` is a string (UTF-8 bytes) or Uint8Array; results are always
-# Uint8Array so NUL bytes survive (plain strings truncate at the first
-# NUL on the way out, like os.readFile). Pair with
-# os.writeFileBytes/os.readFileBytes to persist blobs.
-#
-# `entries` for create/createFile mixes in-memory and on-disk files:
-# [{name, data}] (data string|Uint8Array), [{name, path}] (path read
-# from disk, name defaulting to its basename) and [{name}] or
-# [{name, dir: true}] for directories. A path pointing at a directory
-# is stored recursively. Entry names must be relative without "..".
-#
-# Everything is synchronous and blocks the loop like std/os.
-# Encrypted archives and the virtual filesystem stay in pkg/archive
-# (out of scope in v1).
-#
-# Backed by pkg/archive (pure Nim, no C bindings): own
-# DEFLATE/gzip/zip/tar codecs, rar 5.0/7.0 read + write, bzip2/lz4
-# and brotli decode.
+# Archive creation/extraction and compression, mirroring
+# `src/carne/std/archive.nim` (the JSC version) through the typed
+# array surface: `data` is a string (UTF-8 bytes) or Uint8Array;
+# results are always Uint8Array so NUL bytes survive. Backed by
+# pkg/archive (pure Nim codecs), like the JSC version.
 
 import std/[options, strutils]
-
-import javascriptcore
 
 import pkg/archive
 import pkg/archive/files
 
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
+import ../jsnative/hostapi
 import ../bridge
 
 const maxArchiveEntries = 100_000
-  ## Cap on create/createFile entries, mirroring the bridge snapshot
-  ## cap: fail fast instead of walking hostile arrays.
 
-proc archiveErr(ctx: JSContextRef; docBlock, name, detail: string;
-    exception: ptr JSValueRef) =
-  ## Domain-error throw with the JSDoc block first (CLI info).
-  var msg = ""
-  if docBlock.len > 0:
-    msg = docBlock & "\n"
-  throwError(ctx, msg & name & ": " & detail, exception)
+proc typeName(rt: Runtime, v: Value): string =
+  jsDisplayString(rt, jsTypeofValue(rt, v))
 
 proc normFmt(s: string): string =
   s.strip().toLowerAscii().strip(chars = {'.'})
 
 proc parseCompression(s: string): CompressionFormat =
-  ## Friendly name -> lib enum. Raises ValueError.
   case normFmt(s)
   of "gz", "gzip": cfGz
   of "zz", "zlib": cfZlib
   of "lz4": cfLz4
   of "bz2", "bzip2": cfBz2
   of "br", "brotli": cfBrotli
+  of "zst", "zstd": cfZstd
   else:
     raise newException(ValueError, "unknown compression format \"" & s &
-      "\" (want gz, zz, lz4, bz2 or br)")
+      "\" (want gz, zz, lz4, bz2, br or zst)")
 
 proc parseArchive(s: string): ArchiveFormat =
-  ## Friendly name -> lib enum. Raises ValueError.
   case normFmt(s)
   of "tar": afTar
   of "zip": afZip
@@ -91,6 +55,7 @@ proc compressionName(f: CompressionFormat): string =
   of cfLz4: "lz4"
   of cfBz2: "bz2"
   of cfBrotli: "br"
+  of cfZstd: "zst"
 
 proc archiveName(f: ArchiveFormat): string =
   case f
@@ -100,9 +65,6 @@ proc archiveName(f: ArchiveFormat): string =
   of af7z: "7z"
 
 proc checkEntryName(name: string): string =
-  ## Validates a normalized (no trailing slash) entry name. Raises
-  ## ValueError; extraction re-guards with safeDestPath on the way
-  ## out, so a malicious archive still cannot escape on extract.
   if name.len == 0 or name == ".":
     raise newException(ValueError, "entry name must not be empty")
   if name.startsWith("/"):
@@ -120,7 +82,6 @@ proc stripTrailingSlashes(s: string): string =
     result.setLen(result.len - 1)
 
 proc diskBase(p: string): string =
-  ## Basename over both separators (disk paths, either platform).
   var i = p.len - 1
   while i >= 0 and (p[i] == '/' or p[i] == '\\'):
     dec i
@@ -131,160 +92,95 @@ proc diskBase(p: string): string =
     dec j
   p[j + 1 .. i]
 
-proc propRaw(ctx: JSContextRef; obj: JSValueRef; key: string;
-    val: var JSValueRef): bool =
-  ## One live property read (binary-safe: no snapshot). False when the
-  ## getter throws or the ref is missing.
-  let k = newJSString(key)
-  defer: JSStringRelease(k)
-  var ex: JSValueRef = nil
-  val = JSObjectGetProperty(ctx, cast[JSObjectRef](obj), k, addr ex)
-  ex == nil and val != nil
+proc dataBytes(rt: Runtime, v: Value, fname, pname: string): string =
+  ## String/Uint8Array/ArrayBuffer (or plain number array) -> host
+  ## bytes. Raises ValueError with the JSC message shapes.
+  let (ok, s) = valueBytes(rt, v)
+  if not ok:
+    raise newException(ValueError, fname & ": " & pname &
+      " must be string or Uint8Array, got " & typeName(rt, v))
+  s
 
-proc readEntries(ctx: JSContextRef; arrVal: JSValueRef; fname,
-    docBlock: string; exception: ptr JSValueRef;
-    mems: var seq[tuple[name, data: string; isDir: bool]];
-    disks: var seq[tuple[disk, name: string]]): bool =
+proc readEntries(rt: Runtime, arrVal: Value, fname: string):
+    tuple[mems: seq[tuple[name, data: string; isDir: bool]],
+      disks: seq[tuple[disk, name: string]]] =
   ## Entries array -> memory blobs plus (disk path, archive name)
-  ## pairs. Data fields stay live until readBytesParam copies them:
-  ## snapshotting a Uint8Array would walk it per byte.
-  mems = @[]
-  disks = @[]
-  if arrVal == nil or JSValueGetType(ctx, arrVal) != kJSTypeObject or
-      not JSValueIsArray(ctx, arrVal):
-    throwTypeMismatch(ctx, fname, "entries", jsKindName(ctx, arrVal),
-      "array", docBlock, exception)
-    return false
-  let lk = newJSString("length")
-  defer: JSStringRelease(lk)
-  var lex: JSValueRef = nil
-  let lenVal = JSObjectGetProperty(ctx, cast[JSObjectRef](arrVal), lk,
-    addr lex)
-  if lex != nil or lenVal == nil:
-    throwError(ctx, fname & ": entries has an unreadable length",
-      exception)
-    return false
-  var nex: JSValueRef = nil
-  let n = int(JSValueToNumber(ctx, lenVal, addr nex))
-  if nex != nil or n < 0:
-    throwError(ctx, fname & ": entries has an unreadable length",
-      exception)
-    return false
+  ## pairs. Raises ValueError on any shape violation.
+  result.mems = @[]
+  result.disks = @[]
+  if not isArrayValue(arrVal):
+    raise newException(ValueError, fname &
+      ": entries must be an array, got " & typeName(rt, arrVal))
+  let n = arrayLength(arrVal)
   if n > maxArchiveEntries:
-    throwError(ctx, fname & ": too many entries (" & $n & ", cap " &
-      $maxArchiveEntries & ")", exception)
-    return false
+    raise newException(ValueError, fname & ": too many entries (" &
+      $n & ", cap " & $maxArchiveEntries & ")")
   for i in 0 ..< n:
-    var eex: JSValueRef = nil
-    let item = JSObjectGetPropertyAtIndex(ctx,
-      cast[JSObjectRef](arrVal), cuint(i), addr eex)
-    if eex != nil or item == nil:
-      throwError(ctx, fname & ": entries[" & $i & "] is unreadable",
-        exception)
-      return false
+    let item = arrayGet(arrVal, i)
     let what = "entries[" & $i & "]"
-    if JSValueGetType(ctx, item) != kJSTypeObject or
-        JSValueIsArray(ctx, item) or JSObjectIsFunction(ctx, item):
-      throwError(ctx, fname & ": " & what & " must be an object",
-        exception)
-      return false
-    var err = ""
-    let nName = getField(ctx, item, "name", err)
-    if err != "":
-      throwError(ctx, fname & ": " & what & ".name " & err, exception)
-      return false
+    if not isObjectValue(item):
+      raise newException(ValueError, fname & ": " & what &
+        " must be an object")
     var name = ""
     var hasName = false
-    case nName.kind
-    of nvkUndefined:
-      discard
-    of nvkString:
-      name = nName.s
+    let nName = getProp(rt, item, "name")
+    if not (isEmpty(nName) or isUndefined(nName)):
+      if not isStringValue(nName):
+        raise newException(ValueError, fname & ": " & what &
+          ".name must be a string, got " & typeName(rt, nName))
+      name = asString(rt, nName)
       hasName = true
-    else:
-      throwError(ctx, fname & ": " & what & ".name must be a string, got " &
-        jsTypeName(nName.kind), exception)
-      return false
-    let nPath = getField(ctx, item, "path", err)
-    if err != "":
-      throwError(ctx, fname & ": " & what & ".path " & err, exception)
-      return false
     var path = ""
     var hasPath = false
-    case nPath.kind
-    of nvkUndefined:
-      discard
-    of nvkString:
-      path = nPath.s
+    let nPath = getProp(rt, item, "path")
+    if not (isEmpty(nPath) or isUndefined(nPath)):
+      if not isStringValue(nPath):
+        raise newException(ValueError, fname & ": " & what &
+          ".path must be a string, got " & typeName(rt, nPath))
+      path = asString(rt, nPath)
       hasPath = true
-    else:
-      throwError(ctx, fname & ": " & what & ".path must be a string, got " &
-        jsTypeName(nPath.kind), exception)
-      return false
-    let nDir = getField(ctx, item, "dir", err)
-    if err != "":
-      throwError(ctx, fname & ": " & what & ".dir " & err, exception)
-      return false
     var isDir = false
-    case nDir.kind
-    of nvkUndefined:
-      discard
-    of nvkBool:
-      isDir = nDir.b
-    else:
-      throwError(ctx, fname & ": " & what & ".dir must be a boolean, got " &
-        jsTypeName(nDir.kind), exception)
-      return false
-    var dataProp: JSValueRef = nil
-    if not propRaw(ctx, item, "data", dataProp):
-      throwError(ctx, fname & ": " & what & ".data is unreadable",
-        exception)
-      return false
+    let nDir = getProp(rt, item, "dir")
+    if not (isEmpty(nDir) or isUndefined(nDir)):
+      if not isBool(nDir):
+        raise newException(ValueError, fname & ": " & what &
+          ".dir must be a boolean, got " & typeName(rt, nDir))
+      isDir = asBool(nDir)
     var data = ""
     var hasData = false
-    if dataProp != nil and
-        JSValueGetType(ctx, dataProp) != kJSTypeUndefined:
-      if not readBytesParam(ctx, dataProp, fname, what & ".data",
-          docBlock, exception, data):
-        return false
+    let dataProp = getProp(rt, item, "data")
+    if not (isEmpty(dataProp) or isUndefined(dataProp)):
+      data = dataBytes(rt, dataProp, fname, what & ".data")
       hasData = true
     if hasData and hasPath:
-      throwError(ctx, fname & ": " & what &
-        " takes data or path, not both", exception)
-      return false
+      raise newException(ValueError, fname & ": " & what &
+        " takes data or path, not both")
     if isDir and (hasData or hasPath):
-      throwError(ctx, fname & ": " & what &
-        " is a directory and takes no data or path", exception)
-      return false
+      raise newException(ValueError, fname & ": " & what &
+        " is a directory and takes no data or path")
     var entryName = name
     if not hasName:
       if not hasPath:
-        throwError(ctx, fname & ": " & what & " needs a name",
-          exception)
-        return false
+        raise newException(ValueError, fname & ": " & what &
+          " needs a name")
       entryName = diskBase(path)
       if entryName.len == 0:
-        throwError(ctx, fname & ": " & what &
-          ".path has no file name: \"" & path & "\"", exception)
-        return false
+        raise newException(ValueError, fname & ": " & what &
+          ".path has no file name: \"" & path & "\"")
     entryName = stripTrailingSlashes(entryName)
     try:
       entryName = checkEntryName(entryName)
     except ValueError as e:
-      throwError(ctx, fname & ": " & what & ": " & e.msg, exception)
-      return false
+      raise newException(ValueError, fname & ": " & what & ": " & e.msg)
     if isDir or (not hasData and not hasPath):
-      mems.add((entryName, "", true))
+      result.mems.add((entryName, "", true))
     elif hasData:
-      mems.add((entryName, data, false))
+      result.mems.add((entryName, data, false))
     else:
-      disks.add((path, entryName))
-  true
+      result.disks.add((path, entryName))
 
 proc buildFiles(mems: seq[tuple[name, data: string; isDir: bool]];
     disks: seq[tuple[disk, name: string]]): seq[FileInfo] =
-  ## Memory + disk entries -> lib FileInfo list (file contents are
-  ## shared, disk files mmap lazily; nothing is read here).
   var ctxA: ArchiveContext
   var fsEntries: seq[FsEntry] = @[]
   for m in mems:
@@ -300,281 +196,199 @@ proc buildFiles(mems: seq[tuple[name, data: string; isDir: bool]];
     for f in filesFromDisk(ctxA, FromDiskOptions(), [(d.disk, d.name)]):
       result.add(f)
 
-proc checkOptsBag(opts: NimValue; fname: string) =
-  ## create/archive opts must be an object when present (absent and
-  ## null both mean defaults).
-  if opts.kind notin {nvkUndefined, nvkNull, nvkObject}:
-    raise newException(ValueError,
-      fname & ": opts must be an object, got " & jsTypeName(opts.kind))
+proc optsPresent(rt: Runtime, opts: Value, fname: string): bool =
+  ## True when opts carries a value; raises when it is present but
+  ## not an object (absent/undefined/null mean defaults).
+  if isEmpty(opts) or isUndefined(opts) or isNull(opts):
+    return false
+  if not isObjectValue(opts):
+    raise newException(ValueError, fname & ": opts must be an object, got " &
+      typeName(rt, opts))
+  true
 
-proc optsCompression(opts: NimValue; fname: string): Option[CompressionFormat] =
-  let c = opts.getOpt("compression", NimValue(kind: nvkUndefined))
-  if c.kind in {nvkUndefined, nvkNull}:
+proc optsCompression(rt: Runtime, opts: Value,
+    fname: string): Option[CompressionFormat] =
+  if not optsPresent(rt, opts, fname):
     return none(CompressionFormat)
-  if c.kind != nvkString:
+  let c = getProp(rt, opts, "compression")
+  if isEmpty(c) or isUndefined(c) or isNull(c):
+    return none(CompressionFormat)
+  if not isStringValue(c):
     raise newException(ValueError,
       fname & ": opts.compression must be a string")
-  some(parseCompression(c.s))
+  some(parseCompression(asString(rt, c)))
 
-proc optsRoot(opts: NimValue; fname: string): string =
-  let r = opts.getOpt("root", NimValue(kind: nvkUndefined))
-  if r.kind in {nvkUndefined, nvkNull}:
+proc optsRoot(rt: Runtime, opts: Value, fname: string): string =
+  if not optsPresent(rt, opts, fname):
     return ""
-  if r.kind != nvkString:
+  let r = getProp(rt, opts, "root")
+  if isEmpty(r) or isUndefined(r) or isNull(r):
+    return ""
+  if not isStringValue(r):
     raise newException(ValueError,
       fname & ": opts.root must be a string")
-  r.s
+  asString(rt, r)
 
-proc doCompress(ctx: JSContextRef; format: string; dataVal: JSValueRef;
-    level: int64; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const fname = "compress"
-  var data = ""
-  if not readBytesParam(ctx, dataVal, fname, "data", docBlock, exception,
-      data):
-    return nil
-  try:
-    let cf = parseCompression(format)
-    toJSUint8Copy(ctx, compress(cf, data, int(level)), fname, exception)
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    nil
+proc makeArchiveBytes(rt: Runtime, format: string, entries: Value,
+    opts: Value, fname: string): string =
+  let (mems, disks) = readEntries(rt, entries, fname)
+  let af = parseArchive(format)
+  let cfOpt = optsCompression(rt, opts, fname)
+  let files = buildFiles(mems, disks)
+  var ctxA: ArchiveContext
+  let dst = newOutput()
+  if cfOpt.isSome:
+    CompressedArchive(archival: af,
+      compression: cfOpt.get).archiveTo(ctxA, dst, files)
+  else:
+    archiveFormat(af, ctxA, dst, files)
+  take(dst)
 
-proc doDecompress(ctx: JSContextRef; format: string; dataVal: JSValueRef;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const fname = "decompress"
-  var data = ""
-  if not readBytesParam(ctx, dataVal, fname, "data", docBlock, exception,
-      data):
-    return nil
-  try:
-    let cf = parseCompression(format)
-    toJSUint8Copy(ctx, decompress(cf, data), fname, exception)
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    nil
-
-proc doCompressFile(ctx: JSContextRef; format, src, dst: string;
-    level: int64; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const fname = "compressFile"
-  try:
-    let cf = parseCompression(format)
-    compressFile(cf, src, dst, int(level))
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    return nil
-  JSValueMakeUndefined(ctx)
-
-proc doDecompressFile(ctx: JSContextRef; format, src, dst: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const fname = "decompressFile"
-  try:
-    let cf = parseCompression(format)
-    decompressFile(cf, src, dst)
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    return nil
-  JSValueMakeUndefined(ctx)
-
-proc doCreate(ctx: JSContextRef; format: string; entriesVal: JSValueRef;
-    opts: NimValue; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const fname = "create"
-  var mems: seq[tuple[name, data: string; isDir: bool]] = @[]
-  var disks: seq[tuple[disk, name: string]] = @[]
-  if not readEntries(ctx, entriesVal, fname, docBlock, exception, mems,
-      disks):
-    return nil
-  try:
-    let af = parseArchive(format)
-    checkOptsBag(opts, fname)
-    let cfOpt = optsCompression(opts, fname)
-    let files = buildFiles(mems, disks)
-    var ctxA: ArchiveContext
-    let dst = newOutput()
-    if cfOpt.isSome:
-      CompressedArchive(archival: af,
-        compression: cfOpt.get).archiveTo(ctxA, dst, files)
-    else:
-      archiveFormat(af, ctxA, dst, files)
-    toJSUint8Copy(ctx, take(dst), fname, exception)
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    nil
-
-proc doCreateFile(ctx: JSContextRef; format: string;
-    entriesVal: JSValueRef; outPath: string; opts: NimValue;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const fname = "createFile"
-  var mems: seq[tuple[name, data: string; isDir: bool]] = @[]
-  var disks: seq[tuple[disk, name: string]] = @[]
-  if not readEntries(ctx, entriesVal, fname, docBlock, exception, mems,
-      disks):
-    return nil
-  try:
-    let af = parseArchive(format)
-    checkOptsBag(opts, fname)
-    let cfOpt = optsCompression(opts, fname)
-    let files = buildFiles(mems, disks)
-    var ctxA: ArchiveContext
-    let dst = newOutput()
-    if cfOpt.isSome:
-      CompressedArchive(archival: af,
-        compression: cfOpt.get).archiveTo(ctxA, dst, files)
-    else:
-      archiveFormat(af, ctxA, dst, files)
-    writeFile(outPath, take(dst))
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    return nil
-  JSValueMakeUndefined(ctx)
-
-proc doArchiveDir(ctx: JSContextRef; format, srcDir, dstPath: string;
-    opts: NimValue; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const fname = "archiveDir"
-  try:
-    let af = parseArchive(format)
-    checkOptsBag(opts, fname)
-    let cfOpt = optsCompression(opts, fname)
-    let root = optsRoot(opts, fname)
-    var ctxA: ArchiveContext
-    archiveDir(af, srcDir, dstPath, root, ctxA, cfOpt)
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    return nil
-  JSValueMakeUndefined(ctx)
-
-proc doExtract(ctx: JSContextRef; path, outDir: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const fname = "extract"
-  try:
-    extractFile(path, outDir)
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    return nil
-  JSValueMakeUndefined(ctx)
-
-proc doList(ctx: JSContextRef; path: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const fname = "list"
-  try:
-    var vals: seq[JSValueRef] = @[]
-    for name in listEntries(path):
-      vals.add(toJS(ctx, name))
-    let arr = makeJSArray(ctx, vals)
-    if arr == nil:
-      archiveErr(ctx, docBlock, fname, "could not convert result to JS",
-        exception)
-      return nil
-    arr
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    nil
-
-proc doRead(ctx: JSContextRef; path: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const fname = "read"
-  try:
-    var ctxA: ArchiveContext
-    var items: seq[JSValueRef] = @[]
-    for e in extractAll(path, ctxA):
-      let obj = newObject(ctx)
-      if not setPropChecked(ctx, obj, "name", toJS(ctx, e.name), fname,
-          exception):
-        return nil
-      let d = toJSUint8Copy(ctx, e.data, fname, exception)
-      if d == nil:
-        return nil
-      if not setPropChecked(ctx, obj, "data", d, fname, exception):
-        return nil
-      items.add(obj)
-    let arr = makeJSArray(ctx, items)
-    if arr == nil:
-      archiveErr(ctx, docBlock, fname, "could not convert result to JS",
-        exception)
-      return nil
-    arr
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    nil
-
-proc doIdentify(ctx: JSContextRef; path: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const fname = "identify"
-  try:
-    let res = identifyPath(path)
-    let obj = newObject(ctx)
-    if res.archival.isSome:
-      if not setPropChecked(ctx, obj, "archive",
-          toJS(ctx, archiveName(res.archival.get)), fname, exception):
-        return nil
-    else:
-      if not setPropChecked(ctx, obj, "archive", JSValueMakeNull(ctx),
-          fname, exception):
-        return nil
-    if res.compression.isSome:
-      if not setPropChecked(ctx, obj, "compression",
-          toJS(ctx, compressionName(res.compression.get)), fname,
-          exception):
-        return nil
-    else:
-      if not setPropChecked(ctx, obj, "compression",
-          JSValueMakeNull(ctx), fname, exception):
-        return nil
-    obj
-  except CatchableError as e:
-    archiveErr(ctx, docBlock, fname, e.msg, exception)
-    nil
-
-## Builds the std/archive namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn compress(format: string, data: JSValueRef, level: default(int, 0)):
+    module.registerFn compress(format: string, data: Value,
+        level: default(int, 0)):
       ## archive.compress(format, data[, level]) -> Uint8Array
-      return doCompress(ctx, format, data, level, docBlock, exception)
+      try:
+        let bytes = dataBytes(ctx, data, "compress", "data")
+        let cf = parseCompression(format)
+        bytesValue(ctx, compress(cf, bytes, level))
+      except CatchableError as e:
+        return throwError(ctx, "compress: " & e.msg, exception)
 
-    module.registerFn decompress(format: string, data: JSValueRef):
+    module.registerFn decompress(format: string, data: Value):
       ## archive.decompress(format, data) -> Uint8Array
-      return doDecompress(ctx, format, data, docBlock, exception)
+      try:
+        let bytes = dataBytes(ctx, data, "decompress", "data")
+        let cf = parseCompression(format)
+        bytesValue(ctx, decompress(cf, bytes))
+      except CatchableError as e:
+        return throwError(ctx, "decompress: " & e.msg, exception)
 
-    module.registerFn compressFile(format: string, src: string, dst: string, level: default(int, 0)):
+    module.registerFn compressFile(format: string, src: string,
+        dst: string, level: default(int, 0)):
       ## archive.compressFile(format, src, dst[, level]) -> undefined
-      return doCompressFile(ctx, format, src, dst, level, docBlock,
-        exception)
+      try:
+        let cf = parseCompression(format)
+        compressFile(cf, src, dst, level)
+      except CatchableError as e:
+        return throwError(ctx, "compressFile: " & e.msg, exception)
+      undefinedValue()
 
-    module.registerFn decompressFile(format: string, src: string, dst: string):
+    module.registerFn decompressFile(format: string, src: string,
+        dst: string):
       ## archive.decompressFile(format, src, dst) -> undefined
-      return doDecompressFile(ctx, format, src, dst, docBlock, exception)
+      try:
+        let cf = parseCompression(format)
+        decompressFile(cf, src, dst)
+      except CatchableError as e:
+        return throwError(ctx, "decompressFile: " & e.msg, exception)
+      undefinedValue()
 
-    module.registerFn create(format: string, entries: JSValueRef, opts ?: NimValue):
+    module.registerFn create(format: string, entries: Value,
+        opts ?: Value):
       ## archive.create(format, entries[, {compression}]) -> Uint8Array
-      return doCreate(ctx, format, entries, opts, docBlock, exception)
+      try:
+        bytesValue(ctx, makeArchiveBytes(ctx, format, entries, opts,
+          "create"))
+      except CatchableError as e:
+        return throwError(ctx, "create: " & e.msg, exception)
 
-    module.registerFn createFile(format: string, entries: JSValueRef, outPath: string, opts ?: NimValue):
-      ## archive.createFile(format, entries, out[, {compression}]) -> undefined
-      return doCreateFile(ctx, format, entries, outPath, opts, docBlock,
-        exception)
+    module.registerFn createFile(format: string, entries: Value,
+        outPath: string, opts ?: Value):
+      ## archive.createFile(format, entries, out[, {compression}])
+      ## -> undefined
+      try:
+        writeFile(outPath, makeArchiveBytes(ctx, format, entries, opts,
+          "createFile"))
+      except CatchableError as e:
+        return throwError(ctx, "createFile: " & e.msg, exception)
+      undefinedValue()
 
-    module.registerFn archiveDir(format: string, srcDir: string, dstPath: string, opts ?: NimValue):
-      ## archive.archiveDir(format, srcDir, dst[, {compression, root}]) -> undefined
-      return doArchiveDir(ctx, format, srcDir, dstPath, opts, docBlock,
-        exception)
+    module.registerFn archiveDir(format: string, srcDir: string,
+        dstPath: string, opts ?: Value):
+      ## archive.archiveDir(format, srcDir, dst[, {compression, root}])
+      ## -> undefined
+      try:
+        let af = parseArchive(format)
+        let cfOpt = optsCompression(ctx, opts, "archiveDir")
+        let root = optsRoot(ctx, opts, "archiveDir")
+        var ctxA: ArchiveContext
+        archiveDir(af, srcDir, dstPath, root, ctxA, cfOpt)
+      except CatchableError as e:
+        return throwError(ctx, "archiveDir: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn extract(path: string, outDir: string):
       ## archive.extract(path, outDir) -> undefined
-      return doExtract(ctx, path, outDir, docBlock, exception)
+      try:
+        extractFile(path, outDir)
+      except CatchableError as e:
+        return throwError(ctx, "extract: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn list(path: string):
       ## archive.list(path) -> [entry names]
-      return doList(ctx, path, docBlock, exception)
+      try:
+        let names = listEntries(path)
+        let arr = newArrayValue(ctx, names.len)
+        discard pushRoot(ctx, arr)
+        for name in names:
+          let sv = hostStringValue(ctx, name)
+          discard pushRoot(ctx, sv)
+          arrayPush(arr, sv)
+          discard popRoot(ctx)
+        discard popRoot(ctx)
+        arr
+      except CatchableError as e:
+        return throwError(ctx, "list: " & e.msg, exception)
 
     module.registerFn read(path: string):
       ## archive.read(path) -> [{name, data}]
-      return doRead(ctx, path, docBlock, exception)
+      try:
+        var ctxA: ArchiveContext
+        let arr = newArrayValue(ctx, 0)
+        discard pushRoot(ctx, arr)
+        for e in extractAll(path, ctxA):
+          let obj = newObjectValue(ctx)
+          discard pushRoot(ctx, obj)
+          let nv = hostStringValue(ctx, e.name)
+          discard pushRoot(ctx, nv)
+          setProp(ctx, obj, "name", nv)
+          discard popRoot(ctx)
+          let dv = bytesValue(ctx, e.data)
+          discard pushRoot(ctx, dv)
+          setProp(ctx, obj, "data", dv)
+          discard popRoot(ctx)
+          arrayPush(arr, obj)
+          discard popRoot(ctx)
+        discard popRoot(ctx)
+        arr
+      except CatchableError as e:
+        return throwError(ctx, "read: " & e.msg, exception)
 
     module.registerFn identify(path: string):
       ## archive.identify(path) -> {archive, compression}
-      return doIdentify(ctx, path, docBlock, exception)
+      try:
+        let res = identifyPath(path)
+        let obj = newObjectValue(ctx)
+        discard pushRoot(ctx, obj)
+        if res.archival.isSome:
+          let av = hostStringValue(ctx, archiveName(res.archival.get))
+          discard pushRoot(ctx, av)
+          setProp(ctx, obj, "archive", av)
+          discard popRoot(ctx)
+        else:
+          setProp(ctx, obj, "archive", nullValue())
+        if res.compression.isSome:
+          let cv = hostStringValue(ctx, compressionName(res.compression.get))
+          discard pushRoot(ctx, cv)
+          setProp(ctx, obj, "compression", cv)
+          discard popRoot(ctx)
+        else:
+          setProp(ctx, obj, "compression", nullValue())
+        discard popRoot(ctx)
+        obj
+      except CatchableError as e:
+        return throwError(ctx, "identify: " & e.msg, exception)

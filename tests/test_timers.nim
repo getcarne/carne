@@ -2,12 +2,10 @@ from std/os import `/`, fileExists, getTempDir, removeFile
 import unittest
 
 import carne
-import carne/modules
 from carne/std/os import install
 ## Both std/os (above) and carne/std/os bind the name `os`: never
 ## qualify with bare `os` in this file, use `install` unqualified.
 
-registerStd("std/os", install)
 
 proc tmpPath(name: string): string =
   getTempDir() / ("carne_test_" & name)

@@ -1,4 +1,5 @@
-# Carne native addon author API: build `.so`/`.dylib` addons in Nim.
+# Carne native addon author API: build `.so`/`.dylib` addons in Nim
+# for the pure-Nim vancode engine.
 #
 #   import carne/api/addon
 #
@@ -8,15 +9,18 @@
 #         ## add(a, b) -> number
 #         return toJS(ctx, a + b)
 #
-# Compile with `nim c --app:lib` (plus `--threads:on`). The macro
-# generates pluginkit-shaped lifecycle exports (`plugin_get_manifest`,
-# `plugin_init`, `plugin_deinit` — so any pluginkit host can load the
-# library too) plus the carne entry points (`carne_addon_carne_version`,
-# `carne_addon_init`). `registerFn` headers take the exact same
-# parameter types as std modules (see bridge.registerFn); arity and
-# type checks are generated, and the body starts with the bindings in
-# scope plus `ctx`. No Nim exception may escape a callback: report
-# failures through `throwError` like std modules do.
+# Compile with `nim c --app:lib` (plus `--threads:on`), or use
+# `carne build`. The macro generates pluginkit-shaped lifecycle
+# exports (`plugin_get_manifest`, `plugin_init`, `plugin_deinit` — so
+# any pluginkit host can load the library too) plus the carne entry
+# points (`carne_addon_carne_version`, `carne_addon_init`).
+# `registerFn` headers take the same parameter types as native std
+# modules (see bridge.registerFn); arity/type checks are generated,
+# member bodies start with `ctx` (the vancode `Runtime`) in scope, and
+# `throwError` reports failures as JS throws. Each member becomes a
+# host-function cell on the exports object the host passes to
+# `carne_addon_init`, so the library is never unloaded and its Nim
+# closures stay valid for the process lifetime.
 
 import std/macros
 
@@ -26,9 +30,21 @@ export pluginkit
 
 import ../bridge
 export bridge
-import javascriptcore
-export javascriptcore
+import vancode/abi/value
+export value
+import vancode/ffi/client
+export client
 import ../cli
+
+proc installHostFn*(rt: Runtime, exportsObj: Value, name: string,
+    hostFn: pointer) =
+  ## Attach one host-function cell to an addon exports object.
+  let fv = newHostFunctionValue(rt, nil, hostFn)
+  if isEmpty(fv):
+    return
+  discard pushRoot(rt, fv)
+  setProp(rt, exportsObj, name, fv)
+  discard popRoot(rt)
 
 proc addonVersionOk(v: string): bool =
   ## True when `v` is exact semver (ranges rejected, like package.json).
@@ -55,6 +71,33 @@ proc entryProc(name: string; formal, body: NimNode): NimNode =
   result.add(exportPragma())
   result.add(newEmptyNode())
   result.add(body)
+
+proc hostFnWrapper(fname: string): NimNode =
+  ## C-callable wrapper forwarding a host-function cell invocation
+  ## to the member's generated host adapter proc.
+  let formal = nnkFormalParams.newTree(newIdentNode("cint"),
+    nnkIdentDefs.newTree(newIdentNode("hostCtx"),
+      newIdentNode("pointer"), newEmptyNode()),
+    nnkIdentDefs.newTree(newIdentNode("rt"),
+      newIdentNode("Runtime"), newEmptyNode()),
+    nnkIdentDefs.newTree(newIdentNode("thisValue"),
+      newIdentNode("Value"), newEmptyNode()),
+    nnkIdentDefs.newTree(newIdentNode("args"),
+      nnkPtrTy.newTree(nnkBracketExpr.newTree(
+        newIdentNode("UncheckedArray"), newIdentNode("Value"))),
+      newEmptyNode()),
+    nnkIdentDefs.newTree(newIdentNode("argc"),
+      newIdentNode("int32"), newEmptyNode()),
+    nnkIdentDefs.newTree(newIdentNode("outValue"),
+      nnkPtrTy.newTree(newIdentNode("Value")), newEmptyNode()))
+  discard formal
+  result = entryProc(fname & "HostFn", formal,
+    newStmtList(nnkReturnStmt.newTree(
+      newCall(newIdentNode(fname & "Host"),
+        nnkCast.newTree(newIdentNode("pointer"), newIdentNode("rt")),
+        newIdentNode("args"), newIdentNode("argc"),
+        newIdentNode("outValue")))))
+  discard result
 
 macro newAddon*(name: untyped; version: untyped; body: untyped): untyped =
   ## Defines a native addon. `name` and `version` are string literals
@@ -85,7 +128,7 @@ macro newAddon*(name: untyped; version: untyped; body: untyped): untyped =
       if members != nil:
         error("newAddon takes a single `exportObject:` block", stmt)
       if stmt[1].kind != nnkStmtList:
-        error("exportObject takes a single block", stmt)
+        error("newAddon takes a single block", stmt)
       members = stmt[1]
     else:
       error("only `exportObject:` is allowed directly in newAddon", stmt)
@@ -95,7 +138,6 @@ macro newAddon*(name: untyped; version: untyped; body: untyped): untyped =
 
   let ctxId = newIdentNode("ctx")
   let exportsId = newIdentNode("exports")
-  let exSym = genSym(nskVar, "ex")
   let initBody = newStmtList()
   var fnCount = 0
   result = newStmtList()
@@ -106,13 +148,15 @@ macro newAddon*(name: untyped; version: untyped; body: untyped): untyped =
         member[0].kind == nnkIdent and member[0].strVal == "registerFn":
       let parsed = parseHeader(member[1], "registerFn")
       let fname = parsed.fname
-      result.add(buildCallbackFn(fname, "ctx", copy(member[2]),
+      result.add(buildImplProc(fname, copy(member[2]), parsed.params,
+        "", nil))
+      result.add(buildHostAdapter(fname, copy(member[2]),
         parsed.params))
-      initBody.add(newCall("setProp", ctxId, exportsId,
+      result.add(hostFnWrapper(fname))
+      initBody.add(newCall("installHostFn", copy(ctxId), copy(exportsId),
         newStrLitNode(fname),
-        newCall("makeFunction", ctxId, newStrLitNode(fname),
-          newIdentNode(fname)),
-        nnkCommand.newTree(newIdentNode("addr"), exSym)))
+        nnkCast.newTree(newIdentNode("pointer"),
+          newIdentNode(fname & "HostFn"))))
       inc fnCount
     elif member.kind in {nnkCommand, nnkCall} and member.len == 2 and
         member[0].kind == nnkIdent and member[0].strVal == "property":
@@ -121,19 +165,16 @@ macro newAddon*(name: untyped; version: untyped; body: untyped): untyped =
       let key = member[1][0]
       if key.kind notin {nnkIdent, nnkStrLit}:
         error("property name must be an identifier or string", member)
-      initBody.add(newCall("setProp", ctxId, exportsId,
+      initBody.add(newCall("setProp", copy(ctxId), copy(exportsId),
         newStrLitNode(key.strVal),
-        newCall("propToJS", ctxId, copy(member[1][1])),
-        nnkCommand.newTree(newIdentNode("addr"), exSym)))
+        newCall("toJS", copy(ctxId), copy(member[1][1]))))
     else:
       # Bare init-time statement: runs inside carne_addon_init.
       initBody.add(copy(member))
   if fnCount == 0:
     error("newAddon needs at least one `registerFn` member", body)
 
-  # Manifest shared by the pluginkit-shaped lifecycle exports. A
-  # gensym keeps it collision-free; both declaration and reader use
-  # the same node.
+  # Manifest shared by the pluginkit-shaped lifecycle exports.
   let manifSym = genSym(nskVar, "gAddonManifest")
   result.add(nnkVarSection.newTree(newIdentDefs(manifSym,
     newIdentNode("PluginManifest"),
@@ -194,20 +235,25 @@ macro newAddon*(name: untyped; version: untyped; body: untyped): untyped =
     newStmtList(nnkReturnStmt.newTree(
       newCall("cstring", newStrLitNode(versionStr))))))
 
-  # carne_addon_init: fills one fresh exports object per JS context.
+  # carne_addon_init(rtPtr, exportsBits): fills the host-provided
+  # exports object with host-function cells, one per registerFn.
+  let rtPtrId = newIdentNode("rtPtr")
+  let exportsBitsId = newIdentNode("exportsBits")
   let initStmts = newStmtList()
-  initStmts.add(nnkVarSection.newTree(
-    newIdentDefs(exSym, newIdentNode("JSValueRef"), newNilLit())))
+  initStmts.add(nnkIfStmt.newTree(nnkElifBranch.newTree(
+    newCall("isNil", copy(rtPtrId)),
+    newStmtList(nnkReturnStmt.newTree(newLit(1))))))
+  initStmts.add(newLetStmt(copy(ctxId),
+    nnkCast.newTree(newIdentNode("Runtime"), copy(rtPtrId))))
+  initStmts.add(newLetStmt(copy(exportsId),
+    newCall("fromBits", copy(exportsBitsId))))
   for s in initBody:
     initStmts.add(s)
-  initStmts.add(nnkIfStmt.newTree(nnkElifBranch.newTree(
-    nnkInfix.newTree(newIdentNode("!="), exSym, newNilLit()),
-    newStmtList(nnkReturnStmt.newTree(newLit(1))))))
   initStmts.add(nnkReturnStmt.newTree(newLit(0)))
   result.add(entryProc("carne_addon_init",
     nnkFormalParams.newTree(newIdentNode("cint"),
-      nnkIdentDefs.newTree(ctxId, newIdentNode("JSContextRef"),
+      nnkIdentDefs.newTree(copy(rtPtrId), newIdentNode("pointer"),
         newEmptyNode()),
-      nnkIdentDefs.newTree(exportsId, newIdentNode("JSObjectRef"),
+      nnkIdentDefs.newTree(copy(exportsBitsId), newIdentNode("uint64"),
         newEmptyNode())),
     initStmts))

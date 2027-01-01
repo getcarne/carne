@@ -1,75 +1,77 @@
-# Carne full stdlib registry: registers every std implementation.
-#
-# Imported by the `carne` binary only (see ../../carne.nim). Tests
-# import just the std modules they use and call registerStd for those,
-# so each test compiles a fraction of this graph.
+# Registry of native std providers available to the vancode JS engine.
 
-import ../modules
+import ../jsnative/hostapi
 
-import ./env
-import ./os
-import ./archive
-import ./yaml
-import ./toml
-import ./ical
-import ./plist
-import ./vcard
-import ./feed
-import ./csv
-import ./xml
-import ./html
-import ./markdown
-import ./sql
-import ./crypto
-import ./path
-import ./css
-import ./diff
-import ./gettext
-import ./mimetype
-import ./benchmark
-import ./qr
-import ./svg
-import ./http
-import ./ws
-import ./tcp
-import ./udp
-import ./uuid
-import ./nanoid
-import ./watcher
-import ./terminal
-import ./db
-import ./buffer
+import ./path as pathNative
+import ./mimetype as mimetypeNative
+import ./uuid as uuidNative
+import ./nanoid as nanoidNative
+import ./toml as tomlNative
+import ./yaml as yamlNative
+import ./csv as csvNative
+import ./plist as plistNative
+import ./xml as xmlNative
+import ./svg as svgNative
+import ./html as htmlNative
+import ./sql as sqlNative
+import ./os as osNative
+import ./env as envNative
+import ./crypto as cryptoNative
+import ./terminal as terminalNative
+import ./diff as diffNative
+import ./markdown as markdownNative
+import ./gettext as gettextNative
+import ./feed as feedNative
+import ./css as cssNative
+import ./qr as qrNative
+import ./vcard as vcardNative
+import ./ical as icalNative
+import ./benchmark as benchmarkNative
+import ./udp as udpNative
+import ./tcp as tcpNative
+import ./http as httpNative
+import ./watcher as watcherNative
+import ./ws as wsNative
+import ./db as dbNative
+import ./buffer as bufferNative
+import ./archive as archiveNative
 
-registerStd("std/env", env.install)
-registerStd("std/os", os.install)
-registerStd("std/archive", archive.install)
-registerStd("std/yaml", yaml.install)
-registerStd("std/toml", toml.install)
-registerStd("std/ical", ical.install)
-registerStd("std/plist", plist.install)
-registerStd("std/vcard", vcard.install)
-registerStd("std/feed", feed.install)
-registerStd("std/csv", csv.install)
-registerStd("std/xml", xml.install)
-registerStd("std/html", html.install)
-registerStd("std/markdown", markdown.install)
-registerStd("std/sql", sql.install)
-registerStd("std/crypto", crypto.install)
-registerStd("std/path", path.install)
-registerStd("std/css", css.install)
-registerStd("std/diff", diff.install)
-registerStd("std/gettext", gettext.install)
-registerStd("std/mimetype", mimetype.install)
-registerStd("std/benchmark", benchmark.install)
-registerStd("std/qr", qr.install)
-registerStd("std/svg", svg.install)
-registerStd("std/http", http.install)
-registerStd("std/ws", ws.install)
-registerStd("std/tcp", tcp.install)
-registerStd("std/udp", udp.install)
-registerStd("std/uuid", uuid.install)
-registerStd("std/nanoid", nanoid.install)
-registerStd("std/watcher", watcher.install)
-registerStd("std/terminal", terminal.install)
-registerStd("std/db/driver", db.installDriver)
-registerStd("std/buffer", buffer.install)
+var registered = false
+
+proc ensureNativeStdRegistered*() =
+  if registered:
+    return
+  registered = true
+  registerNativeStd("std/path", pathNative.install)
+  registerNativeStd("std/mimetype", mimetypeNative.install)
+  registerNativeStd("std/uuid", uuidNative.install)
+  registerNativeStd("std/nanoid", nanoidNative.install)
+  registerNativeStd("std/toml", tomlNative.install)
+  registerNativeStd("std/yaml", yamlNative.install)
+  registerNativeStd("std/csv", csvNative.install)
+  registerNativeStd("std/plist", plistNative.install)
+  registerNativeStd("std/xml", xmlNative.install)
+  registerNativeStd("std/svg", svgNative.install)
+  registerNativeStd("std/html", htmlNative.install)
+  registerNativeStd("std/sql", sqlNative.install)
+  registerNativeStd("std/env", envNative.install)
+  registerNativeStd("std/os", osNative.install)
+  registerNativeStd("std/crypto", cryptoNative.install)
+  registerNativeStd("std/terminal", terminalNative.install)
+  registerNativeStd("std/diff", diffNative.install)
+  registerNativeStd("std/markdown", markdownNative.install)
+  registerNativeStd("std/gettext", gettextNative.install)
+  registerNativeStd("std/feed", feedNative.install)
+  registerNativeStd("std/css", cssNative.install)
+  registerNativeStd("std/qr", qrNative.install)
+  registerNativeStd("std/vcard", vcardNative.install)
+  registerNativeStd("std/ical", icalNative.install)
+  registerNativeStd("std/benchmark", benchmarkNative.install)
+  registerNativeStd("std/udp", udpNative.install)
+  registerNativeStd("std/tcp", tcpNative.install)
+  registerNativeStd("std/http", httpNative.install)
+  registerNativeStd("std/watcher", watcherNative.install)
+  registerNativeStd("std/ws", wsNative.install)
+  registerNativeStd("std/db/driver", dbNative.install)
+  registerNativeStd("std/buffer", bufferNative.install)
+  registerNativeStd("std/archive", archiveNative.install)

@@ -1,101 +1,68 @@
-# Carne std/ical: iCalendar parsing and serialization via openparser.
+# Native std/ical provider for the vancode JS engine.
 #
-#   const ical = require("std/ical");
-#   ical.parse(text)      -> {events, todos, journals, timezones, others}
-#   ical.stringify(cal)   -> string (a VCALENDAR document)
-#
-# Shape: absent options stay absent, sequences are always present.
-# Dates serialize as {value: "20260101T100000Z", tzid?}, durations as
-# "P1DT2H" strings, persons as {uri, cn?, params?}. Unknown properties
-# ride along in extraProps and survive the roundtrip.
-#
-# stringify reads known keys only: unknown input keys are ignored, so
-# a stray reference cycle hiding behind an unknown key cannot hang it
-# (all followed paths are depth-capped).
+# iCalendar parsing and serialization via openparser. Conversion
+# helpers mirror `src/carne/std/ical.nim` (the JSC version) over
+# HostValue snapshots; absent options stay absent, sequences are
+# always present, unknown input keys are ignored on stringify.
 
-import std/[math, options]
-
-import javascriptcore
+import std/[math, options, tables]
 
 import pkg/openparser/ical
 
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import ../bridge
+
+const maxDumpDepth = 64
 
 proc icalErr(msg: string): ref CatchableError =
   newException(CatchableError, msg)
 
-# -- typed model -> live JS ------------------------------------------------
+proc optStr(obj: var OrderedTable[string, HostValue], key: string;
+    v: Option[string]) =
+  if v.isSome:
+    obj[key] = hvString(v.get())
 
-proc optSetDt(ctx: JSContextRef; obj: JSObjectRef; key: string;
-    v: Option[IcalDt]; fname: string;
-    exception: ptr JSValueRef): bool =
-  if v.isNone:
-    return true
-  let d = v.get()
-  let dobj = newObject(ctx)
-  if not setPropChecked(ctx, dobj, "value",
-      toJS(ctx, formatIcalDateTime(d.dt)), fname, exception):
-    return false
-  if not optSetStr(ctx, dobj, "tzid", d.tzid, fname, exception):
-    return false
-  setPropChecked(ctx, obj, key, dobj, fname, exception)
+# -- typed model -> HostValue --------------------------------------------
 
-proc dtToJS(ctx: JSContextRef; d: IcalDt; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "value",
-      toJS(ctx, formatIcalDateTime(d.dt)), fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "tzid", d.tzid, fname, exception):
-    return nil
-  obj
+proc dtToHost(d: IcalDt): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["value"] = hvString(formatIcalDateTime(d.dt))
+  optStr(obj, "tzid", d.tzid)
+  hvObject(obj)
 
-proc paramsToJS(ctx: JSContextRef; params: seq[IcalParam]; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  var vals: seq[JSValueRef] = @[]
+proc optSetDt(obj: var OrderedTable[string, HostValue], key: string;
+    v: Option[IcalDt]) =
+  if v.isSome:
+    obj[key] = dtToHost(v.get())
+
+proc paramsToHost(params: seq[IcalParam]): HostValue =
+  var vals: seq[HostValue] = @[]
   for p in params:
-    var vvals: seq[JSValueRef] = @[]
+    var vvals: seq[HostValue] = @[]
     for v in p.values:
-      vvals.add(toJS(ctx, v))
-    let values = makeJSArray(ctx, vvals)
-    if values == nil:
-      throwError(ctx, fname & ": could not convert result to JS",
-        exception)
-      return nil
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "name", toJS(ctx, p.name), fname,
-        exception):
-      return nil
-    if not setPropChecked(ctx, obj, "values", values, fname, exception):
-      return nil
-    vals.add(obj)
-  makeJSArray(ctx, vals)
+      vvals.add(hvString(v))
+    var obj = initOrderedTable[string, HostValue]()
+    obj["name"] = hvString(p.name)
+    obj["values"] = hvArray(vvals)
+    vals.add(hvObject(obj))
+  hvArray(vals)
 
-proc personToJS(ctx: JSContextRef; p: IcalPerson; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "uri", toJS(ctx, p.uri), fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "cn", p.cn, fname, exception):
-    return nil
+proc personToHost(p: IcalPerson): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["uri"] = hvString(p.uri)
+  optStr(obj, "cn", p.cn)
   if p.params.len > 0:
-    let prm = paramsToJS(ctx, p.params, fname, exception)
-    if prm == nil:
-      return nil
-    if not setPropChecked(ctx, obj, "params", prm, fname, exception):
-      return nil
-  obj
+    obj["params"] = paramsToHost(p.params)
+  hvObject(obj)
 
-proc optSetPerson(ctx: JSContextRef; obj: JSObjectRef; key: string;
-    v: Option[IcalPerson]; fname: string;
-    exception: ptr JSValueRef): bool =
-  if v.isNone:
-    return true
-  let p = personToJS(ctx, v.get(), fname, exception)
-  if p == nil:
-    return false
-  setPropChecked(ctx, obj, key, p, fname, exception)
+proc optSetPerson(obj: var OrderedTable[string, HostValue], key: string;
+    v: Option[IcalPerson]) =
+  if v.isSome:
+    obj[key] = personToHost(v.get())
 
 proc formatDur(d: IcalDuration): string =
   result = if d.negative: "-P" else: "P"
@@ -115,622 +82,319 @@ proc formatDur(d: IcalDuration): string =
   if result == "P" or result == "-P":
     result &= "T0S"
 
-proc triggerToJS(ctx: JSContextRef; t: IcalTrigger; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
+proc triggerToHost(t: IcalTrigger): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
   case t.kind
   of trkRelative:
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "kind", toJS(ctx, "relative"),
-        fname, exception):
-      return nil
-    if not setPropChecked(ctx, obj, "duration",
-        toJS(ctx, formatDur(t.dur)), fname, exception):
-      return nil
-    obj
+    obj["kind"] = hvString("relative")
+    obj["duration"] = hvString(formatDur(t.dur))
   of trkAbsolute:
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "kind", toJS(ctx, "absolute"),
-        fname, exception):
-      return nil
-    if not setPropChecked(ctx, obj, "dateTime",
-        toJS(ctx, formatIcalDateTime(t.dt)), fname, exception):
-      return nil
-    obj
+    obj["kind"] = hvString("absolute")
+    obj["dateTime"] = hvString(formatIcalDateTime(t.dt))
+  hvObject(obj)
 
-proc seqToJS[T](ctx: JSContextRef; items: seq[T]; fname: string;
-    exception: ptr JSValueRef;
-    conv: proc(ctx: JSContextRef; x: T; fname: string;
-      exception: ptr JSValueRef): JSValueRef): JSValueRef =
-  var vals: seq[JSValueRef] = @[]
+proc hostSeq[T](items: seq[T];
+    conv: proc(x: T): HostValue {.closure.}): HostValue =
+  var vals: seq[HostValue] = @[]
   for item in items:
-    let j = conv(ctx, item, fname, exception)
-    if j == nil:
-      return nil
-    vals.add(j)
-  let arr = makeJSArray(ctx, vals)
-  if arr == nil:
-    throwError(ctx, fname & ": could not convert result to JS",
-      exception)
-    return nil
-  arr
+    vals.add(conv(item))
+  HostValue(kind: hvArray, arrVal: vals)
 
-proc strsToJS(ctx: JSContextRef; strs: seq[string]): JSValueRef =
-  var vals: seq[JSValueRef] = @[]
+proc strsToHost(strs: seq[string]): HostValue =
+  var vals: seq[HostValue] = @[]
   for s in strs:
-    vals.add(toJS(ctx, s))
-  makeJSArray(ctx, vals)
+    vals.add(hvString(s))
+  hvArray(vals)
 
-proc alarmToJS(ctx: JSContextRef; a: IcalAlarm; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "action", toJS(ctx, a.action), fname,
-      exception):
-    return nil
+proc alarmToHost(a: IcalAlarm): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["action"] = hvString(a.action)
   if a.trigger.isSome:
-    let t = triggerToJS(ctx, a.trigger.get(), fname, exception)
-    if t == nil:
-      return nil
-    if not setPropChecked(ctx, obj, "trigger", t, fname, exception):
-      return nil
-  if not optSetStr(ctx, obj, "description", a.description, fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "summary", a.summary, fname, exception):
-    return nil
+    obj["trigger"] = triggerToHost(a.trigger.get())
+  optStr(obj, "description", a.description)
+  optStr(obj, "summary", a.summary)
   if a.repeatCount.isSome:
-    if not setPropChecked(ctx, obj, "repeat",
-        toJS(ctx, a.repeatCount.get()), fname, exception):
-      return nil
+    obj["repeat"] = hvInt(int64(a.repeatCount.get()))
   if a.duration.isSome:
-    if not setPropChecked(ctx, obj, "duration",
-        toJS(ctx, formatDur(a.duration.get())), fname, exception):
-      return nil
-  let attendees = seqToJS(ctx, a.attendees, fname, exception, personToJS)
-  if attendees == nil:
-    return nil
-  if not setPropChecked(ctx, obj, "attendees", attendees, fname,
-      exception):
-    return nil
-  obj
+    obj["duration"] = hvString(formatDur(a.duration.get()))
+  obj["attendees"] = hostSeq(a.attendees, personToHost)
+  hvObject(obj)
 
-proc propToJS(ctx: JSContextRef; p: IcalProp; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "name", toJS(ctx, p.name), fname,
-      exception):
-    return nil
-  let prm = paramsToJS(ctx, p.params, fname, exception)
-  if prm == nil:
-    return nil
-  if not setPropChecked(ctx, obj, "params", prm, fname, exception):
-    return nil
-  if not setPropChecked(ctx, obj, "value", toJS(ctx, p.value), fname,
-      exception):
-    return nil
-  obj
+proc propToHost(p: IcalProp): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["name"] = hvString(p.name)
+  obj["params"] = paramsToHost(p.params)
+  obj["value"] = hvString(p.value)
+  hvObject(obj)
 
-proc dtsToJS(ctx: JSContextRef; dts: seq[IcalDt]; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  seqToJS(ctx, dts, fname, exception,
-    proc(ctx: JSContextRef; d: IcalDt; fname: string;
-      exception: ptr JSValueRef): JSValueRef =
-      dtToJS(ctx, d, fname, exception))
+proc propsToHost(props: seq[IcalProp]): HostValue =
+  hostSeq(props, propToHost)
 
-proc alarmsToJS(ctx: JSContextRef; alarms: seq[IcalAlarm]; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  seqToJS(ctx, alarms, fname, exception, alarmToJS)
+proc optExtraProps(obj: var OrderedTable[string, HostValue];
+    props: seq[IcalProp]) =
+  if props.len > 0:
+    obj["extraProps"] = propsToHost(props)
 
-proc propsToJS(ctx: JSContextRef; props: seq[IcalProp]; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  seqToJS(ctx, props, fname, exception, propToJS)
-
-proc setSeqField(ctx: JSContextRef; obj: JSObjectRef; key: string;
-    arr: JSValueRef; fname: string;
-    exception: ptr JSValueRef): bool =
-  ## Always-present sequence field (documented shape).
-  if arr == nil:
-    throwError(ctx, fname & ": could not convert result to JS",
-      exception)
-    return false
-  setPropChecked(ctx, obj, key, arr, fname, exception)
-
-proc eventToJS(ctx: JSContextRef; e: IcalEvent; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "uid", toJS(ctx, e.uid), fname,
-      exception):
-    return nil
-  if not optSetDt(ctx, obj, "dtstamp", e.dtstamp, fname, exception):
-    return nil
-  if not optSetDt(ctx, obj, "dtstart", e.dtStart, fname, exception):
-    return nil
-  if not optSetDt(ctx, obj, "dtend", e.dtEnd, fname, exception):
-    return nil
+proc eventToHost(e: IcalEvent): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["uid"] = hvString(e.uid)
+  optSetDt(obj, "dtstamp", e.dtstamp)
+  optSetDt(obj, "dtstart", e.dtStart)
+  optSetDt(obj, "dtend", e.dtEnd)
   if e.duration.isSome:
-    if not setPropChecked(ctx, obj, "duration",
-        toJS(ctx, formatDur(e.duration.get())), fname, exception):
-      return nil
-  if not optSetStr(ctx, obj, "summary", e.summary, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "description", e.description, fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "location", e.location, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "status", e.status, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "transparency", e.transparency, fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "classification", e.classification,
-      fname, exception):
-    return nil
+    obj["duration"] = hvString(formatDur(e.duration.get()))
+  optStr(obj, "summary", e.summary)
+  optStr(obj, "description", e.description)
+  optStr(obj, "location", e.location)
+  optStr(obj, "status", e.status)
+  optStr(obj, "transparency", e.transparency)
+  optStr(obj, "classification", e.classification)
   if e.priority.isSome:
-    if not setPropChecked(ctx, obj, "priority",
-        toJS(ctx, e.priority.get()), fname, exception):
-      return nil
+    obj["priority"] = hvInt(int64(e.priority.get()))
   if e.sequenceNum.isSome:
-    if not setPropChecked(ctx, obj, "sequence",
-        toJS(ctx, e.sequenceNum.get()), fname, exception):
-      return nil
-  if not optSetDt(ctx, obj, "created", e.created, fname, exception):
-    return nil
-  if not optSetDt(ctx, obj, "lastModified", e.lastModified, fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "url", e.url, fname, exception):
-    return nil
-  if not optSetPerson(ctx, obj, "organizer", e.organizer, fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "attendees",
-      seqToJS(ctx, e.attendees, fname, exception, personToJS), fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "categories", strsToJS(ctx, e.categories),
-      fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "rrule", e.rrule, fname, exception):
-    return nil
-  if not setSeqField(ctx, obj, "exdates",
-      dtsToJS(ctx, e.exdates, fname, exception), fname, exception):
-    return nil
-  if not setSeqField(ctx, obj, "attachments",
-      strsToJS(ctx, e.attachments), fname, exception):
-    return nil
-  if not optSetDt(ctx, obj, "recurrenceId", e.recurrenceId, fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "alarms",
-      alarmsToJS(ctx, e.alarms, fname, exception), fname, exception):
-    return nil
-  if e.extraProps.len > 0:
-    if not setSeqField(ctx, obj, "extraProps",
-        propsToJS(ctx, e.extraProps, fname, exception), fname, exception):
-      return nil
-  obj
+    obj["sequence"] = hvInt(int64(e.sequenceNum.get()))
+  optSetDt(obj, "created", e.created)
+  optSetDt(obj, "lastModified", e.lastModified)
+  optStr(obj, "url", e.url)
+  optSetPerson(obj, "organizer", e.organizer)
+  obj["attendees"] = hostSeq(e.attendees, personToHost)
+  obj["categories"] = strsToHost(e.categories)
+  optStr(obj, "rrule", e.rrule)
+  obj["exdates"] = hostSeq(e.exdates, dtToHost)
+  obj["attachments"] = strsToHost(e.attachments)
+  optSetDt(obj, "recurrenceId", e.recurrenceId)
+  obj["alarms"] = hostSeq(e.alarms, alarmToHost)
+  optExtraProps(obj, e.extraProps)
+  hvObject(obj)
 
-proc todoToJS(ctx: JSContextRef; t: IcalTodo; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "uid", toJS(ctx, t.uid), fname,
-      exception):
-    return nil
-  if not optSetDt(ctx, obj, "dtstamp", t.dtstamp, fname, exception):
-    return nil
-  if not optSetDt(ctx, obj, "dtstart", t.dtStart, fname, exception):
-    return nil
-  if not optSetDt(ctx, obj, "due", t.due, fname, exception):
-    return nil
-  if not optSetDt(ctx, obj, "completed", t.completed, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "summary", t.summary, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "description", t.description, fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "location", t.location, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "status", t.status, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "classification", t.classification,
-      fname, exception):
-    return nil
+proc todoToHost(t: IcalTodo): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["uid"] = hvString(t.uid)
+  optSetDt(obj, "dtstamp", t.dtstamp)
+  optSetDt(obj, "dtstart", t.dtStart)
+  optSetDt(obj, "due", t.due)
+  optSetDt(obj, "completed", t.completed)
+  optStr(obj, "summary", t.summary)
+  optStr(obj, "description", t.description)
+  optStr(obj, "location", t.location)
+  optStr(obj, "status", t.status)
+  optStr(obj, "classification", t.classification)
   if t.priority.isSome:
-    if not setPropChecked(ctx, obj, "priority",
-        toJS(ctx, t.priority.get()), fname, exception):
-      return nil
+    obj["priority"] = hvInt(int64(t.priority.get()))
   if t.sequenceNum.isSome:
-    if not setPropChecked(ctx, obj, "sequence",
-        toJS(ctx, t.sequenceNum.get()), fname, exception):
-      return nil
-  if not optSetDt(ctx, obj, "created", t.created, fname, exception):
-    return nil
-  if not optSetDt(ctx, obj, "lastModified", t.lastModified, fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "url", t.url, fname, exception):
-    return nil
-  if not optSetPerson(ctx, obj, "organizer", t.organizer, fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "attendees",
-      seqToJS(ctx, t.attendees, fname, exception, personToJS), fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "categories", strsToJS(ctx, t.categories),
-      fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "rrule", t.rrule, fname, exception):
-    return nil
+    obj["sequence"] = hvInt(int64(t.sequenceNum.get()))
+  optSetDt(obj, "created", t.created)
+  optSetDt(obj, "lastModified", t.lastModified)
+  optStr(obj, "url", t.url)
+  optSetPerson(obj, "organizer", t.organizer)
+  obj["attendees"] = hostSeq(t.attendees, personToHost)
+  obj["categories"] = strsToHost(t.categories)
+  optStr(obj, "rrule", t.rrule)
   if t.percentComplete.isSome:
-    if not setPropChecked(ctx, obj, "percentComplete",
-        toJS(ctx, t.percentComplete.get()), fname, exception):
-      return nil
-  if not setSeqField(ctx, obj, "alarms",
-      alarmsToJS(ctx, t.alarms, fname, exception), fname, exception):
-    return nil
-  if t.extraProps.len > 0:
-    if not setSeqField(ctx, obj, "extraProps",
-        propsToJS(ctx, t.extraProps, fname, exception), fname, exception):
-      return nil
-  obj
+    obj["percentComplete"] = hvInt(int64(t.percentComplete.get()))
+  obj["alarms"] = hostSeq(t.alarms, alarmToHost)
+  optExtraProps(obj, t.extraProps)
+  hvObject(obj)
 
-proc journalToJS(ctx: JSContextRef; j: IcalJournal; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "uid", toJS(ctx, j.uid), fname,
-      exception):
-    return nil
-  if not optSetDt(ctx, obj, "dtstamp", j.dtstamp, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "summary", j.summary, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "description", j.description, fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "status", j.status, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "classification", j.classification,
-      fname, exception):
-    return nil
-  if not optSetPerson(ctx, obj, "organizer", j.organizer, fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "categories", strsToJS(ctx, j.categories),
-      fname, exception):
-    return nil
-  if not setSeqField(ctx, obj, "attendees",
-      seqToJS(ctx, j.attendees, fname, exception, personToJS), fname,
-      exception):
-    return nil
-  if j.extraProps.len > 0:
-    if not setSeqField(ctx, obj, "extraProps",
-        propsToJS(ctx, j.extraProps, fname, exception), fname, exception):
-      return nil
-  obj
+proc journalToHost(j: IcalJournal): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["uid"] = hvString(j.uid)
+  optSetDt(obj, "dtstamp", j.dtstamp)
+  optStr(obj, "summary", j.summary)
+  optStr(obj, "description", j.description)
+  optStr(obj, "status", j.status)
+  optStr(obj, "classification", j.classification)
+  optSetPerson(obj, "organizer", j.organizer)
+  obj["categories"] = strsToHost(j.categories)
+  obj["attendees"] = hostSeq(j.attendees, personToHost)
+  optExtraProps(obj, j.extraProps)
+  hvObject(obj)
 
-proc tzObsToJS(ctx: JSContextRef; o: IcalTzObservance; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
+proc tzObsToHost(o: IcalTzObservance): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
   if o.dtstart.isSome:
-    if not setPropChecked(ctx, obj, "dtstart",
-        toJS(ctx, formatIcalDateTime(o.dtstart.get())), fname, exception):
-      return nil
-  if not optSetStr(ctx, obj, "offsetFrom", o.offsetFrom, fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "offsetTo", o.offsetTo, fname, exception):
-    return nil
-  if not setSeqField(ctx, obj, "names", strsToJS(ctx, o.names), fname,
-      exception):
-    return nil
-  if not optSetStr(ctx, obj, "rrule", o.rrule, fname, exception):
-    return nil
-  if o.extraProps.len > 0:
-    if not setSeqField(ctx, obj, "extraProps",
-        propsToJS(ctx, o.extraProps, fname, exception), fname, exception):
-      return nil
-  obj
+    obj["dtstart"] = hvString(formatIcalDateTime(o.dtstart.get()))
+  optStr(obj, "offsetFrom", o.offsetFrom)
+  optStr(obj, "offsetTo", o.offsetTo)
+  obj["names"] = strsToHost(o.names)
+  optStr(obj, "rrule", o.rrule)
+  optExtraProps(obj, o.extraProps)
+  hvObject(obj)
 
-proc tzToJS(ctx: JSContextRef; t: IcalTimezone; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "tzid", toJS(ctx, t.tzid), fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "standard",
-      seqToJS(ctx, t.standard, fname, exception, tzObsToJS), fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "daylight",
-      seqToJS(ctx, t.daylight, fname, exception, tzObsToJS), fname,
-      exception):
-    return nil
-  if t.extraProps.len > 0:
-    if not setSeqField(ctx, obj, "extraProps",
-        propsToJS(ctx, t.extraProps, fname, exception), fname, exception):
-      return nil
-  obj
+proc tzToHost(t: IcalTimezone): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["tzid"] = hvString(t.tzid)
+  obj["standard"] = hostSeq(t.standard, tzObsToHost)
+  obj["daylight"] = hostSeq(t.daylight, tzObsToHost)
+  optExtraProps(obj, t.extraProps)
+  hvObject(obj)
 
-proc genericToJS(ctx: JSContextRef; g: IcalGenericSub; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "name", toJS(ctx, g.name), fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "props",
-      propsToJS(ctx, g.props, fname, exception), fname, exception):
-    return nil
-  if not setSeqField(ctx, obj, "children",
-      seqToJS(ctx, g.children, fname, exception, genericToJS), fname,
-      exception):
-    return nil
-  obj
+proc genericToHost(g: IcalGenericSub): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["name"] = hvString(g.name)
+  obj["props"] = propsToHost(g.props)
+  obj["children"] = hostSeq(g.children, genericToHost)
+  hvObject(obj)
 
-proc otherToJS(ctx: JSContextRef; o: IcalOther; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not setPropChecked(ctx, obj, "name", toJS(ctx, o.name), fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "props",
-      propsToJS(ctx, o.props, fname, exception), fname, exception):
-    return nil
-  if not setSeqField(ctx, obj, "children",
-      seqToJS(ctx, o.children, fname, exception, genericToJS), fname,
-      exception):
-    return nil
-  obj
+proc otherToHost(o: IcalOther): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  obj["name"] = hvString(o.name)
+  obj["props"] = propsToHost(o.props)
+  obj["children"] = hostSeq(o.children, genericToHost)
+  hvObject(obj)
 
-proc calToJS(ctx: JSContextRef; cal: IcalCalendar; fname: string;
-    exception: ptr JSValueRef): JSValueRef =
-  let obj = newObject(ctx)
-  if not optSetStr(ctx, obj, "prodid", cal.prodId, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "version", cal.version, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "calscale", cal.calscale, fname, exception):
-    return nil
-  if not optSetStr(ctx, obj, "method", cal.`method`, fname, exception):
-    return nil
-  if cal.extraProps.len > 0:
-    if not setSeqField(ctx, obj, "extraProps",
-        propsToJS(ctx, cal.extraProps, fname, exception), fname,
-        exception):
-      return nil
-  var events, todos, journals, timezones, others: seq[JSValueRef] = @[]
+proc calToHost(cal: IcalCalendar): HostValue =
+  var obj = initOrderedTable[string, HostValue]()
+  optStr(obj, "prodid", cal.prodId)
+  optStr(obj, "version", cal.version)
+  optStr(obj, "calscale", cal.calscale)
+  optStr(obj, "method", cal.`method`)
+  optExtraProps(obj, cal.extraProps)
+  var events: seq[HostValue] = @[]
+  var todos: seq[HostValue] = @[]
+  var journals: seq[HostValue] = @[]
+  var timezones: seq[HostValue] = @[]
+  var others: seq[HostValue] = @[]
   for c in cal.components:
     case c.kind
     of cckEvent:
-      let j = eventToJS(ctx, c.event, fname, exception)
-      if j == nil:
-        return nil
-      events.add(j)
+      events.add(eventToHost(c.event))
     of cckTodo:
-      let j = todoToJS(ctx, c.todo, fname, exception)
-      if j == nil:
-        return nil
-      todos.add(j)
+      todos.add(todoToHost(c.todo))
     of cckJournal:
-      let j = journalToJS(ctx, c.journal, fname, exception)
-      if j == nil:
-        return nil
-      journals.add(j)
+      journals.add(journalToHost(c.journal))
     of cckTimezone:
-      let j = tzToJS(ctx, c.timezone, fname, exception)
-      if j == nil:
-        return nil
-      timezones.add(j)
+      timezones.add(tzToHost(c.timezone))
     of cckOther:
-      let j = otherToJS(ctx, c.other, fname, exception)
-      if j == nil:
-        return nil
-      others.add(j)
-  if not setSeqField(ctx, obj, "events", makeJSArray(ctx, events), fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "todos", makeJSArray(ctx, todos), fname,
-      exception):
-    return nil
-  if not setSeqField(ctx, obj, "journals", makeJSArray(ctx, journals),
-      fname, exception):
-    return nil
-  if not setSeqField(ctx, obj, "timezones", makeJSArray(ctx, timezones),
-      fname, exception):
-    return nil
-  if not setSeqField(ctx, obj, "others", makeJSArray(ctx, others),
-      fname, exception):
-    return nil
-  obj
+      others.add(otherToHost(c.other))
+  obj["events"] = hvArray(events)
+  obj["todos"] = hvArray(todos)
+  obj["journals"] = hvArray(journals)
+  obj["timezones"] = hvArray(timezones)
+  obj["others"] = hvArray(others)
+  hvObject(obj)
 
-# -- live JS -> typed model ------------------------------------------------
+# -- HostValue -> typed model ----------------------------------------------
 
-proc rawHas(ctx: JSContextRef; obj: JSValueRef; key: string): bool =
+proc rawHas(obj: HostValue; key: string): bool =
   ## Present and not undefined (JSON drops undefined keys, so the old
   ## readers never saw them either).
-  let k = newJSString(key)
-  defer: JSStringRelease(k)
-  var ex: JSValueRef = nil
-  let prop = JSObjectGetProperty(ctx, obj, k, addr ex)
-  ex == nil and prop != nil and
-    JSValueGetType(ctx, prop) != kJSTypeUndefined
+  obj.kind == hvObject and key in obj.objVal and
+    obj.objVal[key].kind != hvUndefined
 
-proc rawGet(ctx: JSContextRef; obj: JSValueRef; key: string): JSValueRef =
-  ## Raw required property. Raises on throwing getters (internal).
-  let k = newJSString(key)
-  defer: JSStringRelease(k)
-  var ex: JSValueRef = nil
-  let prop = JSObjectGetProperty(ctx, obj, k, addr ex)
-  if ex != nil or prop == nil:
-    raise icalErr("has an unreadable property \"" & key & "\"")
-  prop
-
-proc requireObj(ctx: JSContextRef; v: JSValueRef; what: string): JSValueRef =
+proc requireObj(v: HostValue; what: string): HostValue =
   ## Plain-object check with the caller's shape message.
-  if v == nil or JSValueGetType(ctx, v) != kJSTypeObject or
-      JSValueIsArray(ctx, v) or JSObjectIsFunction(ctx, v):
+  if v.kind != hvObject:
     raise icalErr(what)
   v
 
-proc readStr(ctx: JSContextRef; v: JSValueRef; what: string): string =
-  if v == nil or JSValueGetType(ctx, v) != kJSTypeString:
+proc readStr(v: HostValue; what: string): string =
+  if v.kind != hvString:
     raise icalErr(what)
-  var ex: JSValueRef = nil
-  let s = JSValueToStringCopy(ctx, v, addr ex)
-  if s == nil:
-    raise icalErr(what)
-  defer: JSStringRelease(s)
-  $s
+  v.strVal
 
-proc readOptStr(ctx: JSContextRef; obj: JSValueRef;
-    key: string): Option[string] =
-  if not rawHas(ctx, obj, key):
+proc readOptStr(obj: HostValue; key: string): Option[string] =
+  if not rawHas(obj, key):
     return none(string)
-  some(readStr(ctx, rawGet(ctx, obj, key),
-    "\"" & key & "\" must be a string"))
+  some(readStr(obj.objVal[key], "\"" & key & "\" must be a string"))
 
-proc readOptInt(ctx: JSContextRef; obj: JSValueRef;
-    key: string): Option[int] =
-  if not rawHas(ctx, obj, key):
+proc readOptInt(obj: HostValue; key: string): Option[int] =
+  if not rawHas(obj, key):
     return none(int)
-  let v = rawGet(ctx, obj, key)
-  if JSValueGetType(ctx, v) != kJSTypeNumber:
+  let v = obj.objVal[key]
+  case v.kind
+  of hvInt:
+    some(int(v.intVal))
+  of hvFloat:
+    if v.floatVal == trunc(v.floatVal) and
+        abs(v.floatVal) < 9223372036854775808.0:
+      some(int(v.floatVal))
+    else:
+      raise icalErr("\"" & key & "\" must be an integer")
+  else:
     raise icalErr("\"" & key & "\" must be an integer")
-  var ex: JSValueRef = nil
-  let f = JSValueToNumber(ctx, v, addr ex)
-  if ex != nil or f != trunc(f) or abs(f) >= 9223372036854775808.0:
-    raise icalErr("\"" & key & "\" must be an integer")
-  some(int(f))
 
-proc rawLen(ctx: JSContextRef; v: JSValueRef; what: string): int =
-  var ex: JSValueRef = nil
-  let lenKey = newJSString("length")
-  defer: JSStringRelease(lenKey)
-  let lenV = JSObjectGetProperty(ctx, v, lenKey, addr ex)
-  if ex != nil or lenV == nil:
-    raise icalErr(what)
-  var ex2: JSValueRef = nil
-  let n = int(JSValueToNumber(ctx, lenV, addr ex2))
-  if ex2 != nil or n < 0:
-    raise icalErr(what)
-  n
-
-proc rawIndex(ctx: JSContextRef; v: JSValueRef; idx: int;
-    what: string): JSValueRef =
-  var eEx: JSValueRef = nil
-  let item = JSObjectGetPropertyAtIndex(ctx, v, cuint(idx), addr eEx)
-  if eEx != nil or item == nil:
-    raise icalErr(what)
-  item
-
-proc requireArr(ctx: JSContextRef; v: JSValueRef; what: string): JSValueRef =
-  if v == nil or JSValueGetType(ctx, v) != kJSTypeObject or
-      not JSValueIsArray(ctx, v):
+proc requireArr(v: HostValue; what: string): HostValue =
+  if v.kind != hvArray:
     raise icalErr(what)
   v
 
-proc readStrs(ctx: JSContextRef; obj: JSValueRef;
-    key: string): seq[string] =
-  if not rawHas(ctx, obj, key):
+proc readStrs(obj: HostValue; key: string): seq[string] =
+  if not rawHas(obj, key):
     return @[]
-  let v = requireArr(ctx, rawGet(ctx, obj, key),
+  let v = requireArr(obj.objVal[key],
     "\"" & key & "\" must be an array")
-  let n = rawLen(ctx, v, "\"" & key & "\" must be an array")
-  for idx in 0 ..< n:
-    result.add(readStr(ctx, rawIndex(ctx, v, idx,
-      "\"" & key & "\" must list strings"),
-      "\"" & key & "\" must list strings"))
+  for item in v.arrVal:
+    result.add(readStr(item, "\"" & key & "\" must list strings"))
 
-proc readParams(ctx: JSContextRef; v: JSValueRef): seq[IcalParam] =
-  let arr = requireArr(ctx, v, "\"params\" must be an array")
-  let n = rawLen(ctx, arr, "\"params\" must be an array")
-  for idx in 0 ..< n:
-    let item = requireObj(ctx, rawIndex(ctx, arr, idx,
-      "params entries need {name, values}"),
-      "params entries need {name, values}")
-    if not rawHas(ctx, item, "name") or not rawHas(ctx, item, "values"):
+proc readParams(v: HostValue): seq[IcalParam] =
+  let arr = requireArr(v, "\"params\" must be an array")
+  for item in arr.arrVal:
+    let o = requireObj(item, "params entries need {name, values}")
+    if not rawHas(o, "name") or not rawHas(o, "values"):
       raise icalErr("params entries need {name, values}")
-    let name = readStr(ctx, rawGet(ctx, item, "name"),
+    let name = readStr(o.objVal["name"],
       "params entries need {name, values}")
-    let vv = requireArr(ctx, rawGet(ctx, item, "values"),
+    let vv = requireArr(o.objVal["values"],
       "\"values\" must be an array")
-    let vn = rawLen(ctx, vv, "\"values\" must be an array")
     var values: seq[string] = @[]
-    for j in 0 ..< vn:
-      values.add(readStr(ctx, rawIndex(ctx, vv, j,
-        "\"values\" must list strings"),
-        "\"values\" must list strings"))
+    for val in vv.arrVal:
+      values.add(readStr(val, "\"values\" must list strings"))
     result.add(IcalParam(name: name, values: values))
 
-proc readOptParams(ctx: JSContextRef; obj: JSValueRef;
-    key: string): seq[IcalParam] =
-  if not rawHas(ctx, obj, key):
-    return @[]
-  readParams(ctx, rawGet(ctx, obj, key))
-
-proc readDt(ctx: JSContextRef; v: JSValueRef; key: string): IcalDt =
-  let o = requireObj(ctx, v, "\"" & key & "\" must be {value, tzid?}")
-  if not rawHas(ctx, o, "value"):
+proc readDt(v: HostValue; key: string): IcalDt =
+  let o = requireObj(v, "\"" & key & "\" must be {value, tzid?}")
+  if not rawHas(o, "value"):
     raise icalErr("\"" & key & "\" must be {value, tzid?}")
   try:
-    var d = IcalDt(dt: parseIcalDateTime(readStr(ctx,
-      rawGet(ctx, o, "value"), "\"" & key & "\" must be {value, tzid?}")))
-    let tz = readOptStr(ctx, o, "tzid")
+    var d = IcalDt(dt: parseIcalDateTime(readStr(o.objVal["value"],
+      "\"" & key & "\" must be {value, tzid?}")))
+    let tz = readOptStr(o, "tzid")
     if tz.isSome:
       d.tzid = tz
     d
   except CatchableError as e:
     raise icalErr("\"" & key & "\": " & e.msg)
 
-proc readOptDt(ctx: JSContextRef; obj: JSValueRef;
-    key: string): Option[IcalDt] =
-  if not rawHas(ctx, obj, key):
+proc readOptDt(obj: HostValue; key: string): Option[IcalDt] =
+  if not rawHas(obj, key):
     return none(IcalDt)
-  some(readDt(ctx, rawGet(ctx, obj, key), key))
+  some(readDt(obj.objVal[key], key))
 
-proc readPerson(ctx: JSContextRef; v: JSValueRef; key: string): IcalPerson =
-  let o = requireObj(ctx, v, "\"" & key & "\" must be {uri, cn?, params?}")
-  if not rawHas(ctx, o, "uri"):
+proc readPerson(v: HostValue; key: string): IcalPerson =
+  let o = requireObj(v, "\"" & key & "\" must be {uri, cn?, params?}")
+  if not rawHas(o, "uri"):
     raise icalErr("\"" & key & "\" must be {uri, cn?, params?}")
-  var p = IcalPerson(uri: readStr(ctx, rawGet(ctx, o, "uri"),
+  var p = IcalPerson(uri: readStr(o.objVal["uri"],
     "\"" & key & "\" must be {uri, cn?, params?}"))
-  p.cn = readOptStr(ctx, o, "cn")
-  if rawHas(ctx, o, "params"):
-    p.params = readParams(ctx, rawGet(ctx, o, "params"))
+  p.cn = readOptStr(o, "cn")
+  if rawHas(o, "params"):
+    p.params = readParams(o.objVal["params"])
   p
 
-proc readOptPerson(ctx: JSContextRef; obj: JSValueRef;
-    key: string): Option[IcalPerson] =
-  if not rawHas(ctx, obj, key):
+proc readOptPerson(obj: HostValue; key: string): Option[IcalPerson] =
+  if not rawHas(obj, key):
     return none(IcalPerson)
-  some(readPerson(ctx, rawGet(ctx, obj, key), key))
+  some(readPerson(obj.objVal[key], key))
 
-proc readPersons(ctx: JSContextRef; obj: JSValueRef;
-    key: string): seq[IcalPerson] =
-  if not rawHas(ctx, obj, key):
+proc readPersons(obj: HostValue; key: string): seq[IcalPerson] =
+  if not rawHas(obj, key):
     return @[]
-  let v = requireArr(ctx, rawGet(ctx, obj, key),
+  let v = requireArr(obj.objVal[key],
     "\"" & key & "\" must be an array")
-  let n = rawLen(ctx, v, "\"" & key & "\" must be an array")
-  for idx in 0 ..< n:
-    result.add(readPerson(ctx, rawIndex(ctx, v, idx,
-      "\"" & key & "\" entries must be {uri, ...}"), key))
+  for item in v.arrVal:
+    result.add(readPerson(item, key))
 
-proc readDts(ctx: JSContextRef; obj: JSValueRef;
-    key: string): seq[IcalDt] =
-  if not rawHas(ctx, obj, key):
+proc readDts(obj: HostValue; key: string): seq[IcalDt] =
+  if not rawHas(obj, key):
     return @[]
-  let v = requireArr(ctx, rawGet(ctx, obj, key),
+  let v = requireArr(obj.objVal[key],
     "\"" & key & "\" must be an array")
-  let n = rawLen(ctx, v, "\"" & key & "\" must be an array")
-  for idx in 0 ..< n:
-    result.add(readDt(ctx, rawIndex(ctx, v, idx,
-      "\"" & key & "\" must be {value, tzid?}"), key))
+  for item in v.arrVal:
+    result.add(readDt(item, key))
 
-proc readDur(ctx: JSContextRef; obj: JSValueRef;
-    key: string): Option[IcalDuration] =
-  let s = readOptStr(ctx, obj, key)
+proc readDur(obj: HostValue; key: string): Option[IcalDuration] =
+  let s = readOptStr(obj, key)
   if s.isNone:
     return none(IcalDuration)
   try:
@@ -738,298 +402,263 @@ proc readDur(ctx: JSContextRef; obj: JSValueRef;
   except CatchableError as e:
     raise icalErr("\"" & key & "\": " & e.msg)
 
-proc readOptTrigger(ctx: JSContextRef; obj: JSValueRef;
+proc readOptTrigger(obj: HostValue;
     key: string): Option[IcalTrigger] =
-  if not rawHas(ctx, obj, key):
+  if not rawHas(obj, key):
     return none(IcalTrigger)
-  let v = requireObj(ctx, rawGet(ctx, obj, key),
+  let v = requireObj(obj.objVal[key],
     "\"" & key & "\" must be {kind, ...}")
-  if not rawHas(ctx, v, "kind"):
+  if not rawHas(v, "kind"):
     raise icalErr("\"" & key & "\" must be {kind, ...}")
-  let kind = readStr(ctx, rawGet(ctx, v, "kind"),
+  let kind = readStr(v.objVal["kind"],
     "\"" & key & "\" must be {kind, ...}")
   if kind == "relative":
-    if not rawHas(ctx, v, "duration"):
+    if not rawHas(v, "duration"):
       raise icalErr("relative trigger needs \"duration\"")
     try:
       some(IcalTrigger(kind: trkRelative, dur: parseIcalDuration(
-        readStr(ctx, rawGet(ctx, v, "duration"),
+        readStr(v.objVal["duration"],
           "relative trigger needs \"duration\""))))
     except CatchableError as e:
       raise icalErr("\"" & key & "\": " & e.msg)
   elif kind == "absolute":
-    if not rawHas(ctx, v, "dateTime"):
+    if not rawHas(v, "dateTime"):
       raise icalErr("absolute trigger needs \"dateTime\"")
     try:
       some(IcalTrigger(kind: trkAbsolute, dt: parseIcalDateTime(
-        readStr(ctx, rawGet(ctx, v, "dateTime"),
+        readStr(v.objVal["dateTime"],
           "absolute trigger needs \"dateTime\""))))
     except CatchableError as e:
       raise icalErr("\"" & key & "\": " & e.msg)
   else:
     raise icalErr("\"" & key & "\": unknown trigger kind \"" & kind & "\"")
 
-proc readProp(ctx: JSContextRef; v: JSValueRef): IcalProp =
-  let o = requireObj(ctx, v, "props entries need {name, params?, value}")
-  if not rawHas(ctx, o, "name") or not rawHas(ctx, o, "value"):
+proc readProp(v: HostValue): IcalProp =
+  let o = requireObj(v, "props entries need {name, params?, value}")
+  if not rawHas(o, "name") or not rawHas(o, "value"):
     raise icalErr("props entries need {name, params?, value}")
   var params: seq[IcalParam] = @[]
-  if rawHas(ctx, o, "params"):
-    params = readParams(ctx, rawGet(ctx, o, "params"))
-  IcalProp(name: readStr(ctx, rawGet(ctx, o, "name"),
+  if rawHas(o, "params"):
+    params = readParams(o.objVal["params"])
+  IcalProp(name: readStr(o.objVal["name"],
     "props entries need {name, params?, value}"), params: params,
-    value: readStr(ctx, rawGet(ctx, o, "value"),
+    value: readStr(o.objVal["value"],
       "props entries need {name, params?, value}"))
 
-proc readProps(ctx: JSContextRef; obj: JSValueRef;
-    key: string): seq[IcalProp] =
-  if not rawHas(ctx, obj, key):
+proc readProps(obj: HostValue; key: string): seq[IcalProp] =
+  if not rawHas(obj, key):
     return @[]
-  let v = requireArr(ctx, rawGet(ctx, obj, key),
+  let v = requireArr(obj.objVal[key],
     "\"" & key & "\" must be an array")
-  let n = rawLen(ctx, v, "\"" & key & "\" must be an array")
-  for idx in 0 ..< n:
-    result.add(readProp(ctx, rawIndex(ctx, v, idx,
-      "props entries need {name, params?, value}")))
+  for item in v.arrVal:
+    result.add(readProp(item))
 
-proc readAlarms(ctx: JSContextRef; obj: JSValueRef;
-    key: string): seq[IcalAlarm] =
-  if not rawHas(ctx, obj, key):
+proc readAlarms(obj: HostValue; key: string): seq[IcalAlarm] =
+  if not rawHas(obj, key):
     return @[]
-  let v = requireArr(ctx, rawGet(ctx, obj, key),
+  let v = requireArr(obj.objVal[key],
     "\"" & key & "\" must be an array")
-  let n = rawLen(ctx, v, "\"" & key & "\" must be an array")
-  for idx in 0 ..< n:
-    let item = requireObj(ctx, rawIndex(ctx, v, idx,
-      "alarms entries need {action, ...}"),
-      "alarms entries need {action, ...}")
-    if not rawHas(ctx, item, "action"):
+  for item in v.arrVal:
+    let o = requireObj(item, "alarms entries need {action, ...}")
+    if not rawHas(o, "action"):
       raise icalErr("alarms entries need {action, ...}")
-    var a = IcalAlarm(action: readStr(ctx, rawGet(ctx, item, "action"),
+    var a = IcalAlarm(action: readStr(o.objVal["action"],
       "alarms entries need {action, ...}"))
-    a.trigger = readOptTrigger(ctx, item, "trigger")
-    a.description = readOptStr(ctx, item, "description")
-    a.summary = readOptStr(ctx, item, "summary")
-    a.repeatCount = readOptInt(ctx, item, "repeat")
-    a.duration = readDur(ctx, item, "duration")
-    a.attendees = readPersons(ctx, item, "attendees")
+    a.trigger = readOptTrigger(o, "trigger")
+    a.description = readOptStr(o, "description")
+    a.summary = readOptStr(o, "summary")
+    a.repeatCount = readOptInt(o, "repeat")
+    a.duration = readDur(o, "duration")
+    a.attendees = readPersons(o, "attendees")
     result.add(a)
 
-proc jsToEvent(ctx: JSContextRef; v: JSValueRef; depth: int): IcalEvent =
+proc hostToEvent(v: HostValue, depth: int): IcalEvent =
   if depth > maxDumpDepth:
     raise icalErr("event is too deeply nested or circular")
-  let o = requireObj(ctx, v, "events entries must be objects")
-  result = IcalEvent(uid: readOptStr(ctx, o, "uid").get(""))
-  result.dtstamp = readOptDt(ctx, o, "dtstamp")
-  result.dtStart = readOptDt(ctx, o, "dtstart")
-  result.dtEnd = readOptDt(ctx, o, "dtend")
-  result.duration = readDur(ctx, o, "duration")
-  result.summary = readOptStr(ctx, o, "summary")
-  result.description = readOptStr(ctx, o, "description")
-  result.location = readOptStr(ctx, o, "location")
-  result.status = readOptStr(ctx, o, "status")
-  result.transparency = readOptStr(ctx, o, "transparency")
-  result.classification = readOptStr(ctx, o, "classification")
-  result.priority = readOptInt(ctx, o, "priority")
-  result.sequenceNum = readOptInt(ctx, o, "sequence")
-  result.created = readOptDt(ctx, o, "created")
-  result.lastModified = readOptDt(ctx, o, "lastModified")
-  result.url = readOptStr(ctx, o, "url")
-  result.organizer = readOptPerson(ctx, o, "organizer")
-  result.attendees = readPersons(ctx, o, "attendees")
-  result.categories = readStrs(ctx, o, "categories")
-  result.rrule = readOptStr(ctx, o, "rrule")
-  result.exdates = readDts(ctx, o, "exdates")
-  result.attachments = readStrs(ctx, o, "attachments")
-  result.recurrenceId = readOptDt(ctx, o, "recurrenceId")
-  result.alarms = readAlarms(ctx, o, "alarms")
-  result.extraProps = readProps(ctx, o, "extraProps")
+  let o = requireObj(v, "events entries must be objects")
+  result = IcalEvent(uid: readOptStr(o, "uid").get(""))
+  result.dtstamp = readOptDt(o, "dtstamp")
+  result.dtStart = readOptDt(o, "dtstart")
+  result.dtEnd = readOptDt(o, "dtend")
+  result.duration = readDur(o, "duration")
+  result.summary = readOptStr(o, "summary")
+  result.description = readOptStr(o, "description")
+  result.location = readOptStr(o, "location")
+  result.status = readOptStr(o, "status")
+  result.transparency = readOptStr(o, "transparency")
+  result.classification = readOptStr(o, "classification")
+  result.priority = readOptInt(o, "priority")
+  result.sequenceNum = readOptInt(o, "sequence")
+  result.created = readOptDt(o, "created")
+  result.lastModified = readOptDt(o, "lastModified")
+  result.url = readOptStr(o, "url")
+  result.organizer = readOptPerson(o, "organizer")
+  result.attendees = readPersons(o, "attendees")
+  result.categories = readStrs(o, "categories")
+  result.rrule = readOptStr(o, "rrule")
+  result.exdates = readDts(o, "exdates")
+  result.attachments = readStrs(o, "attachments")
+  result.recurrenceId = readOptDt(o, "recurrenceId")
+  result.alarms = readAlarms(o, "alarms")
+  result.extraProps = readProps(o, "extraProps")
 
-proc jsToTodo(ctx: JSContextRef; v: JSValueRef; depth: int): IcalTodo =
+proc hostToTodo(v: HostValue, depth: int): IcalTodo =
   if depth > maxDumpDepth:
     raise icalErr("todo is too deeply nested or circular")
-  let o = requireObj(ctx, v, "todos entries must be objects")
-  result = IcalTodo(uid: readOptStr(ctx, o, "uid").get(""))
-  result.dtstamp = readOptDt(ctx, o, "dtstamp")
-  result.dtStart = readOptDt(ctx, o, "dtstart")
-  result.due = readOptDt(ctx, o, "due")
-  result.completed = readOptDt(ctx, o, "completed")
-  result.summary = readOptStr(ctx, o, "summary")
-  result.description = readOptStr(ctx, o, "description")
-  result.location = readOptStr(ctx, o, "location")
-  result.status = readOptStr(ctx, o, "status")
-  result.classification = readOptStr(ctx, o, "classification")
-  result.priority = readOptInt(ctx, o, "priority")
-  result.sequenceNum = readOptInt(ctx, o, "sequence")
-  result.created = readOptDt(ctx, o, "created")
-  result.lastModified = readOptDt(ctx, o, "lastModified")
-  result.url = readOptStr(ctx, o, "url")
-  result.organizer = readOptPerson(ctx, o, "organizer")
-  result.attendees = readPersons(ctx, o, "attendees")
-  result.categories = readStrs(ctx, o, "categories")
-  result.rrule = readOptStr(ctx, o, "rrule")
-  result.percentComplete = readOptInt(ctx, o, "percentComplete")
-  result.alarms = readAlarms(ctx, o, "alarms")
-  result.extraProps = readProps(ctx, o, "extraProps")
+  let o = requireObj(v, "todos entries must be objects")
+  result = IcalTodo(uid: readOptStr(o, "uid").get(""))
+  result.dtstamp = readOptDt(o, "dtstamp")
+  result.dtStart = readOptDt(o, "dtstart")
+  result.due = readOptDt(o, "due")
+  result.completed = readOptDt(o, "completed")
+  result.summary = readOptStr(o, "summary")
+  result.description = readOptStr(o, "description")
+  result.location = readOptStr(o, "location")
+  result.status = readOptStr(o, "status")
+  result.classification = readOptStr(o, "classification")
+  result.priority = readOptInt(o, "priority")
+  result.sequenceNum = readOptInt(o, "sequence")
+  result.created = readOptDt(o, "created")
+  result.lastModified = readOptDt(o, "lastModified")
+  result.url = readOptStr(o, "url")
+  result.organizer = readOptPerson(o, "organizer")
+  result.attendees = readPersons(o, "attendees")
+  result.categories = readStrs(o, "categories")
+  result.rrule = readOptStr(o, "rrule")
+  result.percentComplete = readOptInt(o, "percentComplete")
+  result.alarms = readAlarms(o, "alarms")
+  result.extraProps = readProps(o, "extraProps")
 
-proc jsToJournal(ctx: JSContextRef; v: JSValueRef; depth: int): IcalJournal =
+proc hostToJournal(v: HostValue, depth: int): IcalJournal =
   if depth > maxDumpDepth:
     raise icalErr("journal is too deeply nested or circular")
-  let o = requireObj(ctx, v, "journals entries must be objects")
-  result = IcalJournal(uid: readOptStr(ctx, o, "uid").get(""))
-  result.dtstamp = readOptDt(ctx, o, "dtstamp")
-  result.summary = readOptStr(ctx, o, "summary")
-  result.description = readOptStr(ctx, o, "description")
-  result.status = readOptStr(ctx, o, "status")
-  result.classification = readOptStr(ctx, o, "classification")
-  result.organizer = readOptPerson(ctx, o, "organizer")
-  result.categories = readStrs(ctx, o, "categories")
-  result.attendees = readPersons(ctx, o, "attendees")
-  result.extraProps = readProps(ctx, o, "extraProps")
+  let o = requireObj(v, "journals entries must be objects")
+  result = IcalJournal(uid: readOptStr(o, "uid").get(""))
+  result.dtstamp = readOptDt(o, "dtstamp")
+  result.summary = readOptStr(o, "summary")
+  result.description = readOptStr(o, "description")
+  result.status = readOptStr(o, "status")
+  result.classification = readOptStr(o, "classification")
+  result.organizer = readOptPerson(o, "organizer")
+  result.categories = readStrs(o, "categories")
+  result.attendees = readPersons(o, "attendees")
+  result.extraProps = readProps(o, "extraProps")
 
-proc jsToTzObs(ctx: JSContextRef; v: JSValueRef): IcalTzObservance =
-  let o = requireObj(ctx, v, "timezone observances must be objects")
+proc hostToTzObs(v: HostValue): IcalTzObservance =
+  let o = requireObj(v, "timezone observances must be objects")
   result = IcalTzObservance()
-  let ds = readOptStr(ctx, o, "dtstart")
+  let ds = readOptStr(o, "dtstart")
   if ds.isSome:
     try:
       result.dtstart = some(parseIcalDateTime(ds.get()))
     except CatchableError as e:
       raise icalErr("\"dtstart\": " & e.msg)
-  result.offsetFrom = readOptStr(ctx, o, "offsetFrom")
-  result.offsetTo = readOptStr(ctx, o, "offsetTo")
-  result.names = readStrs(ctx, o, "names")
-  result.rrule = readOptStr(ctx, o, "rrule")
-  result.extraProps = readProps(ctx, o, "extraProps")
+  result.offsetFrom = readOptStr(o, "offsetFrom")
+  result.offsetTo = readOptStr(o, "offsetTo")
+  result.names = readStrs(o, "names")
+  result.rrule = readOptStr(o, "rrule")
+  result.extraProps = readProps(o, "extraProps")
 
-proc jsToTz(ctx: JSContextRef; v: JSValueRef): IcalTimezone =
-  let o = requireObj(ctx, v, "timezones entries need {tzid, ...}")
-  if not rawHas(ctx, o, "tzid"):
+proc hostToTz(v: HostValue): IcalTimezone =
+  let o = requireObj(v, "timezones entries need {tzid, ...}")
+  if not rawHas(o, "tzid"):
     raise icalErr("timezones entries need {tzid, ...}")
-  result = IcalTimezone(tzid: readStr(ctx, rawGet(ctx, o, "tzid"),
+  result = IcalTimezone(tzid: readStr(o.objVal["tzid"],
     "timezones entries need {tzid, ...}"))
-  if rawHas(ctx, o, "standard"):
-    let s = requireArr(ctx, rawGet(ctx, o, "standard"),
+  if rawHas(o, "standard"):
+    let s = requireArr(o.objVal["standard"],
       "timezones entries need {tzid, ...}")
-    let n = rawLen(ctx, s, "timezones entries need {tzid, ...}")
-    for idx in 0 ..< n:
-      result.standard.add(jsToTzObs(ctx, rawIndex(ctx, s, idx,
-        "timezone observances must be objects")))
-  if rawHas(ctx, o, "daylight"):
-    let s = requireArr(ctx, rawGet(ctx, o, "daylight"),
+    for item in s.arrVal:
+      result.standard.add(hostToTzObs(item))
+  if rawHas(o, "daylight"):
+    let s = requireArr(o.objVal["daylight"],
       "timezones entries need {tzid, ...}")
-    let n = rawLen(ctx, s, "timezones entries need {tzid, ...}")
-    for idx in 0 ..< n:
-      result.daylight.add(jsToTzObs(ctx, rawIndex(ctx, s, idx,
-        "timezone observances must be objects")))
-  result.extraProps = readProps(ctx, o, "extraProps")
+    for item in s.arrVal:
+      result.daylight.add(hostToTzObs(item))
+  result.extraProps = readProps(o, "extraProps")
 
-proc jsToGeneric(ctx: JSContextRef; v: JSValueRef; depth: int): IcalGenericSub =
+proc hostToGeneric(v: HostValue, depth: int): IcalGenericSub =
   if depth > maxDumpDepth:
     raise icalErr("component is too deeply nested or circular")
-  let o = requireObj(ctx, v, "generic components need {name, ...}")
-  if not rawHas(ctx, o, "name"):
+  let o = requireObj(v, "generic components need {name, ...}")
+  if not rawHas(o, "name"):
     raise icalErr("generic components need {name, ...}")
-  result = IcalGenericSub(name: readStr(ctx, rawGet(ctx, o, "name"),
+  result = IcalGenericSub(name: readStr(o.objVal["name"],
     "generic components need {name, ...}"))
-  result.props = readProps(ctx, o, "props")
-  if rawHas(ctx, o, "children"):
-    let c = requireArr(ctx, rawGet(ctx, o, "children"),
+  result.props = readProps(o, "props")
+  if rawHas(o, "children"):
+    let c = requireArr(o.objVal["children"],
       "generic components need {name, ...}")
-    let n = rawLen(ctx, c, "generic components need {name, ...}")
-    for idx in 0 ..< n:
-      result.children.add(jsToGeneric(ctx, rawIndex(ctx, c, idx,
-        "generic components need {name, ...}"), depth + 1))
+    for item in c.arrVal:
+      result.children.add(hostToGeneric(item, depth + 1))
 
-proc jsToOther(ctx: JSContextRef; v: JSValueRef; depth: int): IcalOther =
+proc hostToOther(v: HostValue, depth: int): IcalOther =
   if depth > maxDumpDepth:
     raise icalErr("component is too deeply nested or circular")
-  let o = requireObj(ctx, v, "other components need {name, ...}")
-  if not rawHas(ctx, o, "name"):
+  let o = requireObj(v, "other components need {name, ...}")
+  if not rawHas(o, "name"):
     raise icalErr("other components need {name, ...}")
-  result = IcalOther(name: readStr(ctx, rawGet(ctx, o, "name"),
+  result = IcalOther(name: readStr(o.objVal["name"],
     "other components need {name, ...}"))
-  result.props = readProps(ctx, o, "props")
-  if rawHas(ctx, o, "children"):
-    let c = requireArr(ctx, rawGet(ctx, o, "children"),
+  result.props = readProps(o, "props")
+  if rawHas(o, "children"):
+    let c = requireArr(o.objVal["children"],
       "other components need {name, ...}")
-    let n = rawLen(ctx, c, "other components need {name, ...}")
-    for idx in 0 ..< n:
-      result.children.add(jsToGeneric(ctx, rawIndex(ctx, c, idx,
-        "other components need {name, ...}"), depth + 1))
+    for item in c.arrVal:
+      result.children.add(hostToGeneric(item, depth + 1))
 
-proc jsToCal(ctx: JSContextRef; v: JSValueRef): IcalCalendar =
-  let node = requireObj(ctx, v, "calendar must be an object")
+proc hostToCal(v: HostValue): IcalCalendar =
+  let node = requireObj(v, "calendar must be an object")
   result = IcalCalendar()
-  result.prodId = readOptStr(ctx, node, "prodid")
-  result.version = readOptStr(ctx, node, "version")
-  result.calscale = readOptStr(ctx, node, "calscale")
-  result.`method` = readOptStr(ctx, node, "method")
-  result.extraProps = readProps(ctx, node, "extraProps")
-  if rawHas(ctx, node, "events"):
-    let e = requireArr(ctx, rawGet(ctx, node, "events"),
+  result.prodId = readOptStr(node, "prodid")
+  result.version = readOptStr(node, "version")
+  result.calscale = readOptStr(node, "calscale")
+  result.`method` = readOptStr(node, "method")
+  result.extraProps = readProps(node, "extraProps")
+  if rawHas(node, "events"):
+    let e = requireArr(node.objVal["events"],
       "calendar must be an object")
-    let n = rawLen(ctx, e, "calendar must be an object")
-    for idx in 0 ..< n:
+    for item in e.arrVal:
       result.components.add(IcalComponent(kind: cckEvent,
-        event: jsToEvent(ctx, rawIndex(ctx, e, idx,
-          "events entries must be objects"), 0)))
-  if rawHas(ctx, node, "todos"):
-    let e = requireArr(ctx, rawGet(ctx, node, "todos"),
+        event: hostToEvent(item, 0)))
+  if rawHas(node, "todos"):
+    let e = requireArr(node.objVal["todos"],
       "calendar must be an object")
-    let n = rawLen(ctx, e, "calendar must be an object")
-    for idx in 0 ..< n:
+    for item in e.arrVal:
       result.components.add(IcalComponent(kind: cckTodo,
-        todo: jsToTodo(ctx, rawIndex(ctx, e, idx,
-          "todos entries must be objects"), 0)))
-  if rawHas(ctx, node, "journals"):
-    let e = requireArr(ctx, rawGet(ctx, node, "journals"),
+        todo: hostToTodo(item, 0)))
+  if rawHas(node, "journals"):
+    let e = requireArr(node.objVal["journals"],
       "calendar must be an object")
-    let n = rawLen(ctx, e, "calendar must be an object")
-    for idx in 0 ..< n:
+    for item in e.arrVal:
       result.components.add(IcalComponent(kind: cckJournal,
-        journal: jsToJournal(ctx, rawIndex(ctx, e, idx,
-          "journals entries must be objects"), 0)))
-  if rawHas(ctx, node, "timezones"):
-    let e = requireArr(ctx, rawGet(ctx, node, "timezones"),
+        journal: hostToJournal(item, 0)))
+  if rawHas(node, "timezones"):
+    let e = requireArr(node.objVal["timezones"],
       "calendar must be an object")
-    let n = rawLen(ctx, e, "calendar must be an object")
-    for idx in 0 ..< n:
+    for item in e.arrVal:
       result.components.add(IcalComponent(kind: cckTimezone,
-        timezone: jsToTz(ctx, rawIndex(ctx, e, idx,
-          "timezones entries need {tzid, ...}"))))
-  if rawHas(ctx, node, "others"):
-    let e = requireArr(ctx, rawGet(ctx, node, "others"),
+        timezone: hostToTz(item)))
+  if rawHas(node, "others"):
+    let e = requireArr(node.objVal["others"],
       "calendar must be an object")
-    let n = rawLen(ctx, e, "calendar must be an object")
-    for idx in 0 ..< n:
+    for item in e.arrVal:
       result.components.add(IcalComponent(kind: cckOther,
-        other: jsToOther(ctx, rawIndex(ctx, e, idx,
-          "other components need {name, ...}"), 0)))
+        other: hostToOther(item, 0)))
 
-# -- JS entry points ---------------------------------------------------
-
-## Builds the std/ical namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
     module.registerFn parse(text: string):
       ## ical.parse(text) -> {events, todos, journals, timezones, others}
       try:
-        let j = calToJS(ctx, parseIcal(text), "parse", exception)
-        if j == nil:
-          throwError(ctx, "parse: could not convert result to JS",
-            exception)
-          return nil
-        j
+        toJS(ctx, calToHost(parseIcal(text)))
       except CatchableError as e:
-        throwError(ctx, "parse: " & e.msg, exception)
-        nil
+        return throwError(ctx, "parse: " & e.msg, exception)
 
-    module.registerFn stringify(value: JSValueRef):
+    module.registerFn stringify(value: HostValue):
       ## ical.stringify(cal) -> string (a VCALENDAR document)
       try:
-        toJS(ctx, toIcal(jsToCal(ctx, value)))
+        toJS(ctx, toIcal(hostToCal(value)))
       except CatchableError as e:
-        throwError(ctx, "stringify: " & e.msg, exception)
-        nil
+        return throwError(ctx, "stringify: " & e.msg, exception)

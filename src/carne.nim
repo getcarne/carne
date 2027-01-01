@@ -1,37 +1,42 @@
-# Carne - a JavaScript runtime on JavaScriptCore (macOS + Linux).
+# Carne - a JavaScript runtime in Nim (pure-Nim vancode engine).
 #
-# Library API: runCode / runFile from ./carne/runtime.
-# CLI: `carne run <script.js> [args]`, --help, --version.
+# Library API (the embed surface, stdlib-free): `import carne` gives
+# `runCode`/`runFile` (raise CarneError) and non-raising
+# `tryRunCode`/`tryRunFile` from ./carne/runtime, plus the re-exported
+# bridge for registering host functions/providers.
+# CLI: `carne run <script.js> [args]`, --help, --version (stdlib only).
 
 import ./carne/runtime
 export runtime
 
-when isMainModule:
+when isMainModule and defined(features.carne.stdlib):
+  # The CLI (pkg manager, std catalog, generators) is full-build only;
+  # engine-only embeds import the library API above without this block.
   import std/[algorithm, options, os, parseopt, strutils]
 
   import ./carne/cli
-  import ./carne/modules
-  import ./carne/std/all
+  import ./carne/std/catalog
   import ./carne/pkg/pkgman
   import ./carne/pkg/init
   import ./carne/pkg/publish
   import ./carne/pkg/bump
   import ./carne/pkg/dump
   import ./carne/pkg/upgrade
-  import ./carne/pkg/loader
-  import ./carne/pkg/stdsync
+  import ./carne/pkg/stdstore
   import ./carne/pkg/build
   import ./carne/gen/docs as gendocs
   import ./carne/gen/ast as genast
   import ./carne/gen/addon as genaddon
   import ./carne/gen/bundle as genbundle
 
-  proc runScriptFile(filePath: string; extraArgs: seq[string]): int =
+  proc runScriptFile(filePath: string; extraArgs: seq[string];
+      jit = false; stackTrace = false): int =
     ## Execute JS from a file
-    initPkgLoaderLazy()
-    initStdDispatcher()
     try:
-      let res = runFileEx(filePath, extraArgs)
+      let res = runFileEx(filePath, extraArgs, jit = jit,
+        stackTrace = stackTrace, compat = compatNpm)
+      if res.output.len > 0:
+        echo res.output
       return res.code
     except CarneError as e:
       displayError(e.msg)
@@ -40,33 +45,42 @@ when isMainModule:
       displayError(e.msg)
       return 1
 
-  proc printPkgHelp() =
+  proc printPkgHelp(detailed = false) =
     echo "usage: carne pkg <command> [args] [options]"
     echo ""
     cmdHelp("init [dir]",
       "scaffold a new package (wizard, -Y skips it)")
-    flagHelp("--yes, -Y", "skip the wizard, use defaults")
+    if detailed:
+      flagHelp("--yes, -Y", "skip the wizard, use defaults")
     cmdHelp("install <spec>",
       "registry name, git URL, gh:user/repo alias, name#ref, or name + source URL")
-    flagHelp("--url:<url>", "pin a source URL")
-    flagHelp("--npm", "resolve name[@wanted] from registry.npmjs.org")
+    if detailed:
+      flagHelp("--url:<url>", "pin a source URL")
+      flagHelp("--npm", "resolve name[@wanted] from registry.npmjs.org")
     cmdHelp("remove <name> [ver]", "uninstall one version, or all")
-    flagHelp("--yes", "skip confirmation prompts")
+    if detailed:
+      flagHelp("--yes", "skip confirmation prompts")
     cmdHelp("update [name]", "update one package, or all")
-    flagHelp("--npm", "update from registry.npmjs.org (npm-managed only)")
+    if detailed:
+      flagHelp("--npm", "update from registry.npmjs.org (npm-managed only)")
     cmdHelp("list", "list installed packages")
     cmdHelp("develop [path]",
       "editable install from a local directory (default: current dir)")
     cmdHelp("prune", "remove orphaned packages")
-    flagHelp("--yes", "skip confirmation prompts")
+    if detailed:
+      flagHelp("--yes", "skip confirmation prompts")
     cmdHelp("refresh", "re-download registry data")
     cmdHelp("publish", "open a PR adding this package to the registry")
-    flagHelp("--tags:<list>", "comma-separated tags")
-    flagHelp("--web:<url>", "package website URL")
-    flagHelp("--url:<url>", "pin a source URL")
-    flagHelp("--dry-run", "no network, git, or secret changes")
-    flagHelp("--yes", "skip confirmation prompts")
+    if detailed:
+      flagHelp("--tags:<list>", "comma-separated tags")
+      flagHelp("--web:<url>", "package website URL")
+      flagHelp("--url:<url>", "pin a source URL")
+      flagHelp("--dry-run", "no network, git, or secret changes")
+      flagHelp("--yes", "skip confirmation prompts")
     cmdHelp("token", "store the GitHub publish token (encrypted)")
+    if not detailed:
+      echo ""
+      echo grey("Run `carne pkg --help` for full help, including all options.")
 
   proc runPkg(args: seq[string], pkgUrl, pkgTags, pkgWeb: string,
       pkgDryRun, pkgYes, pkgNpm: bool): int =
@@ -189,13 +203,15 @@ when isMainModule:
       printPkgHelp()
       return 1
 
-  proc runTestFiles(files: seq[string]): int =
+  proc runTestFiles(files: seq[string];
+      jit = false; stackTrace = false): int =
     ## Runs each test file in a fresh runtime (std/test owns
     ## semantics; the driver only isolates and summarizes).
     var failedFiles: seq[string] = @[]
     for f in files:
       display(span(grey("# " & f)))
-      if runScriptFile(f, @[]) == 0:
+      if runScriptFile(f, @[], jit = jit,
+          stackTrace = stackTrace) == 0:
         discard
       else:
         failedFiles.add(f)
@@ -208,7 +224,8 @@ when isMainModule:
           " files: " & failedFiles.join(", "))
     if failedFiles.len == 0: 0 else: 1
 
-  proc runTestCommand(args: seq[string]): int =
+  proc runTestCommand(args: seq[string];
+      jit = false; stackTrace = false): int =
     ## `carne test` runs tests/**/*.test.js; `carne test <file>`
     ## runs the given test module (file-only).
     if args.len == 0:
@@ -219,7 +236,7 @@ when isMainModule:
         else:
           displayError("no test files found (tests/**/*.test.js)")
         return 1
-      return runTestFiles(files)
+      return runTestFiles(files, jit = jit, stackTrace = stackTrace)
     var files: seq[string] = @[]
     for a in args:
       let f = resolveTestArg(a)
@@ -227,7 +244,7 @@ when isMainModule:
         displayError("test file not found: `" & a & "`")
         return 1
       files.add(f)
-    return runTestFiles(files)
+    return runTestFiles(files, jit = jit, stackTrace = stackTrace)
 
   proc runBump(args: seq[string]; level, dep, missing: string): int =
     ## `carne bump [semver] [--level=..] [--dep=..]`: semver bumps for
@@ -303,7 +320,11 @@ when isMainModule:
         displayInfo("std " & s.version & at & ":")
       else:
         displayInfo("std (no JS stdlib installed, run `carne std init`):")
-      for name in registeredStdNames():
+      var builtinNames: seq[string] = @[]
+      for name in nativeStdNames:
+        builtinNames.add(name)
+      builtinNames.sort()
+      for name in builtinNames:
         display(span("  " & name & "  " & grey("(built-in)")))
       if s.found:
         var names: seq[string] = @[]
@@ -321,29 +342,36 @@ when isMainModule:
       printStdHelp()
       return 1
 
-  proc printGenHelp() =
+  proc printGenHelp(detailed = false) =
     echo "usage: carne gen <command> [args] [options]"
     echo ""
     cmdHelp("docs", "generate API reference into carnedocs/ (JSON and/or HTML)")
-    flagHelp("--format:<json|html|all>", "docs output selection (default: all)")
-    flagHelp("--out:<dir>", "docs output directory (default: carnedocs)")
-    flagHelp("--entry:<file>", "document one file instead of the whole package")
+    if detailed:
+      flagHelp("--format:<json|html|all>", "docs output selection (default: all)")
+      flagHelp("--out:<dir>", "docs output directory (default: carnedocs)")
+      flagHelp("--entry:<file>", "document one file instead of the whole package")
     echo ""
     cmdHelp("ast <file>", "dump the JavaScript AST of <file> (JSON or binary .ast)")
-    flagHelp("--format:<json|bin>", "ast output selection (default: json)")
-    flagHelp("--out:<dir>", "ast output directory (default: alongside the input)")
+    if detailed:
+      flagHelp("--format:<json|bin>", "ast output selection (default: json)")
+      flagHelp("--out:<dir>", "ast output directory (default: alongside the input)")
+    echo ""
     cmdHelp("addon <dir>", "scaffold a native addon project in <dir>")
     echo ""
     cmdHelp("bundle <entry>", "bundle JS/CSS (resolve imports, minify by default)")
-    flagHelp("--out:<file>", "bundle output file (default: stdout)")
-    flagHelp("--format:<fmt>", "es, cjs, iife, umd, amd or system (default: es)")
-    flagHelp("--name:<name>", "module name for iife and umd wrappers")
-    flagHelp("--minify:<bool>", "minify JS output (default: true)")
-    flagHelp("--mangle", "mangle JS identifiers, implies minify")
-    flagHelp("--sourcemap", "emit a source map next to output, es format only")
-    flagHelp("--preserve-comments", "keep comments")
-    flagHelp("--external:<a,b>", "leave these bare imports untouched")
-    flagHelp("--node-path:<dir>", "extra node_modules lookup dir")
+    if detailed:
+      flagHelp("--out:<file>", "bundle output file (default: stdout)")
+      flagHelp("--format:<fmt>", "es, cjs, iife, umd, amd or system (default: es)")
+      flagHelp("--name:<name>", "module name for iife and umd wrappers")
+      flagHelp("--minify:<bool>", "minify JS output (default: true)")
+      flagHelp("--mangle", "mangle JS identifiers, implies minify")
+      flagHelp("--sourcemap", "emit a source map next to output, es format only")
+      flagHelp("--preserve-comments", "keep comments")
+      flagHelp("--external:<a,b>", "leave these bare imports untouched")
+      flagHelp("--node-path:<dir>", "extra node_modules lookup dir")
+    if not detailed:
+      echo ""
+      echo grey("Run `carne gen --help` for full help, including all options.")
 
   proc runGen(args: seq[string]; format, outDir, entry: string;
       bundleName: string; bundleMinify, bundleMangle, bundleSourceMap,
@@ -429,6 +457,7 @@ when isMainModule:
     var buildRelease = false
     var isattyFlag = ""
     var hasIsatty = false
+    var useStackTrace = false
     # Verbatim script tail: for `run <script> ...` (and a bare
     # `<script> ...`) everything after the script path bypasses
     # carne's option parser and reaches the script untouched.
@@ -516,6 +545,14 @@ when isMainModule:
           # --compat (bare flag): bare require("name") resolves from
           # installed packages, like pkg/name (npm/Node compat).
           compatNpm = true
+        of "vancode":
+          # --vancode is the only engine; accepted for compatibility.
+          discard val
+        of "stack-trace":
+          # --stack-trace (bare flag, or =false/=0 to force off):
+          # native engine captures VM call stacks (uncaught errors
+          # carry JS-style `at` frames). Same tail extraction as above.
+          useStackTrace = val notin ["false", "0"]
         else:
           displayError("unknown option --" & key)
           printHelp()
@@ -525,6 +562,42 @@ when isMainModule:
     if bumpPending.len > 0:
       bumpMissing = bumpPending
       bumpPending = ""
+    proc honorTailOpt(tok: string) =
+      ## Applies one extracted tail flag; mirrors the matching getopt
+      ## arm above (same `val notin ["false", "0"]` truthiness, same
+      ## unconditional compat).
+      var key = tok
+      var val = ""
+      if tok.startsWith("--"):
+        let eq = tok.find({'=', ':'})
+        if eq >= 0:
+          key = tok[0 ..< eq]
+          val = tok[eq + 1 .. ^1]
+      case key
+      of "--stack-trace":
+        useStackTrace = val notin ["false", "0"]
+      of "--compat":
+        compatNpm = true
+      of "--isatty":
+        hasIsatty = true
+        isattyFlag = val
+      else: discard
+    # Honor run-global flags wherever they appear: splitScriptArgs hands
+    # everything after the script path to the script verbatim, so pull
+    # the known run flags out of that tail here (before isatty
+    # validation and engine dispatch below). Anything else stays a
+    # verbatim script arg.
+    var tailArgs: seq[string] = runExtra
+    if command == "run" and positionals.len >= 1:
+      let after = if positionals.len > 1: positionals[1 .. ^1] else: @[]
+      let (kept, opts) = splitTailFlags(after & runExtra)
+      tailArgs = kept
+      for tok in opts: honorTailOpt(tok)
+    elif command != "" and command notin carneCommands and
+        fileExists(command):
+      let (kept, opts) = splitTailFlags(positionals & runExtra)
+      tailArgs = kept
+      for tok in opts: honorTailOpt(tok)
     if hasIsatty:
       case isattyFlag
       of "", "true":
@@ -539,7 +612,11 @@ when isMainModule:
       echo versionStr
       return 0
     if showHelp:
-      printHelp()
+      case command
+      of "pkg": printPkgHelp(detailed = true)
+      of "gen": printGenHelp(detailed = true)
+      of "std": printStdHelp()
+      else: printHelp(detailed = true)
       return 0
     if command == "":
       printHelp()
@@ -551,9 +628,8 @@ when isMainModule:
         displayError("script is required")
         printHelp()
         return 1
-      let script = positionals[0]
-      let extra = if positionals.len > 1: positionals[1 .. ^1] else: @[]
-      return runScriptFile(script, extra & runExtra)
+      return runScriptFile(positionals[0], tailArgs, jit = true,
+        stackTrace = useStackTrace)
     of "pkg":
       # package management on the ~/.carne home
       return runPkg(positionals, pkgUrl, pkgTags, pkgWeb, pkgDryRun, pkgYes,
@@ -569,7 +645,8 @@ when isMainModule:
       return runUpgrade(positionals, pkgDryRun)
     of "test":
       # test runner over tests/**/*.test.js
-      return runTestCommand(positionals)
+      return runTestCommand(positionals, jit = true,
+        stackTrace = useStackTrace)
     of "build":
       # compile a native addon: project (no args), file (one arg),
       # or explicit input + output.
@@ -604,9 +681,58 @@ when isMainModule:
     else:
       # default command: a bare script path runs like `run <script>`
       if positionals.len >= 0 and fileExists(command):
-        return runScriptFile(command, positionals & runExtra)
+        return runScriptFile(command, tailArgs, jit = true,
+          stackTrace = useStackTrace)
       displayError("unknown command `" & command & "`")
       printHelp()
       return 1
 
   quit(main())
+else:
+  # Imported as a Nimble library (the embed case): thin, high-level
+  # API over the runtime facade re-exported above. Works without the
+  # stdlib feature — relative-file `require()` only, no pkg manager;
+  # host providers register through the bridge (`registerNativeStd`).
+  proc evalJs*(code: string; sourceURL = "script.js"): string =
+    ## Evaluate JS source, return the completion value as a string
+    ## ("" for undefined). Raises CarneError on JS failure.
+    runCode(code, sourceURL)
+
+  proc tryEvalJs*(code: string; sourceURL = "script.js"):
+      tuple[ok: bool, output: string, error: string] =
+    ## Non-raising `evalJs`: failures report `ok == false` with the
+    ## formatted error (source context included) in `error`.
+    tryRunCode(code, sourceURL)
+
+  proc runJsFile*(path: string): string =
+    ## Run a JS file, return its completion value. Raises CarneError.
+    runFile(path)
+
+  proc tryRunJsFile*(path: string):
+      tuple[ok: bool, output: string, error: string] =
+    ## Non-raising `runJsFile`.
+    tryRunFile(path)
+
+  import ./carne/jsnative/[vancode_adapter, parser]
+  import vancode/frontend/ast
+  import pkg/openparser/json
+
+  # The vancode `Ast`/`Node` types returned by `parseJs` (embedders
+  # annotate/inspect results with them).
+  export Ast, Node, parseJavaScript, vancode_adapter
+
+  proc parseJs*(code: string; sourceURL = "script.js";
+      allowTLA = false): Ast =
+    ## Parse JS source into a vancode `Ast` (parse only, nothing
+    ## runs). Raises CarneError with source context on failure.
+    try:
+      parseJavaScript(code, sourceURL, allowTLA)
+    except JsParseError as e:
+      raise newException(CarneError, sourceURL & "\n" &
+        lineContext(code, e.ln, e.col) &
+        "\nError (" & $e.ln & ":" & $e.col & ") " & e.msg)
+
+  proc getAstJson*(a: Ast): string =
+    ## A parsed `Ast` (from `parseJs`) serialized to JSON via
+    ## openparser's `toJson`.
+    toJson(a)

@@ -1,54 +1,33 @@
-# Carne std/ws: async + sync WebSocket client and server via powpow.
+# Native std/ws provider for the vancode JS engine.
 #
-#   const ws = require("std/ws");
-#   const srv = ws.serve(8080, {onMessage: (conn, msg) => conn.send("hi " + msg.data)});
-#   const c = await ws.connect("ws://127.0.0.1:8080/chat");  // -> established handle
-#   c.send("hello");
-#   const c2 = ws.connectSync("ws://127.0.0.1:8080/chat");  // blocks until open
-#   c.close(); ws.close(srv.port);
-#
-# connect returns a Promise for the connection handle: `await
-# ws.connect(url[, handlers])` or `ws.connect(url).then(c => ...)`. The
-# handshake runs on the run's shared powpow loop (no threads), so it
-# composes with timers and std/http. connectSync blocks, pumping the same
-# loop until the handshake completes, then returns an established handle.
-# serve borrows the loop and holds it alive until close (Node semantics).
-# Both connect forms take handshake opts in the same object as the
-# handlers: {headers?, protocols?, timeoutMs?, pingIntervalMs?,
-# idleTimeoutMs?, maxFrameSize?, onOpen?, onMessage?, onClose?, onError?}.
-#
-# Handles are `{send(text[, {binary}]), ping([data]), protocol(), close([code[, reason]])}`.
-# Messages arrive as `{data, isBinary}`; closes as `{code, reason}`;
-# errors as `{message}`. Bodies are UTF-8 strings in v1; binary frames
-# are delivered as strings with isBinary: true, and sent with
-# `send(text, {binary: true})` (no TypedArrays in v1). `ping()` sends a
-# control ping (the peer's pong is answered internally). `protocol()`
-# returns the subprotocol the server selected ("" when none).
-# Server callbacks get `(conn, payload)`, client callbacks just `(payload)`
-# (onOpen takes no arguments).
-# wss:// clients are supported via a per-run shared TLS context with
-# system CAs (same pattern as std/http); serving wss:// needs cert
-# loading and is out of scope in v1.
-#
-# connect() reports handshake failures by rejecting its promise (like
-# std/http fetch); an onError handler fires too when given. Without a
-# promise rejection path (pure handler use with no await/catch), errors
-# with no onError handler become the run's uncaught error. close() is
-# final: no onClose fires for locally-closed connections, and every form
-# of close is idempotent. Pumping the shared loop inside connectSync may
-# run due timers and settle other in-flight work early; that is inherent
-# to a blocking call on a single-threaded loop.
+# WebSocket client + server via powpow, mirroring
+# `src/carne/std/ws.nim` (the JSC version) through the native
+# bridge. connect() returns a real Promise for the handle (settled
+# on open/pre-open failure like the JSC version); connectSync blocks
+# on the loop and throws on failure. Deviations (documented):
+#   - Handshake failures with a promise reject carrying
+#     "connect: ..." like JSC; the run's uncaught error is recorded
+#     only when there is no promise and no onError (JSC rule).
+#   - wss:// serving is out of scope (like JSC v1); wss:// clients
+#     use a per-run shared TLS context with system CAs.
+# Handles are JS objects built by the wrapper factory over
+# internal host procs keyed by conn id; the bound handle is
+# registered back into the entry (wsBindHandle) so server-side
+# callback arguments are identical to the user-held object.
 
-import std/[json, monotimes, strutils, tables, times]
-
-import javascriptcore
+import std/[monotimes, strutils, tables, times]
 
 import powpow/proto/ws
-from powpow/loop import addTimer, poll, stop
+import powpow/loop
 from powpow/net/tls import SslContext, newClientTlsContext
 
+import vancode/abi/value
+import vancode/abi/instr
+from vancode/frontend/symbols import paramDef, ttyAny, ttyFloat, ttyString
+import vancode/ffi/client
+
 import ../bridge
-import ../modules
+import ../jsnative/promises as jsPromises
 
 const
   DefaultWsTimeoutMs = 10_000
@@ -61,52 +40,59 @@ type
     msg: string
 
   ConnEntry = object
-    ctx: JSContextRef
-    rt: Runtime
+    process: ProcessState
     ws: WsConnection
-    handle: JSObjectRef
-    onOpen, onMessage, onClose, onError: JSObjectRef
-    resolveFn, rejectFn: JSObjectRef
+    handle: Value
+    id: int
+    onOpen, onMessage, onClose, onError: Value
     serverKey: pointer
     closing: bool
     closed: bool
     openOk: bool
     sync: SyncState
+    promise: Value
+      ## Client connect promise (empty for server conns and
+      ## connectSync dials); settled at the JSC points.
 
   ServerEntry = object
-    ctx: JSContextRef
-    rt: Runtime
+    process: ProcessState
     server: WsServer
-    onOpen, onMessage, onClose, onError: JSObjectRef
+    onOpen, onMessage, onClose, onError: Value
     port: int
     host: string
+    moduleId: uint32
+
+  WsConnectOpts = object
+    headers: seq[(string, string)]
+    protocols: seq[string]
+    timeoutMs: int
+    pingIntervalMs: int
+    idleTimeoutMs: int
+    maxFrameSize: int
 
 var wsConns {.threadvar.}: Table[pointer, ConnEntry]
 var wsServers {.threadvar.}: Table[pointer, ServerEntry]
 var wsTlsCtxs {.threadvar.}: Table[pointer, SslContext]
-  ## One shared client TLS context per run for wss:// connects, freed
-  ## from the table by closeAllWs at teardown (the context itself is GC'd).
-
 var wsFireDepth {.threadvar.}: int
-  ## >0 while a user callback runs inside a powpow dispatcher. Destroying
-  ## a server synchronously at that point crashes powpow's in-progress
-  ## dispatch (its close frame path touches ws.conn after notifyClose
-  ## returns); close(port) defers the server close to the next loop turn
-  ## instead (see queueServerClose).
 var wsClosing {.threadvar.}: seq[WsServer]
-  ## Servers with deferred closes outstanding (see queueServerClose).
+var nextWsConnId {.threadvar.}: int
+var wsFactoryCache {.threadvar.}: tuple[process: ProcessState,
+  factory: Value]
 
-proc decPending(rt: Runtime) =
-  dec rt.pending
-  if rt.pending <= 0 and not rt.exitRequested:
-    rt.pending = 0
-    rt.loop.stop()
+proc wsErr(msg: string): ref CatchableError =
+  newException(CatchableError, msg)
 
-proc tlsCtxFor(rt: Runtime): SslContext =
-  ## The run's shared client TLS context for wss://, created lazily on
-  ## first use. nil when OpenSSL init fails (callers throw for wss://).
-  ## Plain-ws runs never pay OpenSSL init.
-  let key = cast[pointer](rt)
+proc ensureLoop(p: ProcessState): Loop =
+  if p.loop == nil:
+    p.loop = newLoop()
+  p.loop
+
+proc isFunctionValue(v: Value): bool =
+  isCell(v) and kindOfCell(v) == cellFunction
+
+proc tlsCtxFor(p: ProcessState): SslContext =
+  ## The run's shared client TLS context, created lazily.
+  let key = cast[pointer](p)
   if wsTlsCtxs.hasKey(key):
     return wsTlsCtxs[key]
   try:
@@ -115,83 +101,38 @@ proc tlsCtxFor(rt: Runtime): SslContext =
     result = nil
   wsTlsCtxs[key] = result
 
-proc fireCb(c: JSContextRef; rt: Runtime; fn: JSObjectRef;
-    args: varargs[JSValueRef]) =
-  ## Calls one user callback; a JS throw becomes the run's uncaught error.
-  if fn == nil:
-    return
-  var ex: JSValueRef = nil
+proc fireWsCb(p: ProcessState, fn: Value, args: seq[Value]) =
   inc wsFireDepth
   try:
-    if args.len == 0:
-      discard JSObjectCallAsFunction(c, fn, nil, 0, nil, addr ex)
-    else:
-      var argv = newSeq[JSValueRef](args.len)
-      for i in 0 ..< args.len:
-        argv[i] = args[i]
-      discard JSObjectCallAsFunction(c, fn, nil, csize_t(args.len),
-        addr argv[0], addr ex)
+    fireJsCallback(p, fn, args)
   finally:
     dec wsFireDepth
-  if ex != nil:
-    if rt.uncaught.len == 0:
-      rt.uncaught = valueToString(c, ex)
-      rt.exitCode = 1
-
-proc unprotectHandlers(ctx: JSContextRef; fns: varargs[JSObjectRef]) =
-  for f in fns:
-    if f != nil:
-      JSValueUnprotect(ctx, f)
 
 proc cleanupConn(key: pointer) =
-  ## Releases one pending slot and drops the entry with all its protected
-  ## JS refs. Safe to call twice (closed flag) and safe with missing keys
-  ## (late powpow events after teardown).
+  ## Releases one pending slot and drops the entry (idempotent).
   if not wsConns.hasKey(key):
     return
   var e = wsConns[key]
-  let c = e.ctx
-  let h = e.handle
-  let fns = [e.onOpen, e.onMessage, e.onClose, e.onError,
-    e.resolveFn, e.rejectFn]
+  let p = e.process
+  wsConns.del(key)
   if not e.closed:
     e.closed = true
-    wsConns[key] = e
-    decPending(e.rt)
-  wsConns.del(key)
-  if h != nil:
-    JSValueUnprotect(c, h)
-  unprotectHandlers(c, fns[0], fns[1], fns[2], fns[3], fns[4], fns[5])
+    decPendingWork(p)
 
-proc settleResolve(c: JSContextRef; res, rej: JSObjectRef; val: JSValueRef) =
-  ## Resolves a connect() promise with the handle; settle fns are consumed.
-  if res == nil:
-    return
-  var ex: JSValueRef = nil
-  var a = val
-  discard JSObjectCallAsFunction(c, res, nil, 1, addr a, addr ex)
-  JSValueUnprotect(c, res)
-  if rej != nil:
-    JSValueUnprotect(c, rej)
+proc findConnById(id: int): pointer =
+  for k, e in wsConns.pairs:
+    if e.id == id:
+      return k
+  nil
 
-proc settleReject(c: JSContextRef; res, rej: JSObjectRef; msg: string) =
-  ## Rejects a connect() promise with an Error; settle fns are consumed.
-  if rej == nil:
-    if res != nil:
-      JSValueUnprotect(c, res)
-    return
-  var ex: JSValueRef = nil
-  let msgV = toJS(c, msg)
-  let errObj = JSObjectMakeError(c, 1, unsafeAddr msgV, addr ex)
-  var arg = if errObj != nil: errObj else: msgV
-  discard JSObjectCallAsFunction(c, rej, nil, 1, addr arg, addr ex)
-  if res != nil:
-    JSValueUnprotect(c, res)
-  JSValueUnprotect(c, rej)
+proc recordAsyncThrown(p: ProcessState, msg: string) =
+  if not p.hasAsyncThrown and not p.hasTimerThrown:
+    p.hasAsyncThrown = true
+    p.firstAsyncThrown = makeError(p.rt, "Error", msg)
 
 proc failAsync(key: pointer; msg: string) =
-  ## Terminal pre-open failure on the async path: releases the slot, keeps
-  ## the entry so send/close report "closed", notifies sync waiters.
+  ## Terminal pre-open failure: releases the slot, keeps the entry
+  ## so send/close report "closed", notifies sync waiters.
   if not wsConns.hasKey(key):
     return
   var e = wsConns[key]
@@ -199,17 +140,38 @@ proc failAsync(key: pointer; msg: string) =
     e.sync.done = true
     e.sync.ok = false
     e.sync.msg = msg
-  let c = e.ctx
-  let res = e.resolveFn
-  let rej = e.rejectFn
-  e.resolveFn = nil
-  e.rejectFn = nil
-  if not e.closed:
-    e.closed = true
-    decPending(e.rt)
+  let wasClosed = e.closed
+  let promise = e.promise
+  e.promise = emptyValue()
+  e.closed = true
   wsConns[key] = e
-  if res != nil or rej != nil:
-    settleReject(c, res, rej, "connect: " & msg)
+  if not isEmpty(promise):
+    # Settle before releasing the pending slot (see tcp failDial).
+    jsPromises.settlePromise(e.process, e.process.rt, promise, true,
+      makeError(e.process.rt, "Error", "connect: " & msg))
+  if not wasClosed:
+    decPendingWork(e.process)
+
+proc msgObject(p: ProcessState; data: openArray[byte];
+    isBinary: bool): Value =
+  var s = newString(data.len)
+  if data.len > 0:
+    copyMem(addr s[0], unsafeAddr data[0], data.len)
+  var t = initOrderedTable[string, HostValue]()
+  t["data"] = hvString(s)
+  t["isBinary"] = hvBool(isBinary)
+  fromHostValue(p.rt, hvObject(t))
+
+proc evObject(p: ProcessState; code: int; reason: string): Value =
+  var t = initOrderedTable[string, HostValue]()
+  t["code"] = hvInt(int64(code))
+  t["reason"] = hvString(reason)
+  fromHostValue(p.rt, hvObject(t))
+
+proc errObject(p: ProcessState; msg: string): Value =
+  var t = initOrderedTable[string, HostValue]()
+  t["message"] = hvString(msg)
+  fromHostValue(p.rt, hvObject(t))
 
 proc wsOnOpen(ws: WsConnection) {.gcsafe.} =
   ## powpow dispatch: loop thread is the JS thread (borrowed loop).
@@ -222,70 +184,57 @@ proc wsOnOpen(ws: WsConnection) {.gcsafe.} =
         discard
       return
     var e = wsConns[key]
+    let p = e.process
     if e.closing:
-      # close() was called while the handshake was in flight. Clear the
-      # settle fns first so cleanupConn does not unprotect them out from
-      # under the settle below.
-      let c = e.ctx
-      let res = e.resolveFn
-      let rej = e.rejectFn
-      e.resolveFn = nil
-      e.rejectFn = nil
-      wsConns[key] = e
+      let promise = e.promise
+      let syncSt = e.sync
+      if not (syncSt != nil and not syncSt.done) and
+          not isEmpty(promise):
+        # Settle before cleanup releases the pending slot.
+        jsPromises.settlePromise(p, p.rt, promise, true,
+          makeError(p.rt, "Error", "connect: connection closed"))
       cleanupConn(key)
       try:
         ws.closeWs(1000, "")
       except CatchableError:
         discard
-      if e.sync != nil and not e.sync.done:
-        e.sync.done = true
-        e.sync.ok = false
-        e.sync.msg = "connection closed"
-      elif res != nil or rej != nil:
-        settleReject(c, res, rej, "connect: connection closed")
+      if syncSt != nil and not syncSt.done:
+        syncSt.done = true
+        syncSt.ok = false
+        syncSt.msg = "connection closed"
       return
     if e.sync != nil and not e.sync.done:
       e.sync.done = true
       e.sync.ok = true
-    # Ready for send: client conns open here; server-side entries are
-    # created open (see serve).
     e.openOk = true
-    let c = e.ctx
-    let res = e.resolveFn
-    let rej = e.rejectFn
-    let handle = e.handle
-    e.resolveFn = nil
-    e.rejectFn = nil
     wsConns[key] = e
-    if res != nil or rej != nil:
-      settleResolve(c, res, rej, handle)
+    if e.serverKey == nil and not isEmpty(e.promise):
+      jsPromises.settlePromise(p, p.rt, e.promise, false, e.handle)
     if e.serverKey == nil:
-      fireCb(e.ctx, e.rt, e.onOpen)
+      fireWsCb(p, e.onOpen, @[])
     else:
-      fireCb(e.ctx, e.rt, e.onOpen, e.handle)
+      fireWsCb(p, e.onOpen, @[e.handle])
 
 proc wsOnMessage(ws: WsConnection; kind: WsFrameKind;
     data: openArray[byte]) {.gcsafe.} =
-  ## Only complete text/binary messages arrive here: powpow reassembles
-  ## fragments, auto-pongs pings and answers closes internally.
+  ## Only complete text/binary messages arrive here: powpow
+  ## reassembles fragments, auto-pongs pings and answers closes.
   {.cast(gcsafe).}:
     let key = cast[pointer](ws)
     if not wsConns.hasKey(key):
       return
     let e = wsConns[key]
-    if e.closing or e.onMessage == nil:
+    if e.closing or not isFunctionValue(e.onMessage):
       return
-    var s = newString(data.len)
-    if data.len > 0:
-      copyMem(addr s[0], unsafeAddr data[0], data.len)
-    let msg = jsonToJS(e.ctx,
-      %*{"data": s, "isBinary": kind == wsBinary})
-    if msg == nil:
-      return
+    let p = e.process
+    let rt = p.rt
+    let msg = msgObject(p, data, kind == wsBinary)
+    discard pushRoot(rt, msg)
     if e.serverKey == nil:
-      fireCb(e.ctx, e.rt, e.onMessage, msg)
+      fireWsCb(p, e.onMessage, @[msg])
     else:
-      fireCb(e.ctx, e.rt, e.onMessage, e.handle, msg)
+      fireWsCb(p, e.onMessage, @[e.handle, msg])
+    discard popRoot(rt)
 
 proc wsOnClose(ws: WsConnection; code: int; reason: string) {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -295,30 +244,29 @@ proc wsOnClose(ws: WsConnection; code: int; reason: string) {.gcsafe.} =
     var ne = wsConns[key]
     let wasClosing = ne.closing
     let sync = ne.sync
-    let c = ne.ctx
-    let res = ne.resolveFn
-    let rej = ne.rejectFn
-    ne.resolveFn = nil
-    ne.rejectFn = nil
-    wsConns[key] = ne
+    let p = ne.process
+    if not wasClosing and (sync == nil or sync.done) and
+        ne.serverKey == nil and not isEmpty(ne.promise):
+      # Settle before cleanup releases the pending slot.
+      jsPromises.settlePromise(p, p.rt, ne.promise, true,
+        makeError(p.rt, "Error",
+          "connect: connection closed before open"))
     cleanupConn(key)
     if sync != nil and not sync.done:
       sync.done = true
       sync.ok = false
       sync.msg = "connection closed before open"
       return
-    if res != nil or rej != nil:
-      settleReject(c, res, rej, "connect: connection closed before open")
-      return
     if wasClosing:
       return
-    let ev = jsonToJS(ne.ctx, %*{"code": code, "reason": reason})
-    if ev == nil:
-      return
+    let rt = p.rt
+    let ev = evObject(p, code, reason)
+    discard pushRoot(rt, ev)
     if ne.serverKey == nil:
-      fireCb(ne.ctx, ne.rt, ne.onClose, ev)
+      fireWsCb(p, ne.onClose, @[ev])
     else:
-      fireCb(ne.ctx, ne.rt, ne.onClose, ne.handle, ev)
+      fireWsCb(p, ne.onClose, @[ne.handle, ev])
+    discard popRoot(rt)
 
 proc wsOnError(ws: WsConnection; err: string) {.gcsafe.} =
   {.cast(gcsafe).}:
@@ -326,411 +274,240 @@ proc wsOnError(ws: WsConnection; err: string) {.gcsafe.} =
     if not wsConns.hasKey(key):
       return
     var e = wsConns[key]
+    let p = e.process
     if e.closing:
-      let c = e.ctx
-      let res = e.resolveFn
-      let rej = e.rejectFn
-      e.resolveFn = nil
-      e.rejectFn = nil
-      wsConns[key] = e
+      let promise = e.promise
+      let syncSt = e.sync
+      if not (syncSt != nil and not syncSt.done) and
+          not isEmpty(promise):
+        # Settle before cleanup releases the pending slot.
+        jsPromises.settlePromise(p, p.rt, promise, true,
+          makeError(p.rt, "Error", "connect: " & err))
       cleanupConn(key)
-      if e.sync != nil and not e.sync.done:
-        e.sync.done = true
-        e.sync.ok = false
-        e.sync.msg = err
-      elif res != nil or rej != nil:
-        settleReject(c, res, rej, "connect: " & err)
+      if syncSt != nil and not syncSt.done:
+        syncSt.done = true
+        syncSt.ok = false
+        syncSt.msg = err
       return
     if not ws.isEstablished():
       # Pre-open failure (DNS, TCP refused, bad handshake): terminal.
       let sync = e.sync
-      let c = e.ctx
-      let r = e.rt
-      let sk = e.serverKey
       let errFn = e.onError
-      let hadPromise = e.resolveFn != nil or e.rejectFn != nil
+      let sk = e.serverKey
+      let handle = e.handle
       failAsync(key, err)
       if sync != nil:
         return
-      if errFn != nil:
-        let ev = jsonToJS(c, %*{"message": err})
-        if ev == nil:
-          return
+      if isFunctionValue(errFn):
+        let rt = p.rt
+        let ev = errObject(p, err)
+        discard pushRoot(rt, ev)
         if sk == nil:
-          fireCb(c, r, errFn, ev)
+          fireWsCb(p, errFn, @[ev])
         else:
-          fireCb(c, r, errFn, wsConns[key].handle, ev)
-      elif not hadPromise and r.uncaught.len == 0:
+          fireWsCb(p, errFn, @[handle, ev])
+        discard popRoot(rt)
+      elif isEmpty(e.promise):
         # No promise and no handler: nowhere else to report (with a
-        # promise, the rejection carries it, like std/http fetch).
-        r.uncaught = "ws: " & err
-        r.exitCode = 1
+        # promise, the rejection carries it, like JSC).
+        recordAsyncThrown(p, "ws: " & err)
       return
-    # Post-open transport error: report, keep the conn (a close follows).
-    if e.onError != nil:
-      let ev = jsonToJS(e.ctx, %*{"message": err})
-      if ev == nil:
-        return
+    # Post-open transport error: report, keep the conn (close follows).
+    if isFunctionValue(e.onError):
+      let rt = p.rt
+      let ev = errObject(p, err)
+      discard pushRoot(rt, ev)
       if e.serverKey == nil:
-        fireCb(e.ctx, e.rt, e.onError, ev)
+        fireWsCb(p, e.onError, @[ev])
       else:
-        fireCb(e.ctx, e.rt, e.onError, e.handle, ev)
-    elif e.rt.uncaught.len == 0:
-      e.rt.uncaught = "ws: " & err
-      e.rt.exitCode = 1
-
-proc readOneFn(ctx: JSContextRef; obj: JSValueRef; key, name: string;
-    exception: ptr JSValueRef; ok: var bool;
-    docBlock = ""): JSObjectRef =
-  ## Reads one optional handler fn; nil for absent/undefined. Protects the
-  ## result. ok=false with a JS throw on anything else.
-  template oerr(msg: string): untyped =
-    throwError(ctx,
-      (if docBlock.len > 0: docBlock & "\n" else: "") & msg, exception)
-  result = nil
-  ok = true
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    oerr(name & ": handlers." & key & " " & err)
-    ok = false
-    return
-  if f.kind == nvkUndefined:
-    return
-  if f.kind != nvkFunction:
-    oerr(name & ": handlers." & key & " is not a function, got " &
-      jsTypeName(f.kind))
-    ok = false
-    return
-  result = f.raw
-  JSValueProtect(ctx, result)
-
-proc readHandlers(ctx: JSContextRef; obj: JSValueRef; name: string;
-    exception: ptr JSValueRef; onOpen, onMessage, onClose,
-    onError: var JSObjectRef; docBlock = ""): bool =
-  ## Reads optional {onOpen?, onMessage?, onClose?, onError?} handler fns.
-  ## nil obj means absent. True on success.
-  onOpen = nil
-  onMessage = nil
-  onClose = nil
-  onError = nil
-  if obj == nil:
-    return true
-  var ok = false
-  onOpen = readOneFn(ctx, obj, "onOpen", name, exception, ok, docBlock)
-  if not ok:
-    return false
-  onMessage = readOneFn(ctx, obj, "onMessage", name, exception, ok,
-    docBlock)
-  if not ok:
-    unprotectHandlers(ctx, onOpen)
-    return false
-  onClose = readOneFn(ctx, obj, "onClose", name, exception, ok, docBlock)
-  if not ok:
-    unprotectHandlers(ctx, onOpen, onMessage)
-    return false
-  onError = readOneFn(ctx, obj, "onError", name, exception, ok, docBlock)
-  if not ok:
-    unprotectHandlers(ctx, onOpen, onMessage, onClose)
-    return false
-  true
-
-proc findConnByHandle(handle: JSObjectRef): pointer =
-  for k, e in wsConns.pairs:
-    if e.handle == handle:
-      return k
-  nil
-
-registerFn(ctx, connSend(text: string, optsObj ?: JSObjectRef)):
-  ## conn.send(text[, {binary}]): thisObject is the handle created by connect/serve.
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "send: called on an invalid connection", exception)
-    return nil
-  let key = findConnByHandle(thisObject)
-  if key == nil:
-    throwError(ctx, "send: connection is closed", exception)
-    return nil
-  let e = wsConns[key]
-  if e.closing or e.closed or e.ws == nil or not e.openOk:
-    throwError(ctx, "send: connection is closed", exception)
-    return nil
-  var binary = false
-  if optsObj != nil:
-    var berr = ""
-    let b = getField(ctx, optsObj, "binary", berr)
-    if berr != "":
-      throwError(ctx, "send: options.binary " & berr, exception)
-      return nil
-    if b.kind == nvkBool:
-      binary = b.b
-    elif b.kind != nvkUndefined:
-      throwError(ctx, "send: options.binary must be a boolean", exception)
-      return nil
-  try:
-    if binary:
-      # Strings are UTF-8 bytes on the wire here (no TypedArrays in v1).
-      if text.len > 0:
-        e.ws.sendBinary(text.toOpenArrayByte(0, text.high))
-      else:
-        e.ws.sendBinary([])
+        fireWsCb(p, e.onError, @[e.handle, ev])
+      discard popRoot(rt)
     else:
-      e.ws.sendMessage(text)
-  except CatchableError as err:
-    throwError(ctx, "send: " & err.msg, exception)
-    return nil
-  toJS(ctx, true)
+      recordAsyncThrown(p, "ws: " & err)
 
-registerFn(ctx, connClose(code: default(int64, 1000), reason ?: string)):
-  ## conn.close([code[, reason]]): final, idempotent; the pending slot is
-  ## released when the close lands (or at teardown).
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "close: called on an invalid connection", exception)
-    return nil
-  let key = findConnByHandle(thisObject)
-  if key == nil:
-    return toJS(ctx, true)
-  var e = wsConns[key]
-  if code < 1000 or code > 4999:
-    throwError(ctx, "close: code must be 1000..4999", exception)
-    return nil
-  let codeNum = int(code)
-  if e.ws == nil or e.ws.conn == nil:
-    # Nothing on the wire yet: no close event will ever arrive, so release
-    # now. A late loop.connect still lands safely: its dispatcher finds a
-    # missing entry and shuts the conn down. A pending connect() promise
-    # rejects: the user closed before open.
-    let c = e.ctx
-    let res = e.resolveFn
-    let rej = e.rejectFn
-    e.resolveFn = nil
-    e.rejectFn = nil
-    wsConns[key] = e
-    cleanupConn(key)
-    if res != nil or rej != nil:
-      settleReject(c, res, rej, "connect: connection closed")
-    return toJS(ctx, true)
-  e.closing = true
-  wsConns[key] = e
-  try:
-    e.ws.closeWs(codeNum, reason)
-  except CatchableError:
-    discard
-  toJS(ctx, true)
+proc readHandlers(rt: Runtime, handlersObj: Value, name: string;
+    onOpen, onMessage, onClose, onError: var Value) =
+  ## Reads optional {onOpen?, onMessage?, onClose?, onError?} handler
+  ## fns from a raw object. Raises CatchableError with bare messages.
+  onOpen = emptyValue()
+  onMessage = emptyValue()
+  onClose = emptyValue()
+  onError = emptyValue()
+  if isEmpty(handlersObj) or isUndefined(handlersObj) or
+      isNull(handlersObj):
+    return
+  if not isObjectValue(handlersObj):
+    raise wsErr("type mismatch parameter: `handlers`. Got `" &
+      valueTypeName(rt, handlersObj) & "`, expected `object`")
+  proc one(key: string): Value =
+    let f = getProp(rt, handlersObj, key)
+    if isEmpty(f) or isUndefined(f):
+      return emptyValue()
+    if not isFunctionValue(f):
+      raise wsErr(name & ": handlers." & key &
+        " is not a function, got " & valueTypeName(rt, f))
+    f
+  onOpen = one("onOpen")
+  onMessage = one("onMessage")
+  onClose = one("onClose")
+  onError = one("onError")
 
-registerFn(ctx, connPing(data ?: string)):
-  ## conn.ping([data]): send a control ping; the peer's pong is answered internally.
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "ping: called on an invalid connection", exception)
-    return nil
-  let key = findConnByHandle(thisObject)
-  if key == nil:
-    throwError(ctx, "ping: connection is closed", exception)
-    return nil
-  let e = wsConns[key]
-  if e.closing or e.closed or e.ws == nil or not e.openOk:
-    throwError(ctx, "ping: connection is closed", exception)
-    return nil
-  try:
-    if data.len > 0:
-      e.ws.sendPing(data.toOpenArrayByte(0, data.high))
-    else:
-      e.ws.sendPing()
-  except CatchableError as err:
-    throwError(ctx, "ping: " & err.msg, exception)
-    return nil
-  toJS(ctx, true)
+proc rootHandlers(p: ProcessState, rt: Runtime;
+    fns: varargs[Value]) =
+  for f in fns:
+    if isFunctionValue(f):
+      rootAsyncValue(p, rt, f)
 
-registerFn(ctx, connProtocol()):
-  ## conn.protocol(): the subprotocol the server selected ("" when none).
-  if thisObject == nil or not JSValueIsObject(ctx, thisObject):
-    throwError(ctx, "protocol: called on an invalid connection", exception)
-    return nil
-  let key = findConnByHandle(thisObject)
-  if key == nil:
-    throwError(ctx, "protocol: connection is closed", exception)
-    return nil
-  let e = wsConns[key]
-  if e.ws == nil:
-    throwError(ctx, "protocol: connection is closed", exception)
-    return nil
-  var proto = ""
-  try:
-    proto = e.ws.getProtocol()
-  except CatchableError as err:
-    throwError(ctx, "protocol: " & err.msg, exception)
-    return nil
-  toJS(ctx, proto)
+proc wsFactory(p: ProcessState, moduleId: uint32): Value =
+  ## The wrapper-source `__wsHandle` factory for this run's module.
+  if wsFactoryCache.process == p and
+      not isEmpty(wsFactoryCache.factory):
+    return wsFactoryCache.factory
+  let rt = p.rt
+  let modObj = moduleNamespace(rt, uint64(moduleId))
+  let exportsObj = getProp(rt, modObj, "exports")
+  let f = getProp(rt, exportsObj, "__wsHandle")
+  wsFactoryCache = (p, f)
+  if not isEmpty(f):
+    rootAsyncValue(p, rt, f)
+  f
 
-proc makeConnHandle(ctx: JSContextRef; exception: ptr JSValueRef): JSObjectRef =
-  ## Fresh `{send, ping, protocol, close}` handle; caller protects it
-  ## via the entry.
-  result = newObject(ctx)
-  var ex: JSValueRef = nil
-  setProp(ctx, result, "send", makeFunction(ctx, "send", connSend),
-    addr ex)
-  if ex != nil:
-    throwError(ctx, "ws: could not create connection handle", exception)
-    return nil
-  setProp(ctx, result, "ping", makeFunction(ctx, "ping", connPing),
-    addr ex)
-  if ex != nil:
-    throwError(ctx, "ws: could not create connection handle", exception)
-    return nil
-  setProp(ctx, result, "protocol", makeFunction(ctx, "protocol",
-    connProtocol), addr ex)
-  if ex != nil:
-    throwError(ctx, "ws: could not create connection handle", exception)
-    return nil
-  setProp(ctx, result, "close", makeFunction(ctx, "close", connClose),
-    addr ex)
-  if ex != nil:
-    throwError(ctx, "ws: could not create connection handle", exception)
-    return nil
-
-proc insertConn(ctx: JSContextRef; rt: Runtime; ws: WsConnection;
-    serverKey: pointer; onOpen, onMessage, onClose, onError: JSObjectRef;
-    resolveFn, rejectFn: JSObjectRef; sync: SyncState;
-    exception: ptr JSValueRef): JSObjectRef =
-  ## Builds the handle, protects everything, registers the entry and holds
-  ## one pending slot. Settle fns arrive pre-protected (ownership moves
-  ## here). Nil on failure (everything already unprotected).
-  let handle = makeConnHandle(ctx, exception)
-  if handle == nil:
-    unprotectHandlers(ctx, onOpen, onMessage, onClose, onError,
-      resolveFn, rejectFn)
-    return nil
-  JSValueProtect(ctx, handle)
-  let key = cast[pointer](ws)
-  wsConns[key] = ConnEntry(ctx: ctx, rt: rt, ws: ws, handle: handle,
-    onOpen: onOpen, onMessage: onMessage, onClose: onClose,
-    onError: onError, resolveFn: resolveFn, rejectFn: rejectFn,
-    serverKey: serverKey, closing: false, closed: false,
-    openOk: false, sync: sync)
-  inc rt.pending
+proc makeHandle(p: ProcessState, moduleId: uint32, id: int): Value =
+  ## Builds a JS conn handle via the wrapper factory (which also
+  ## binds it into the entry through wsBindHandle). Empty on failure.
+  let rt = p.rt
+  let factory = wsFactory(p, moduleId)
+  if isEmpty(factory) or p.executor == nil:
+    return emptyValue()
+  var infoT = initOrderedTable[string, HostValue]()
+  infoT["id"] = hvInt(int64(id))
+  let infoV = fromHostValue(rt, hvObject(infoT))
+  discard pushRoot(rt, infoV)
+  var argArr: array[1, Value]
+  argArr[0] = infoV
+  let (handle, status) = p.executor(factory,
+    cast[ptr UncheckedArray[Value]](unsafeAddr argArr[0]), 1,
+    undefinedValue())
+  discard popRoot(rt)
+  if not isRunOk(status) or isEmpty(handle):
+    return emptyValue()
   handle
 
-type
-  WsConnectOpts = object
-    headers: seq[(string, string)]
-    protocols: seq[string]
-    timeoutMs: int
-    pingIntervalMs: int
-    idleTimeoutMs: int
-    maxFrameSize: int
+proc insertConn(p: ProcessState; ws: WsConnection;
+    serverKey: pointer; onOpen, onMessage, onClose, onError: Value;
+    sync: SyncState; moduleId: uint32;
+    connId: int; promise: Value = emptyValue()): Value =
+  ## Registers the entry and builds its handle. The pending slot is
+  ## held by the caller for client dials; server conns ride the
+  ## server slot (no inc here, matching the JSC serve path).
+  let handle = makeHandle(p, moduleId, connId)
+  if isEmpty(handle):
+    recordAsyncThrown(p, "ws: could not create connection handle")
+    try:
+      ws.closeWs(1011, "")
+    except CatchableError:
+      discard
+    return emptyValue()
+  rootAsyncValue(p, p.rt, handle)
+  wsConns[cast[pointer](ws)] = ConnEntry(process: p, ws: ws,
+    handle: handle, id: connId, onOpen: onOpen, onMessage: onMessage,
+    onClose: onClose, onError: onError, serverKey: serverKey,
+    closing: false, closed: false, openOk: serverKey != nil,
+    sync: sync, promise: promise)
+  handle
 
 proc defaultConnectOpts(): WsConnectOpts =
   WsConnectOpts(headers: @[], protocols: @[],
     timeoutMs: DefaultWsTimeoutMs, pingIntervalMs: 0, idleTimeoutMs: 0,
     maxFrameSize: DefaultMaxFrameSize)
 
-proc connectOptNum(ctx: JSContextRef; obj: JSValueRef; name, key: string;
+proc connectOptNum(opts: HostValue; name, key: string;
     defaultVal: int; allowZero: bool): int =
-  ## One numeric connect opt, `defaultVal` when absent/undefined. Raises
-  ## on anything malformed (callers turn it into a sync JS throw).
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    raise newException(CatchableError, name & ": options." & key & " " & err)
-  if f.kind == nvkUndefined:
+  ## One numeric connect opt, `defaultVal` when absent/undefined.
+  if opts.kind != hvObject or key notin opts.objVal:
+    return defaultVal
+  let f = opts.objVal[key]
+  if f.kind == hvUndefined:
     return defaultVal
   var v = defaultVal
   case f.kind
-  of nvkInt: v = int(f.i)
-  of nvkFloat: v = int(f.f)
+  of hvInt: v = int(f.intVal)
+  of hvFloat: v = int(f.floatVal)
   else:
-    raise newException(CatchableError,
-      name & ": options." & key & " must be a number")
+    raise wsErr(name & ": options." & key & " must be a number")
   if v < 0 or (v == 0 and not allowZero):
-    raise newException(CatchableError, name & ": options." & key &
+    raise wsErr(name & ": options." & key &
       (if allowZero: " must be >= 0" else: " must be positive"))
   v
 
-proc parseConnectOpts(ctx: JSContextRef; obj: JSValueRef; name: string):
-    WsConnectOpts =
+proc parseConnectOpts(opts: HostValue; name: string): WsConnectOpts =
   ## Reads {headers?, protocols?, timeoutMs?, pingIntervalMs?,
-  ## idleTimeoutMs?, maxFrameSize?} from the connect opts object (which
-  ## may also carry the onXxx handlers — those are read separately).
-  ## Raises on anything malformed. nil obj means all defaults.
+  ## idleTimeoutMs?, maxFrameSize?} (handlers are read separately).
   result = defaultConnectOpts()
-  if obj == nil:
+  if opts.kind in {hvUndefined, hvNull}:
     return
-  result.timeoutMs = connectOptNum(ctx, obj, name, "timeoutMs",
+  if opts.kind != hvObject:
+    raise wsErr("type mismatch parameter: `optsObj`. Got `" &
+      hostTypeName(opts) & "`, expected `object`")
+  result.timeoutMs = connectOptNum(opts, name, "timeoutMs",
     DefaultWsTimeoutMs, false)
-  result.pingIntervalMs = connectOptNum(ctx, obj, name, "pingIntervalMs",
+  result.pingIntervalMs = connectOptNum(opts, name, "pingIntervalMs",
     0, true)
-  result.idleTimeoutMs = connectOptNum(ctx, obj, name, "idleTimeoutMs",
+  result.idleTimeoutMs = connectOptNum(opts, name, "idleTimeoutMs",
     0, true)
-  result.maxFrameSize = connectOptNum(ctx, obj, name, "maxFrameSize",
+  result.maxFrameSize = connectOptNum(opts, name, "maxFrameSize",
     DefaultMaxFrameSize, false)
-  var err = ""
-  let h = getField(ctx, obj, "headers", err)
-  if err != "":
-    raise newException(CatchableError, name & ": options.headers " & err)
-  if h.kind != nvkUndefined:
-    if h.kind != nvkObject:
-      raise newException(CatchableError,
-        name & ": options.headers must be an object")
-    for k, hv in h.obj.pairs:
-      if hv.kind != nvkString:
-        raise newException(CatchableError,
-          name & ": header \"" & k & "\" must be a string")
-      result.headers.add((k, hv.s))
-  let p = getField(ctx, obj, "protocols", err)
-  if err != "":
-    raise newException(CatchableError, name & ": options.protocols " & err)
-  if p.kind != nvkUndefined:
-    if p.kind != nvkArray:
-      raise newException(CatchableError,
-        name & ": options.protocols must be an array of strings")
-    for item in p.arr:
-      if item.kind != nvkString:
-        raise newException(CatchableError,
-          name & ": options.protocols must be an array of strings")
-      let proto = item.s.strip()
-      if proto.len > 0:
-        result.protocols.add(proto)
+  if "headers" in opts.objVal:
+    let h = opts.objVal["headers"]
+    if h.kind != hvUndefined:
+      if h.kind != hvObject:
+        raise wsErr(name & ": options.headers must be an object")
+      for k, hv in h.objVal.pairs:
+        if hv.kind != hvString:
+          raise wsErr(name & ": header \"" & k & "\" must be a string")
+        result.headers.add((k, hv.strVal))
+  if "protocols" in opts.objVal:
+    let pp = opts.objVal["protocols"]
+    if pp.kind != hvUndefined:
+      if pp.kind != hvArray:
+        raise wsErr(name &
+          ": options.protocols must be an array of strings")
+      for item in pp.arrVal:
+        if item.kind != hvString:
+          raise wsErr(name &
+            ": options.protocols must be an array of strings")
+        let proto = item.strVal.strip()
+        if proto.len > 0:
+          result.protocols.add(proto)
 
-proc parseWsTarget(url: string; name: string): tuple[host: string, port: int,
-    path: string, tls: bool] =
-  ## Splits a ws:// or wss:// URL; raises on anything else (callers turn
-  ## it into a sync JS throw).
+proc parseWsTarget(url: string; name: string): tuple[host: string,
+    port: int, path: string, tls: bool] =
+  ## Splits a ws:// or wss:// URL; raises on anything else.
   try:
     let t = parseWsUrl(url)
     (t.host, t.port, t.path, t.tls)
   except WsError as e:
-    raise newException(CatchableError, name & ": " & e.msg)
+    raise wsErr(name & ": " & e.msg)
 
-proc startClient(ctx: JSContextRef; rt: Runtime; url: string; name: string;
-    onOpen, onMessage, onClose, onError: JSObjectRef;
-    resolveFn, rejectFn: JSObjectRef; sync: SyncState; copts: WsConnectOpts;
-    exception: ptr JSValueRef): JSObjectRef =
-  ## Shared connect core: parses the URL, arms connectWs on the run's loop,
-  ## registers the entry. Handlers and settle fns are consumed (protected
-  ## or freed) here.
-  var host, path: string
-  var port: int
-  var tls = false
-  try:
-    (host, port, path, tls) = parseWsTarget(url, name)
-  except CatchableError as e:
-    unprotectHandlers(ctx, onOpen, onMessage, onClose, onError,
-      resolveFn, rejectFn)
-    throwError(ctx, e.msg, exception)
-    return nil
+proc startClient(p: ProcessState; rt: Runtime; url: string;
+    name: string; onOpen, onMessage, onClose, onError: Value;
+    sync: SyncState; copts: WsConnectOpts;
+    moduleId: uint32): tuple[info: HostValue, promise: Value] =
+  ## Shared connect core: parses the URL, arms connectWs on the
+  ## run's loop, registers the entry. Returns the handle info
+  ## {id} for the JS factory plus the connect promise (empty for
+  ## sync dials). Raises on sync setup failure.
+  let (host, port, path, tls) = parseWsTarget(url, name)
   var tlsCtx: SslContext = nil
   if tls:
-    tlsCtx = tlsCtxFor(rt)
+    tlsCtx = tlsCtxFor(p)
     if tlsCtx == nil:
-      unprotectHandlers(ctx, onOpen, onMessage, onClose, onError,
-        resolveFn, rejectFn)
-      throwError(ctx,
-        name & ": wss:// needs a TLS context (OpenSSL init failed)",
-        exception)
-      return nil
-  let loop = rt.ensureLoop()
+      raise wsErr(name &
+        ": wss:// needs a TLS context (OpenSSL init failed)")
+  let lp = ensureLoop(p)
   var ws: WsConnection
   try:
-    ws = connectWs(loop, host, port, path, host, onOpen = wsOnOpen,
+    ws = connectWs(lp, host, port, path, host, onOpen = wsOnOpen,
       onMessage = wsOnMessage, onClose = wsOnClose, onError = wsOnError,
       maxFrameSize = copts.maxFrameSize,
       handshakeTimeoutMs = copts.timeoutMs, tlsCtx = tlsCtx,
@@ -738,21 +515,29 @@ proc startClient(ctx: JSContextRef; rt: Runtime; url: string; name: string;
       pingIntervalMs = copts.pingIntervalMs,
       idleTimeoutMs = copts.idleTimeoutMs)
   except CatchableError as e:
-    unprotectHandlers(ctx, onOpen, onMessage, onClose, onError,
-      resolveFn, rejectFn)
-    throwError(ctx, name & ": " & e.msg, exception)
-    return nil
-  insertConn(ctx, rt, ws, nil, onOpen, onMessage, onClose, onError,
-    resolveFn, rejectFn, sync, exception)
+    raise wsErr(name & ": " & e.msg)
+  inc nextWsConnId
+  let connId = nextWsConnId
+  rootHandlers(p, rt, onOpen, onMessage, onClose, onError)
+  var promise = emptyValue()
+  if sync == nil:
+    promise = jsPromises.newPendingPromise(p, rt)
+  let handle = insertConn(p, ws, nil, onOpen, onMessage, onClose,
+    onError, sync, moduleId, connId, promise)
+  if isEmpty(handle):
+    raise wsErr(name & ": could not create connection handle")
+  inc p.pendingWork
+  var info = initOrderedTable[string, HostValue]()
+  info["id"] = hvInt(int64(connId))
+  (hvObject(info), promise)
 
-proc queueServerClose(rt: Runtime; server: WsServer) =
-  ## Finishes a ws.close(port) whose caller sits inside a user callback:
-  ## the server close runs on the next loop turn, after powpow's dispatch
-  ## stack has unwound. Exactly-once via wsClosing (teardown drains it).
+proc queueServerClose(p: ProcessState; server: WsServer) =
+  ## Finishes a ws.close(port) whose caller sits inside a user
+  ## callback: the close runs on the next loop turn.
   wsClosing.add(server)
   let srv = server
-  let loop = rt.ensureLoop()
-  discard loop.addTimer(1) do (id: int):
+  discard ensureLoop(p).addTimer(1) do (id: int):
+    discard id
     var idx = -1
     for i in 0 ..< wsClosing.len:
       if wsClosing[i] == srv:
@@ -764,102 +549,45 @@ proc queueServerClose(rt: Runtime; server: WsServer) =
         srv.close()
       except CatchableError:
         discard
-proc closeAllWs*() =
-  ## Closes every live server and connection. Runs at runtime teardown with
-  ## entries removed first, so late powpow close events no-op instead of
-  ## calling JS on a dying context. Safe with none live.
-  var skeys: seq[pointer] = @[]
-  for k in wsServers.keys:
-    skeys.add(k)
-  for k in skeys:
-    if not wsServers.hasKey(k):
-      continue
-    let se = wsServers[k]
-    unprotectHandlers(se.ctx, se.onOpen, se.onMessage, se.onClose,
-      se.onError)
-    wsServers.del(k)
-    try:
-      se.server.close()
-    except CatchableError:
-      discard
-    decPending(se.rt)
-  # Deferred closes that never fired (loop drained first): run them now.
-  for srv in wsClosing:
-    try:
-      srv.close()
-    except CatchableError:
-      discard
-  wsClosing.setLen(0)
-  var tkeys: seq[pointer] = @[]
-  for k in wsTlsCtxs.keys:
-    tkeys.add(k)
-  for k in tkeys:
-    wsTlsCtxs.del(k)
-  var ckeys: seq[pointer] = @[]
-  for k in wsConns.keys:
-    ckeys.add(k)
-  for k in ckeys:
-    if not wsConns.hasKey(k):
-      continue
-    let e = wsConns[k]
-    wsConns.del(k)
-    if not e.closed:
-      decPending(e.rt)
-    if e.handle != nil:
-      JSValueUnprotect(e.ctx, e.handle)
-    unprotectHandlers(e.ctx, e.onOpen, e.onMessage, e.onClose, e.onError)
-    if e.ws != nil and e.ws.conn != nil:
-      try:
-        e.ws.closeWs(1000, "")
-      except CatchableError:
-        discard
 
-# Teardown hook: runs at runtime teardown when this module is linked in
-# (binary, or tests that register std/ws). Safe with none live.
-onTeardown.add(closeAllWs)
-
-## Builds the std/ws namespace object.
-init proc(module: Module) =
+bridge.init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn serve(port: int64, hostOrHandlers: JSValueRef,
-        handlers ?: JSObjectRef):
-      ## ws.serve(port[, host], handlers) -> {port, host}
-      if inHttpWorker():
-        throwError(ctx,
-          "serve: ws.serve is not supported in http worker threads",
-          exception)
-        return nil
+    module.registerFn wsServe(port: int64, hostOrHandlers: Value,
+        handlers ?: Value):
+      ## ws.serve(port[, host], handlers) -> {port, host} (internal)
       if port < 1 or port > 65535:
-        throwError(ctx, "serve: port must be 1..65535", exception)
-        return nil
+        return throwError(ctx, "serve: port must be 1..65535", exception)
       let portNum = int(port)
-      let n = int(argumentCount)
       var host = "127.0.0.1"
-      var handlersObj: JSValueRef = nil
-      if n == 2:
-        if not objRefCheck(ctx, hostOrHandlers, "serve", "handlers",
-            docBlock, exception):
-          return nil
+      var handlersObj = emptyValue()
+      if isObjectValue(handlers):
+        if not isStringValue(hostOrHandlers):
+          return throwError(ctx,
+            "type mismatch parameter: `host`. Got `" &
+            valueTypeName(ctx, hostOrHandlers) &
+            "`, expected `string`", exception, "TypeError")
+        host = asString(ctx, hostOrHandlers)
+        handlersObj = handlers
+      elif isObjectValue(hostOrHandlers):
         handlersObj = hostOrHandlers
       else:
-        var herr = ""
-        let h = fromJS(ctx, hostOrHandlers, herr)
-        if herr != "" or h.kind != nvkString:
-          throwTypeMismatch(ctx, "serve", "host",
-            (if herr != "": "unreadable" else: jsTypeName(h.kind)),
-            "string", docBlock, exception)
-          return nil
-        host = h.s
-        handlersObj = handlers
-      var onOpen, onMessage, onClose, onError: JSObjectRef
-      if not readHandlers(ctx, handlersObj, "serve", exception, onOpen,
-          onMessage, onClose, onError, docBlock):
-        return nil
-      let rt = currentRt()
-      var wss = newWsServer(rt.ensureLoop())
-      let c = ctx
-      let r = rt
+        return throwError(ctx,
+          "type mismatch parameter: `handlers`. Got `" &
+          valueTypeName(ctx, hostOrHandlers) &
+          "`, expected `object`", exception, "TypeError")
+      var onOpen, onMessage, onClose, onError: Value
+      try:
+        readHandlers(ctx, handlersObj, "serve", onOpen, onMessage,
+          onClose, onError)
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+      let p = module.ctx.process
+      let rt2 = ctx
+      rootHandlers(p, rt2, onOpen, onMessage, onClose, onError)
+      let moduleId = module.ctx.module.id
+      let lp = ensureLoop(p)
+      var wss = newWsServer(lp)
       let sk = cast[pointer](wss)
       wss.onOpen(proc(ws: WsConnection) {.closure, gcsafe.} =
         {.cast(gcsafe).}:
@@ -870,37 +598,12 @@ init proc(module: Module) =
               discard
             return
           let se = wsServers[sk]
-          # Borrowed fns: each accepted conn protects what it references
-          # (balanced by its cleanupConn); the server entry keeps its own
-          # set for closeAllWs/ws.close.
-          if se.onOpen != nil:
-            JSValueProtect(c, se.onOpen)
-          if se.onMessage != nil:
-            JSValueProtect(c, se.onMessage)
-          if se.onClose != nil:
-            JSValueProtect(c, se.onClose)
-          if se.onError != nil:
-            JSValueProtect(c, se.onError)
-          let handle = makeConnHandle(c, nil)
-          if handle == nil:
-            # Balances the four protects above; the server keeps its own.
-            unprotectHandlers(c, se.onOpen, se.onMessage, se.onClose,
-              se.onError)
-            try:
-              ws.closeWs(1011, "")
-            except CatchableError:
-              discard
+          inc nextWsConnId
+          let handle = insertConn(p, ws, sk, se.onOpen, se.onMessage,
+            se.onClose, se.onError, nil, se.moduleId, nextWsConnId)
+          if isEmpty(handle):
             return
-          JSValueProtect(c, handle)
-          wsConns[cast[pointer](ws)] = ConnEntry(ctx: c, rt: r, ws: ws,
-            handle: handle, onOpen: se.onOpen, onMessage: se.onMessage,
-            onClose: se.onClose, onError: se.onError, serverKey: sk,
-            closing: false, closed: false, openOk: true, sync: nil)
-          # Server-side conns ride the server's pending slot.
           wsOnOpen(ws))
-      # Frame/close/error dispatch comes from the server defaults, copied
-      # onto each accepted conn at upgrade time. The entry is created in
-      # the onOpen closure above, strictly before any of these can fire.
       wss.onMessage(proc(ws: WsConnection; kind: WsFrameKind;
           data: openArray[byte]) {.closure, gcsafe.} =
         {.cast(gcsafe).}:
@@ -913,79 +616,71 @@ init proc(module: Module) =
           gcsafe.} =
         {.cast(gcsafe).}:
           wsOnError(ws, err))
+      wsServers[sk] = ServerEntry(process: p, server: wss,
+        onOpen: onOpen, onMessage: onMessage, onClose: onClose,
+        onError: onError, port: portNum, host: host,
+        moduleId: moduleId)
       try:
         wss.listen(host, portNum)
       except CatchableError as e:
-        unprotectHandlers(ctx, onOpen, onMessage, onClose, onError)
+        wsServers.del(sk)
         try:
           wss.close()
         except CatchableError:
           discard
-        throwError(ctx, "serve: " & e.msg, exception)
-        return nil
-      wsServers[sk] = ServerEntry(ctx: ctx, rt: rt, server: wss,
-        onOpen: onOpen, onMessage: onMessage, onClose: onClose,
-        onError: onError, port: portNum, host: host)
-      inc rt.pending
-      returnJson(ctx, %*{"port": portNum, "host": host}, "serve", exception)
+        return throwError(ctx, "serve: " & e.msg, exception)
+      inc p.pendingWork
+      var info = initOrderedTable[string, HostValue]()
+      info["port"] = hvInt(int64(portNum))
+      info["host"] = hvString(host)
+      toJS(ctx, hvObject(info))
 
-    module.registerFn connect(url: string, handlersObj ?: JSObjectRef):
-      ## ws.connect(url[, {headers?, protocols?, timeoutMs?, pingIntervalMs?, idleTimeoutMs?, maxFrameSize?, ...handlers}]) -> Promise<conn>
-      var onOpen, onMessage, onClose, onError: JSObjectRef
-      if not readHandlers(ctx, handlersObj, "connect", exception, onOpen,
-          onMessage, onClose, onError, docBlock):
-        return nil
+    module.registerFn wsConnect(url: string, handlersObj ?: Value):
+      ## ws.connect(url[, handlers]) -> Promise<conn>
+      var onOpen, onMessage, onClose, onError: Value
+      try:
+        readHandlers(ctx, handlersObj, "connect", onOpen, onMessage,
+          onClose, onError)
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
       var copts: WsConnectOpts
       try:
-        copts = parseConnectOpts(ctx, handlersObj, "connect")
+        copts = parseConnectOpts(toHostValue(ctx, handlersObj),
+          "connect")
       except CatchableError as e:
-        unprotectHandlers(ctx, onOpen, onMessage, onClose, onError)
-        throwError(ctx, e.msg, exception)
-        return nil
-      var resolveFn, rejectFn: JSObjectRef
-      var mkEx: JSValueRef = nil
-      let promise = JSObjectMakeDeferredPromise(ctx, addr resolveFn,
-        addr rejectFn, addr mkEx)
-      if promise == nil or mkEx != nil:
-        unprotectHandlers(ctx, onOpen, onMessage, onClose, onError)
-        throwError(ctx, "connect: could not create promise", exception)
-        return nil
-      JSValueProtect(ctx, resolveFn)
-      JSValueProtect(ctx, rejectFn)
-      let rt = currentRt()
-      let handle = startClient(ctx, rt, url, "connect", onOpen, onMessage,
-        onClose, onError, resolveFn, rejectFn, nil, copts, exception)
-      if handle == nil:
-        JSValueUnprotect(ctx, resolveFn)
-        JSValueUnprotect(ctx, rejectFn)
-        return nil
-      promise
+        return throwError(ctx, e.msg, exception)
+      try:
+        startClient(module.ctx.process, ctx, url, "connect",
+          onOpen, onMessage, onClose, onError, nil, copts,
+          module.ctx.module.id).promise
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
 
-    module.registerFn connectSync(url: string, optsObj ?: JSObjectRef):
-      ## ws.connectSync(url[, {timeoutMs?, ...}]) -> established conn
-      var timeoutMs = DefaultWsTimeoutMs
+    module.registerFn wsConnectSync(url: string, optsObj ?: Value):
+      ## ws.connectSync(url[, opts]) -> established conn (internal)
       var copts = defaultConnectOpts()
-      if optsObj != nil:
-        try:
-          copts = parseConnectOpts(ctx, optsObj, "connectSync")
-        except CatchableError as e:
-          throwError(ctx, e.msg, exception)
-          return nil
-        timeoutMs = copts.timeoutMs
-      var onOpen, onMessage, onClose, onError: JSObjectRef
-      if not readHandlers(ctx, optsObj, "connectSync", exception, onOpen,
-          onMessage, onClose, onError, docBlock):
-        return nil
-      let rt = currentRt()
+      var onOpen, onMessage, onClose, onError: Value
+      try:
+        copts = parseConnectOpts(toHostValue(ctx, optsObj),
+          "connectSync")
+        readHandlers(ctx, optsObj, "connectSync", onOpen, onMessage,
+          onClose, onError)
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+      let timeoutMs = copts.timeoutMs
       let st = SyncState(done: false, ok: false, msg: "")
-      let handle = startClient(ctx, rt, url, "connectSync", onOpen,
-        onMessage, onClose, onError, nil, nil, st, copts, exception)
-      if handle == nil:
-        return nil
-      let loop = rt.ensureLoop()
+      var info: HostValue
+      try:
+        info = startClient(module.ctx.process, ctx, url, "connectSync",
+          onOpen, onMessage, onClose, onError, st, copts,
+          module.ctx.module.id).info
+      except CatchableError as e:
+        return throwError(ctx, e.msg, exception)
+      let p = module.ctx.process
+      let lp = ensureLoop(p)
       let t0 = getMonoTime()
       while not st.done:
-        if rt.exitRequested:
+        if p.exitRequested:
           st.done = true
           st.ok = false
           st.msg = "aborted"
@@ -993,21 +688,13 @@ init proc(module: Module) =
         let elapsed = int(inMilliseconds(getMonoTime() - t0))
         if elapsed >= timeoutMs:
           break
-        loop.poll(min(WsSyncSliceMs, timeoutMs - elapsed))
-      # Detach: late events must not touch the waiter afterwards.
-      let skey = findConnByHandle(handle)
-      if skey != nil and wsConns.hasKey(skey):
-        var ne = wsConns[skey]
-        ne.sync = nil
-        wsConns[skey] = ne
+        lp.poll(min(WsSyncSliceMs, timeoutMs - elapsed))
       if st.ok:
-        return handle
-      # Timeout or async failure: failures already released the slot via
-      # the dispatchers; on timeout close the conn and release it here.
+        return toJS(ctx, info)
       var msg = st.msg
       if msg == "":
         msg = "timed out after " & $timeoutMs & "ms"
-      let ckey = findConnByHandle(handle)
+      let ckey = findConnById(int(info.objVal["id"].intVal))
       if ckey != nil:
         var ne = wsConns[ckey]
         ne.closing = true
@@ -1018,14 +705,113 @@ init proc(module: Module) =
           except CatchableError:
             discard
         cleanupConn(ckey)
-      throwError(ctx, "connectSync: " & msg, exception)
-      nil
+      return throwError(ctx, "connectSync: " & msg, exception)
 
-    module.registerFn close(port: int64):
-      ## ws.close(port) -> bool
+    module.registerFn wsSend(id: int64, text: string,
+        optsObj ?: Value):
+      ## conn.send(text[, {binary}])
+      let key = findConnById(int(id))
+      if key == nil:
+        return throwError(ctx, "send: connection is closed", exception)
+      let e = wsConns[key]
+      if e.closing or e.closed or e.ws == nil or not e.openOk:
+        return throwError(ctx, "send: connection is closed", exception)
+      var binary = false
+      if isObjectValue(optsObj):
+        let snap = toHostValue(ctx, optsObj)
+        if "binary" in snap.objVal:
+          let b = snap.objVal["binary"]
+          if b.kind == hvBool:
+            binary = b.boolVal
+          elif b.kind != hvUndefined:
+            return throwError(ctx,
+              "send: options.binary must be a boolean", exception)
+      try:
+        if binary:
+          if text.len > 0:
+            e.ws.sendBinary(text.toOpenArrayByte(0, text.high))
+          else:
+            e.ws.sendBinary([])
+        else:
+          e.ws.sendMessage(text)
+      except CatchableError as err:
+        return throwError(ctx, "send: " & err.msg, exception)
+      toJS(ctx, true)
+
+    module.registerFn wsPing(id: int64, data ?: string):
+      ## conn.ping([data])
+      let key = findConnById(int(id))
+      if key == nil:
+        return throwError(ctx, "ping: connection is closed", exception)
+      let e = wsConns[key]
+      if e.closing or e.closed or e.ws == nil or not e.openOk:
+        return throwError(ctx, "ping: connection is closed", exception)
+      try:
+        if data.len > 0:
+          e.ws.sendPing(data.toOpenArrayByte(0, data.high))
+        else:
+          e.ws.sendPing()
+      except CatchableError as err:
+        return throwError(ctx, "ping: " & err.msg, exception)
+      toJS(ctx, true)
+
+    module.registerFn wsProtocol(id: int64):
+      ## conn.protocol()
+      let key = findConnById(int(id))
+      if key == nil:
+        return throwError(ctx, "protocol: connection is closed",
+          exception)
+      let e = wsConns[key]
+      if e.ws == nil:
+        return throwError(ctx, "protocol: connection is closed",
+          exception)
+      var proto = ""
+      try:
+        proto = e.ws.getProtocol()
+      except CatchableError as err:
+        return throwError(ctx, "protocol: " & err.msg, exception)
+      toJS(ctx, proto)
+
+    module.registerFn wsCloseConn(id: int64,
+        code: default(int64, 1000), reason ?: string):
+      ## conn.close([code[, reason]])
+      let key = findConnById(int(id))
+      if key == nil:
+        return toJS(ctx, true)
+      var e = wsConns[key]
+      if code < 1000 or code > 4999:
+        return throwError(ctx, "close: code must be 1000..4999",
+          exception)
+      let codeNum = int(code)
+      if e.ws == nil or e.ws.conn == nil:
+        # Nothing on the wire yet: release now (late loop events
+        # find no entry and shut down safely).
+        e.closing = true
+        wsConns[key] = e
+        cleanupConn(key)
+        return toJS(ctx, true)
+      e.closing = true
+      wsConns[key] = e
+      try:
+        e.ws.closeWs(codeNum, reason)
+      except CatchableError:
+        discard
+      toJS(ctx, true)
+
+    module.registerFn wsBindHandle(id: int64, handle: Value):
+      ## Internal: JS factory registers its handle object per entry.
+      let key = findConnById(int(id))
+      if key != nil:
+        var e = wsConns[key]
+        e.handle = handle
+        wsConns[key] = e
+        rootAsyncValue(module.ctx.process, ctx, handle)
+      undefinedValue()
+
+    module.registerFn wsCloseServer(port: int64):
+      ## ws.close(port) -> bool (internal)
       if port < 1 or port > 65535:
-        throwError(ctx, "close: port must be 1..65535", exception)
-        return nil
+        return throwError(ctx, "close: port must be 1..65535", exception)
       let portNum = int(port)
       var skey: pointer = nil
       var found = false
@@ -1035,29 +821,48 @@ init proc(module: Module) =
           found = true
           break
       if not found:
-        throwError(ctx, "close: no server on port " & $portNum, exception)
-        return nil
+        return throwError(ctx, "close: no server on port " & $portNum,
+          exception)
       let se = wsServers[skey]
-      # Server-side conns die with the listener: drop their entries first
-      # so their close events no-op, then close the listener.
+      let p = se.process
       var dead: seq[pointer] = @[]
       for k, e in wsConns.pairs:
         if e.serverKey == skey:
           dead.add(k)
       for k in dead:
         cleanupConn(k)
-      unprotectHandlers(se.ctx, se.onOpen, se.onMessage, se.onClose,
-        se.onError)
       wsServers.del(skey)
-      # The slot is released now; the transport close follows. From inside
-      # a user callback it must wait a turn (see queueServerClose).
-      decPending(se.rt)
+      decPendingWork(p)
       if wsFireDepth > 0:
-        queueServerClose(se.rt, se.server)
+        queueServerClose(p, se.server)
         return toJS(ctx, true)
       try:
         se.server.close()
       except CatchableError as err:
-        throwError(ctx, "close: " & err.msg, exception)
-        return nil
+        return throwError(ctx, "close: " & err.msg, exception)
       toJS(ctx, true)
+
+  # Conn handles are JS objects (closures over the conn id) built by
+  # the factory below; it also binds the handle into the entry.
+  module.addWrapperLine("""
+function __wsHandle(info) {
+  const id = info.id;
+  const h = {
+    send: function(text, opts) { return __native_wsSend(id, text, opts); },
+    ping: function(data) { return __native_wsPing(id, data); },
+    protocol: function() { return __native_wsProtocol(id); },
+    close: function(code, reason) { return __native_wsCloseConn(id, code, reason); }
+  };
+  __native_wsBindHandle(id, h);
+  return h;
+}
+exports.__wsHandle = __wsHandle;
+exports.serve = function(port, hostOrHandlers, handlers) { return __native_wsServe(port, hostOrHandlers, handlers); };
+exports.connect = function(url, handlers) { return __native_wsConnect(url, handlers); };
+exports.connectSync = function(url, opts) { return __wsHandle(__native_wsConnectSync(url, opts)); };
+exports.close = function(port) { return __native_wsCloseServer(port); };
+""")
+  for internal in ["wsServe", "wsConnect", "wsConnectSync", "wsSend",
+      "wsPing", "wsProtocol", "wsCloseConn", "wsBindHandle",
+      "wsCloseServer"]:
+    module.addWrapperLine("delete exports." & internal & ";\n")

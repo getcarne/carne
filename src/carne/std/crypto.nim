@@ -1,9 +1,12 @@
-# Carne std/crypto: hashing, AEAD sealing, signatures, passwords,
-# X25519, AES-GCM, ECDSA and RSA.
+# Native std/crypto provider for the vancode JS engine.
+#
+# Hashing, AEAD sealing, signatures, passwords, X25519, AES-GCM,
+# ECDSA and RSA. Member bodies mirror `src/carne/std/crypto.nim`
+# (the JSC version) through the native bridge; the eight groups are
+# assembled as setup wrapper lines over the internal host procs.
 #
 #   const crypto = require("std/crypto");
 #   crypto.hash.sha256hex("abc")     -> hex digest (lowercase)
-#   crypto.hash.md5("abc")           -> hex digest (lowercase, legacy interop only)
 #   crypto.aead.seal(text, keyHex)   -> {nonce, mac, cipher} (hex)
 #   crypto.aead.open(env, keyHex)    -> text (throws on MAC failure)
 #   crypto.sign.keypair()            -> {publicKey, secretKey} hex
@@ -26,20 +29,19 @@
 #   crypto.rsa.decrypt(privObj, cipherHex, hash) -> text
 #
 # All binary values cross the boundary as lowercase hex strings.
-# Hex input is case-insensitive. Keys/sigs/envelopes are length-checked
-# with explicit errors. `open`/`decrypt` throw on failure; `verify`
-# returns false on mismatch instead (verification is not exceptional),
-# and `password.verify` returns false on malformed stored strings.
-#
-# Like std/sql, the groups are built as setup with define-only
-# `ctx.registerFn` callbacks sharing one helper per operation.
+# Hash `data` params accept a string, a Uint8Array, or a plain
+# byte-number array. `open`/`decrypt` throw
+# on failure; `verify` returns false on mismatch instead.
 
-import std/strutils
-
-import javascriptcore
+import std/[math, strutils, tables]
 
 import pkg/nimcypher/[hash, encrypt, sign, password, utils, aes, ecdsa, rsa]
 import pkg/nimcypher/algos/bigint_ext
+
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 
 import ../bridge
 
@@ -73,276 +75,52 @@ proc parseKey32(s: string): Key32 =
   except ValueError:
     raise newException(ValueError, "key is not valid hex")
 
-proc cryptoErr(ctx: JSContextRef; docBlock, name, detail: string;
-    exception: ptr JSValueRef) =
+proc cryptoErr(rt: Runtime, docBlock, name, detail: string): Value =
   ## Domain-error throw with the JSDoc block first (CLI info).
+  ## Raises HostThrow; bodies `return cryptoErr(...)`.
   var msg = ""
   if docBlock.len > 0:
     msg = docBlock & "\n"
-  throwError(ctx, msg & name & ": " & detail, exception)
+  msg &= name & ": " & detail
+  let e = new(HostThrow)
+  e.value = makeError(rt, "Error", msg)
+  raise e
 
-# -- hash ------------------------------------------------------------
-
-proc doSha256(ctx: JSContextRef; text: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "hash.sha256hex"
-  try:
-    toJS(ctx, hexOut(sha256(text)))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doMd5(ctx: JSContextRef; text: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "hash.md5"
-  try:
-    toJS(ctx, md5Hex(text).toLowerAscii())
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doSha384(ctx: JSContextRef; text: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "hash.sha384hex"
-  try:
-    toJS(ctx, hexOut(sha384(text)))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doSha512(ctx: JSContextRef; text: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "hash.sha512hex"
-  try:
-    toJS(ctx, hexOut(sha512(text)))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doBlake2b(ctx: JSContextRef; text: string; size: int;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "hash.blake2bhex"
-  if size < 1 or size > 64:
-    cryptoErr(ctx, docBlock, name, "size must be 1..64", exception)
-    return nil
-  try:
-    toJS(ctx, blakeHex(text, size).toLowerAscii())
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doHmacSha256(ctx: JSContextRef; keyHex, text: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "hash.hmacSha256hex"
-  try:
-    let key = parseBytes(keyHex, "key")
-    toJS(ctx, hexOut(sha256Hmac(key, toOpenArrayByte(text, 0, text.high))))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-# -- aead (XChaCha20-Poly1305) ----------------------------------------
-
-proc doSeal(ctx: JSContextRef; text, keyHex: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "aead.seal"
-  try:
-    let msg = seal(text, parseKey32(keyHex))
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "nonce", toJS(ctx, hexOut(msg.nonce)),
-        name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "mac", toJS(ctx, hexOut(msg.mac)),
-        name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "cipher",
-        toJS(ctx, hexOut(msg.cipherText)), name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    obj
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doOpen(ctx: JSContextRef; envObj: JSValueRef; keyHex: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "aead.open"
-  try:
-    var err = ""
-    var nonceHex, macHex, cipherHex: string
-    for (field, dst) in [("nonce", addr nonceHex), ("mac", addr macHex),
-        ("cipher", addr cipherHex)]:
-      let f = getField(ctx, envObj, field, err)
-      if err != "":
-        raise newException(ValueError, "envelope." & field & " " & err)
-      if f.kind != nvkString:
-        raise newException(ValueError, "envelope needs hex \"" & field & "\"")
-      dst[] = f.s
-    if nonceHex.len != 48:
-      raise newException(ValueError,
-        "envelope.nonce must be 48 hex chars (24 bytes)")
-    if macHex.len != 32:
-      raise newException(ValueError,
-        "envelope.mac must be 32 hex chars (16 bytes)")
-    let msg = SealedMessage(nonce: fromHex[24, uint8](nonceHex),
-      mac: fromHex[16, uint8](macHex),
-      cipherText: if cipherHex.len == 0: @[]
-        else: parseBytes(cipherHex, "envelope.cipher"))
-    toJS(ctx, toString(unseal(msg, parseKey32(keyHex))))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-# -- sign (ed25519) ---------------------------------------------------
-
-proc doKeypair(ctx: JSContextRef; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "sign.keypair"
-  try:
-    let kp = generateSigningKeyPair()
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "publicKey",
-        toJS(ctx, publicKeyToHex(kp.publicKey).toLowerAscii()), name,
-        exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "secretKey",
-        toJS(ctx, secretKeyToHex(kp.secretKey).toLowerAscii()), name,
-        exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    obj
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doKeypairFromSeed(ctx: JSContextRef; seedHex: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "sign.keypairFromSeed"
-  try:
-    if seedHex.len != 64:
-      raise newException(ValueError, "seed must be 64 hex chars (32 bytes)")
-    let kp = generateSigningKeyPair(fromHex[32, uint8](seedHex))
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "publicKey",
-        toJS(ctx, publicKeyToHex(kp.publicKey).toLowerAscii()), name,
-        exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "secretKey",
-        toJS(ctx, secretKeyToHex(kp.secretKey).toLowerAscii()), name,
-        exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    obj
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doSign(ctx: JSContextRef; secretHex, text: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "sign.sign"
-  try:
-    let sig = sign(secretKeyFromHex(secretHex), text)
-    toJS(ctx, signatureToHex(sig).toLowerAscii())
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doVerify(ctx: JSContextRef; publicHex, text, sigHex: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "sign.verify"
-  try:
-    toJS(ctx, verify(publicKeyFromHex(publicHex), text,
-      signatureFromHex(sigHex)))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-# -- password (argon2id) -----------------------------------------------
-
-proc doPwHash(ctx: JSContextRef; pw: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "password.hash"
-  try:
-    # nimcypher hex is uppercase; the JS side is lowercase (verify
-    # accepts both, so stored strings stay interoperable).
-    toJS(ctx, hashPassword(pw).toLowerAscii())
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doPwVerify(ctx: JSContextRef; pw, stored: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "password.verify"
-  try:
-    toJS(ctx, verifyPassword(pw, stored))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-# -- x25519 ------------------------------------------------------------
-
-proc doXKeypair(ctx: JSContextRef; secretHex: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "x25519.keypair"
-  try:
-    var sec, pub: Key32
-    if secretHex.len == 0:
-      (sec, pub) = x25519KeyPair()
-    else:
-      if secretHex.len != 64:
+proc bytesParam(rt: Runtime, v: Value, fname, pname: string): string =
+  ## Hash `data` arg: string bytes or a byte-number array.
+  ## Raises ValueError with the detail (bodies add the name prefix).
+  if isStringValue(v):
+    return asString(rt, v)
+  if isBytesValue(v) or isArrayBufferValue(v):
+    let (ok, s) = valueBytes(rt, v)
+    if ok:
+      return s
+  if isArrayValue(v):
+    var data = newString(arrayLength(v))
+    for i in 0 ..< arrayLength(v):
+      let item = arrayGet(v, i)
+      if isInt32(item) or isDouble(item):
+        data[i] = char(uint8(int64(toNumberValue(item)) and 0xFF))
+      else:
         raise newException(ValueError,
-          "secret must be 64 hex chars (32 bytes)")
-      (sec, pub) = x25519KeyPair(fromHex[32, uint8](secretHex))
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "secret", toJS(ctx, hexOut(sec)),
-        name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "public", toJS(ctx, hexOut(pub)),
-        name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    obj
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
+          "expected string or byte array for '" & pname & "', got " &
+          valueTypeName(rt, item))
+    return data
+  raise newException(ValueError,
+    "expected string or byte array for '" & pname & "', got " &
+    valueTypeName(rt, v))
 
-proc doXShared(ctx: JSContextRef; mySecretHex, theirPublicHex,
-    infoHex: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "x25519.sharedKey"
-  try:
-    if mySecretHex.len != 64:
-      raise newException(ValueError,
-        "secret must be 64 hex chars (32 bytes)")
-    if theirPublicHex.len != 64:
-      raise newException(ValueError,
-        "public must be 64 hex chars (32 bytes)")
-    let sec = fromHex[32, uint8](mySecretHex)
-    let pub = fromHex[32, uint8](theirPublicHex)
-    var info: seq[byte] = @[]
-    if infoHex.len > 0:
-      info = parseBytes(infoHex, "info")
-    let shared = sharedSecretHashed(sec, pub, info)
-    toJS(ctx, hexOut(shared.data))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-# -- aes-gcm -----------------------------------------------------------
+proc envFieldStr(env: HostValue, field: string): string =
+  ## String field of an envelope object. Raises ValueError.
+  if env.kind != hvObject:
+    raise newException(ValueError, "envelope must be an object")
+  if field notin env.objVal:
+    raise newException(ValueError,
+      "envelope." & field & " missing")
+  let f = env.objVal[field]
+  if f.kind != hvString:
+    raise newException(ValueError, "envelope needs hex \"" & field & "\"")
+  f.strVal
 
 proc parseAesKey(s: string): seq[byte] =
   ## 16/24/32-byte key from hex. Raises ValueError.
@@ -368,73 +146,6 @@ proc parseGcmTag(s: string): array[16, uint8] =
     fromHex[16, uint8](s)
   except ValueError:
     raise newException(ValueError, "tag is not valid hex")
-
-proc doAesSeal(ctx: JSContextRef; text, keyHex, nonceHex,
-    adHex: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "aes.seal"
-  try:
-    let key = parseAesKey(keyHex)
-    var ad: seq[byte] = @[]
-    if adHex.len > 0:
-      ad = parseBytes(adHex, "ad")
-    var sealed: GcmSealed
-    if nonceHex.len == 0:
-      sealed = gcmSeal(text, key, ad)
-    else:
-      let nonce = parseGcmNonce(nonceHex)
-      let (ct, tag) = aesGcmEncrypt(key, nonce, toBytes(text), ad)
-      sealed = GcmSealed(nonce: nonce, tag: tag, cipherText: ct)
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "nonce", toJS(ctx, hexOut(sealed.nonce)),
-        name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "tag", toJS(ctx, hexOut(sealed.tag)),
-        name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "cipher",
-        toJS(ctx, hexOut(sealed.cipherText)), name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    obj
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doAesOpen(ctx: JSContextRef; envObj: JSValueRef; keyHex,
-    adHex: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "aes.open"
-  try:
-    let key = parseAesKey(keyHex)
-    var ad: seq[byte] = @[]
-    if adHex.len > 0:
-      ad = parseBytes(adHex, "ad")
-    var err = ""
-    var nonceHex, tagHex, cipherHex: string
-    for (field, dst) in [("nonce", addr nonceHex), ("tag", addr tagHex),
-        ("cipher", addr cipherHex)]:
-      let f = getField(ctx, envObj, field, err)
-      if err != "":
-        raise newException(ValueError, "envelope." & field & " " & err)
-      if f.kind != nvkString:
-        raise newException(ValueError, "envelope needs hex \"" & field & "\"")
-      dst[] = f.s
-    let msg = GcmSealed(nonce: parseGcmNonce(nonceHex),
-      tag: parseGcmTag(tagHex),
-      cipherText: if cipherHex.len == 0: @[]
-        else: parseBytes(cipherHex, "envelope.cipher"))
-    toJS(ctx, gcmOpenStr(msg, key, ad))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-# -- ecdsa / ecdh ------------------------------------------------------
 
 proc parseCurve(s: string): EcCurve =
   case s
@@ -463,105 +174,6 @@ proc bigFromHex(s, field: string): auto =
 proc bigToHexFixed(x: auto; width: int): string =
   hexOut(x.toBytesBE(width))
 
-proc doEcKeypair(ctx: JSContextRef; curveName: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "ecdsa.keypair"
-  try:
-    let curve = parseCurve(curveName)
-    let (priv, pub) = generateEcKeyPair(curve)
-    let n = coordLenFor(curve)
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "privateKey",
-        toJS(ctx, bigToHexFixed(priv.d, n)), name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "x",
-        toJS(ctx, bigToHexFixed(pub.x, n)), name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "y",
-        toJS(ctx, bigToHexFixed(pub.y, n)), name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    if not setPropChecked(ctx, obj, "curve", toJS(ctx, curveName),
-        name, exception):
-      cryptoErr(ctx, docBlock, name, "could not convert result to JS",
-        exception)
-      return nil
-    obj
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doEcSign(ctx: JSContextRef; privHex, text, curveName: string;
-    docBlock: string; exception: ptr JSValueRef): JSValueRef =
-  const name = "ecdsa.sign"
-  try:
-    let curve = parseCurve(curveName)
-    let n = coordLenFor(curve)
-    if privHex.len != n * 2:
-      raise newException(ValueError, "privateKey must be " & $(n * 2) &
-        " hex chars (" & $n & " bytes for " & curveName & ")")
-    let priv = EcPrivateKey(curve: curve,
-      d: bigFromHex(privHex, "privateKey"))
-    toJS(ctx, hexOut(ecdsaSign(priv, text)))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doEcVerify(ctx: JSContextRef; xHex, yHex, text, sigHex,
-    curveName: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "ecdsa.verify"
-  try:
-    let curve = parseCurve(curveName)
-    let n = coordLenFor(curve)
-    if xHex.len != n * 2:
-      raise newException(ValueError, "x must be " & $(n * 2) &
-        " hex chars (" & $n & " bytes for " & curveName & ")")
-    if yHex.len != n * 2:
-      raise newException(ValueError, "y must be " & $(n * 2) &
-        " hex chars (" & $n & " bytes for " & curveName & ")")
-    if sigHex.len != n * 4:
-      raise newException(ValueError, "signature must be " & $(n * 4) &
-        " hex chars (R||S for " & curveName & ")")
-    let pub = EcPublicKey(curve: curve, x: bigFromHex(xHex, "x"),
-      y: bigFromHex(yHex, "y"))
-    toJS(ctx, ecdsaVerify(pub, text, parseBytes(sigHex, "signature")))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-proc doEcShared(ctx: JSContextRef; privHex, xHex, yHex, curveName,
-    infoHex: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "ecdsa.sharedKey"
-  try:
-    let curve = parseCurve(curveName)
-    let n = coordLenFor(curve)
-    if privHex.len != n * 2:
-      raise newException(ValueError, "privateKey must be " & $(n * 2) &
-        " hex chars (" & $n & " bytes for " & curveName & ")")
-    if xHex.len != n * 2 or yHex.len != n * 2:
-      raise newException(ValueError, "peer x/y must each be " & $(n * 2) &
-        " hex chars for " & curveName)
-    let priv = EcPrivateKey(curve: curve,
-      d: bigFromHex(privHex, "privateKey"))
-    let peer = EcPublicKey(curve: curve, x: bigFromHex(xHex, "x"),
-      y: bigFromHex(yHex, "y"))
-    var info: seq[byte] = @[]
-    if infoHex.len > 0:
-      info = parseBytes(infoHex, "info")
-    toJS(ctx, hexOut(ecdhHashedSecret(priv, peer, info)))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
-
-# -- rsa ---------------------------------------------------------------
-
 proc parseRsaHash(s: string): RsaHash =
   case s
   of "SHA-256": rhSha256
@@ -579,390 +191,505 @@ proc bigToHexTrimmed(x: auto): string =
     return "00"
   hexOut(b)
 
-proc getStrHex(ctx: JSContextRef; obj: JSValueRef; key,
-    what: string): string =
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    raise newException(ValueError, what & "." & key & " " & err)
-  if f.kind != nvkString:
+proc rsaStrField(obj: HostValue, key, what: string): string =
+  if obj.kind != hvObject:
+    raise newException(ValueError, what & " must be an object")
+  if key notin obj.objVal:
+    raise newException(ValueError, what & "." & key & " missing")
+  let f = obj.objVal[key]
+  if f.kind != hvString:
     raise newException(ValueError, what & "." & key & " must be hex")
-  f.s
+  f.strVal
 
-proc getIntField(ctx: JSContextRef; obj: JSValueRef; key,
-    what: string): int =
-  var err = ""
-  let f = getField(ctx, obj, key, err)
-  if err != "":
-    raise newException(ValueError, what & "." & key & " " & err)
-  try:
-    int(f.asInt(what & "." & key))
-  except CatchableError as e:
-    raise newException(ValueError, e.msg)
+proc rsaIntField(obj: HostValue, key, what: string): int =
+  if obj.kind != hvObject:
+    raise newException(ValueError, what & " must be an object")
+  if key notin obj.objVal:
+    raise newException(ValueError, what & "." & key & " missing")
+  let f = obj.objVal[key]
+  case f.kind
+  of hvInt:
+    int(f.intVal)
+  of hvFloat:
+    if f.floatVal == trunc(f.floatVal):
+      int(f.floatVal)
+    else:
+      raise newException(ValueError,
+        what & "." & key & " must be an integer")
+  else:
+    raise newException(ValueError, what & "." & key & " must be an integer")
 
-proc readRsaPriv(ctx: JSContextRef; obj: JSValueRef): RsaPrivateKey =
+proc readRsaPriv(obj: HostValue): RsaPrivateKey =
   let what = "privateKey"
-  let n = bigFromHex(getStrHex(ctx, obj, "n", what), what & ".n")
-  let e = bigFromHex(getStrHex(ctx, obj, "e", what), what & ".e")
-  let d = bigFromHex(getStrHex(ctx, obj, "d", what), what & ".d")
-  let p = bigFromHex(getStrHex(ctx, obj, "p", what), what & ".p")
-  let q = bigFromHex(getStrHex(ctx, obj, "q", what), what & ".q")
-  let dp = bigFromHex(getStrHex(ctx, obj, "dp", what), what & ".dp")
-  let dq = bigFromHex(getStrHex(ctx, obj, "dq", what), what & ".dq")
-  let qinv = bigFromHex(getStrHex(ctx, obj, "qinv", what), what & ".qinv")
-  let k = getIntField(ctx, obj, "k", what)
+  let n = bigFromHex(rsaStrField(obj, "n", what), what & ".n")
+  let e = bigFromHex(rsaStrField(obj, "e", what), what & ".e")
+  let d = bigFromHex(rsaStrField(obj, "d", what), what & ".d")
+  let p = bigFromHex(rsaStrField(obj, "p", what), what & ".p")
+  let q = bigFromHex(rsaStrField(obj, "q", what), what & ".q")
+  let dp = bigFromHex(rsaStrField(obj, "dp", what), what & ".dp")
+  let dq = bigFromHex(rsaStrField(obj, "dq", what), what & ".dq")
+  let qinv = bigFromHex(rsaStrField(obj, "qinv", what), what & ".qinv")
+  let k = rsaIntField(obj, "k", what)
   if k < 128 or k > 512:
     raise newException(ValueError, what & ".k out of range (128..512)")
   RsaPrivateKey(n: n, e: e, d: d, p: p, q: q, dp: dp, dq: dq,
     qinv: qinv, k: k)
 
-proc readRsaPub(ctx: JSContextRef; obj: JSValueRef): RsaPublicKey =
+proc readRsaPub(obj: HostValue): RsaPublicKey =
   let what = "publicKey"
-  let n = bigFromHex(getStrHex(ctx, obj, "n", what), what & ".n")
-  let e = bigFromHex(getStrHex(ctx, obj, "e", what), what & ".e")
-  let k = getIntField(ctx, obj, "k", what)
+  let n = bigFromHex(rsaStrField(obj, "n", what), what & ".n")
+  let e = bigFromHex(rsaStrField(obj, "e", what), what & ".e")
+  let k = rsaIntField(obj, "k", what)
   if k < 128 or k > 512:
     raise newException(ValueError, what & ".k out of range (128..512)")
   RsaPublicKey(n: n, e: e, k: k)
 
-proc putRsaKey(ctx: JSContextRef; obj: JSObjectRef; name: string;
-    key: auto; fname: string; exception: ptr JSValueRef): bool =
-  setPropChecked(ctx, obj, name, toJS(ctx, bigToHexTrimmed(key)),
-    fname, exception)
+init proc(module: bridge.Module) =
+  exportObject:
 
-proc doRsaKeypair(ctx: JSContextRef; bits: int64; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "rsa.keypair"
-  try:
-    if bits != 1024 and bits != 2048 and bits != 3072 and bits != 4096:
-      raise newException(ValueError,
-        "bits must be one of 1024, 2048, 3072, 4096 (1024 is tests-only)")
-    var priv = generateRsaKeyPair(int(bits), 65537, bits < 2048)
-    defer: wipeRsaKey(priv)
-    let pub = rsaPublicKey(priv)
-    let privObj = newObject(ctx)
-    if not putRsaKey(ctx, privObj, "n", priv.n, name, exception): return nil
-    if not putRsaKey(ctx, privObj, "e", priv.e, name, exception): return nil
-    if not putRsaKey(ctx, privObj, "d", priv.d, name, exception): return nil
-    if not putRsaKey(ctx, privObj, "p", priv.p, name, exception): return nil
-    if not putRsaKey(ctx, privObj, "q", priv.q, name, exception): return nil
-    if not putRsaKey(ctx, privObj, "dp", priv.dp, name, exception): return nil
-    if not putRsaKey(ctx, privObj, "dq", priv.dq, name, exception): return nil
-    if not putRsaKey(ctx, privObj, "qinv", priv.qinv, name, exception):
-      return nil
-    if not setPropChecked(ctx, privObj, "k", toJS(ctx, priv.k), name,
-        exception):
-      return nil
-    if not setPropChecked(ctx, privObj, "bits", toJS(ctx, int(bits)),
-        name, exception):
-      return nil
-    let pubObj = newObject(ctx)
-    if not putRsaKey(ctx, pubObj, "n", pub.n, name, exception): return nil
-    if not putRsaKey(ctx, pubObj, "e", pub.e, name, exception): return nil
-    if not setPropChecked(ctx, pubObj, "k", toJS(ctx, pub.k), name,
-        exception):
-      return nil
-    if not setPropChecked(ctx, pubObj, "bits", toJS(ctx, int(bits)),
-        name, exception):
-      return nil
-    let obj = newObject(ctx)
-    if not setPropChecked(ctx, obj, "privateKey", privObj, name,
-        exception):
-      return nil
-    if not setPropChecked(ctx, obj, "publicKey", pubObj, name, exception):
-      return nil
-    obj
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
+    module.registerFn hashSha256(data: Value):
+      ## hash.sha256hex(data) -> hex digest (data: string or byte array)
+      try:
+        toJS(ctx, hexOut(sha256(bytesParam(ctx, data, "hash.sha256hex",
+          "data"))))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "hash.sha256hex", e.msg)
 
-proc doRsaSign(ctx: JSContextRef; privObj: JSValueRef; text,
-    hashName, padding: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "rsa.sign"
-  try:
-    var priv = readRsaPriv(ctx, privObj)
-    defer: wipeRsaKey(priv)
-    let h = parseRsaHash(hashName)
-    if h == rhSha1:
-      raise newException(ValueError, "SHA-1 is OAEP-only, not for signing")
-    let pad = if padding.len == 0: "pss" else: padding.toLowerAscii()
-    let sig =
-      case pad
-      of "pss": rsaPssSign(priv, h, text)
-      of "pkcs1v15", "pkcs1-v1_5": rsaPkcs1v15Sign(priv, h, text)
-      else:
-        raise newException(ValueError,
-          "padding must be \"pss\" or \"pkcs1v15\"")
-    toJS(ctx, hexOut(sig))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
+    module.registerFn hashMd5(data: Value):
+      ## hash.md5(data) -> hex digest (legacy interop only, do not use for security; data: string or byte array)
+      try:
+        toJS(ctx, md5Hex(bytesParam(ctx, data, "hash.md5",
+          "data")).toLowerAscii())
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "hash.md5", e.msg)
 
-proc doRsaVerify(ctx: JSContextRef; pubObj: JSValueRef; text,
-    sigHex, hashName, padding: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "rsa.verify"
-  try:
-    let pub = readRsaPub(ctx, pubObj)
-    let h = parseRsaHash(hashName)
-    let pad = if padding.len == 0: "pss" else: padding.toLowerAscii()
-    let sig = parseBytes(sigHex, "signature")
-    let ok =
-      case pad
-      of "pss": rsaPssVerify(pub, h, text, sig)
-      of "pkcs1v15", "pkcs1-v1_5": rsaPkcs1v15Verify(pub, h, text, sig)
-      else:
-        raise newException(ValueError,
-          "padding must be \"pss\" or \"pkcs1v15\"")
-    toJS(ctx, ok)
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
+    module.registerFn hashSha384(data: Value):
+      ## hash.sha384hex(data) -> hex digest (data: string or byte array)
+      try:
+        toJS(ctx, hexOut(sha384(bytesParam(ctx, data, "hash.sha384hex",
+          "data"))))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "hash.sha384hex", e.msg)
 
-proc doRsaEncrypt(ctx: JSContextRef; pubObj: JSValueRef; text,
-    hashName: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "rsa.encrypt"
-  try:
-    let pub = readRsaPub(ctx, pubObj)
-    let h = parseRsaHash(hashName)
-    toJS(ctx, hexOut(rsaOaepEncrypt(pub, h, text)))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
+    module.registerFn hashSha512(data: Value):
+      ## hash.sha512hex(data) -> hex digest (data: string or byte array)
+      try:
+        toJS(ctx, hexOut(sha512(bytesParam(ctx, data, "hash.sha512hex",
+          "data"))))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "hash.sha512hex", e.msg)
 
-proc doRsaDecrypt(ctx: JSContextRef; privObj: JSValueRef; cipherHex,
-    hashName: string; docBlock: string;
-    exception: ptr JSValueRef): JSValueRef =
-  const name = "rsa.decrypt"
-  try:
-    var priv = readRsaPriv(ctx, privObj)
-    defer: wipeRsaKey(priv)
-    let h = parseRsaHash(hashName)
-    let ct = parseBytes(cipherHex, "cipher")
-    toJS(ctx, toString(rsaOaepDecrypt(priv, h, ct)))
-  except CatchableError as e:
-    cryptoErr(ctx, docBlock, name, e.msg, exception)
-    nil
+    module.registerFn hashBlake2b(data: Value,
+        size: default(int64, Blake2bDefaultDigestSize)):
+      ## hash.blake2bhex(data[, size]) -> hex digest (size 1..64, default 32; data: string or byte array)
+      if size < 1 or size > 64:
+        return cryptoErr(ctx, docBlock, "hash.blake2bhex",
+          "size must be 1..64")
+      try:
+        toJS(ctx, blakeHex(bytesParam(ctx, data, "hash.blake2bhex",
+          "data"), int(size)).toLowerAscii())
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "hash.blake2bhex", e.msg)
 
-## Builds the std/crypto namespace object.
-init proc(module: Module) =
-  let hashNs = newObject(module.ctx)
-  let aeadNs = newObject(module.ctx)
-  let signNs = newObject(module.ctx)
-  let passwordNs = newObject(module.ctx)
-  let xNs = newObject(module.ctx)
-  let aesNs = newObject(module.ctx)
-  let ecdsaNs = newObject(module.ctx)
-  let rsaNs = newObject(module.ctx)
+    module.registerFn hashHmacSha256(keyHex: string, data: Value):
+      ## hash.hmacSha256hex(keyHex, data) -> hex mac (data: string or byte array)
+      try:
+        let key = parseBytes(keyHex, "key")
+        let text = bytesParam(ctx, data, "hash.hmacSha256hex", "data")
+        toJS(ctx, hexOut(sha256Hmac(key,
+          toOpenArrayByte(text, 0, text.high))))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "hash.hmacSha256hex", e.msg)
 
-  ctx.registerFn hashSha256(data: JSValueRef):
-    ## hash.sha256hex(data) -> hex digest (data: string or Uint8Array)
-    var bytes = ""
-    if not readBytesParam(ctx, data, "hash.sha256hex", "data", docBlock,
-        exception, bytes):
-      return nil
-    return doSha256(ctx, bytes, docBlock, exception)
+    module.registerFn aeadSeal(text: string, keyHex: string):
+      ## aead.seal(text, keyHex) -> {nonce, mac, cipher}
+      try:
+        let msg = seal(text, parseKey32(keyHex))
+        var obj = initOrderedTable[string, HostValue]()
+        obj["nonce"] = hvString(hexOut(msg.nonce))
+        obj["mac"] = hvString(hexOut(msg.mac))
+        obj["cipher"] = hvString(hexOut(msg.cipherText))
+        toJS(ctx, hvObject(obj))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "aead.seal", e.msg)
 
-  ctx.registerFn hashMd5(data: JSValueRef):
-    ## hash.md5(data) -> hex digest (legacy interop only, do not use for security; data: string or Uint8Array)
-    var bytes = ""
-    if not readBytesParam(ctx, data, "hash.md5", "data", docBlock,
-        exception, bytes):
-      return nil
-    return doMd5(ctx, bytes, docBlock, exception)
+    module.registerFn aeadOpen(envObj: HostValue, keyHex: string):
+      ## aead.open({nonce, mac, cipher}, keyHex) -> text
+      try:
+        let nonceHex = envFieldStr(envObj, "nonce")
+        let macHex = envFieldStr(envObj, "mac")
+        let cipherHex = envFieldStr(envObj, "cipher")
+        if nonceHex.len != 48:
+          raise newException(ValueError,
+            "envelope.nonce must be 48 hex chars (24 bytes)")
+        if macHex.len != 32:
+          raise newException(ValueError,
+            "envelope.mac must be 32 hex chars (16 bytes)")
+        let msg = SealedMessage(nonce: fromHex[24, uint8](nonceHex),
+          mac: fromHex[16, uint8](macHex),
+          cipherText: if cipherHex.len == 0: @[]
+            else: parseBytes(cipherHex, "envelope.cipher"))
+        toJS(ctx, toString(unseal(msg, parseKey32(keyHex))))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "aead.open", e.msg)
 
-  ctx.registerFn hashSha384(data: JSValueRef):
-    ## hash.sha384hex(data) -> hex digest (data: string or Uint8Array)
-    var bytes = ""
-    if not readBytesParam(ctx, data, "hash.sha384hex", "data", docBlock,
-        exception, bytes):
-      return nil
-    return doSha384(ctx, bytes, docBlock, exception)
+    module.registerFn signKeypair():
+      ## sign.keypair() -> {publicKey, secretKey} hex
+      try:
+        let kp = generateSigningKeyPair()
+        var obj = initOrderedTable[string, HostValue]()
+        obj["publicKey"] = hvString(
+          publicKeyToHex(kp.publicKey).toLowerAscii())
+        obj["secretKey"] = hvString(
+          secretKeyToHex(kp.secretKey).toLowerAscii())
+        toJS(ctx, hvObject(obj))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "sign.keypair", e.msg)
 
-  ctx.registerFn hashSha512(data: JSValueRef):
-    ## hash.sha512hex(data) -> hex digest (data: string or Uint8Array)
-    var bytes = ""
-    if not readBytesParam(ctx, data, "hash.sha512hex", "data", docBlock,
-        exception, bytes):
-      return nil
-    return doSha512(ctx, bytes, docBlock, exception)
+    module.registerFn signKeypairFromSeed(seedHex: string):
+      ## sign.keypairFromSeed(seedHex) -> {publicKey, secretKey} hex
+      try:
+        if seedHex.len != 64:
+          raise newException(ValueError,
+            "seed must be 64 hex chars (32 bytes)")
+        let kp = generateSigningKeyPair(fromHex[32, uint8](seedHex))
+        var obj = initOrderedTable[string, HostValue]()
+        obj["publicKey"] = hvString(
+          publicKeyToHex(kp.publicKey).toLowerAscii())
+        obj["secretKey"] = hvString(
+          secretKeyToHex(kp.secretKey).toLowerAscii())
+        toJS(ctx, hvObject(obj))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "sign.keypairFromSeed", e.msg)
 
-  ctx.registerFn hashBlake2b(data: JSValueRef, size: default(int64, Blake2bDefaultDigestSize)):
-    ## hash.blake2bhex(data[, size]) -> hex digest (size 1..64, default 32; data: string or Uint8Array)
-    var bytes = ""
-    if not readBytesParam(ctx, data, "hash.blake2bhex", "data", docBlock,
-        exception, bytes):
-      return nil
-    return doBlake2b(ctx, bytes, size, docBlock, exception)
+    module.registerFn signSign(secretHex: string, text: string):
+      ## sign.sign(secretHex, text) -> hex signature
+      try:
+        let sig = sign(secretKeyFromHex(secretHex), text)
+        toJS(ctx, signatureToHex(sig).toLowerAscii())
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "sign.sign", e.msg)
 
-  ctx.registerFn hashHmacSha256(keyHex: string, data: JSValueRef):
-    ## hash.hmacSha256hex(keyHex, data) -> hex mac (data: string or Uint8Array)
-    var bytes = ""
-    if not readBytesParam(ctx, data, "hash.hmacSha256hex", "data",
-        docBlock, exception, bytes):
-      return nil
-    return doHmacSha256(ctx, keyHex, bytes, docBlock, exception)
+    module.registerFn signVerify(publicHex: string, text: string,
+        sigHex: string):
+      ## sign.verify(publicHex, text, sigHex) -> bool
+      try:
+        toJS(ctx, verify(publicKeyFromHex(publicHex), text,
+          signatureFromHex(sigHex)))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "sign.verify", e.msg)
 
-  ctx.registerFn aeadSeal(text: string, keyHex: string):
-    ## aead.seal(text, keyHex) -> {nonce, mac, cipher}
-    return doSeal(ctx, text, keyHex, docBlock, exception)
+    module.registerFn passwordHash(pw: string):
+      ## password.hash(pw) -> "hex(salt):hex(hash)"
+      try:
+        # nimcypher hex is uppercase; the JS side is lowercase
+        # (verify accepts both, so stored strings interoperate).
+        toJS(ctx, hashPassword(pw).toLowerAscii())
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "password.hash", e.msg)
 
-  ctx.registerFn aeadOpen(envObj: JSObjectRef, keyHex: string):
-    ## aead.open({nonce, mac, cipher}, keyHex) -> text
-    return doOpen(ctx, envObj, keyHex, docBlock, exception)
+    module.registerFn passwordVerify(pw: string, stored: string):
+      ## password.verify(pw, stored) -> bool
+      try:
+        toJS(ctx, verifyPassword(pw, stored))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "password.verify", e.msg)
 
-  ctx.registerFn signKeypair():
-    ## sign.keypair() -> {publicKey, secretKey} hex
-    return doKeypair(ctx, docBlock, exception)
+    module.registerFn xKeypair(secretHex ?: string):
+      ## x25519.keypair([secretHex]) -> {secret, public} hex
+      try:
+        var sec, pub: Key32
+        if secretHex.len == 0:
+          (sec, pub) = x25519KeyPair()
+        else:
+          if secretHex.len != 64:
+            raise newException(ValueError,
+              "secret must be 64 hex chars (32 bytes)")
+          (sec, pub) = x25519KeyPair(fromHex[32, uint8](secretHex))
+        var obj = initOrderedTable[string, HostValue]()
+        obj["secret"] = hvString(hexOut(sec))
+        obj["public"] = hvString(hexOut(pub))
+        toJS(ctx, hvObject(obj))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "x25519.keypair", e.msg)
 
-  ctx.registerFn signKeypairFromSeed(seedHex: string):
-    ## sign.keypairFromSeed(seedHex) -> {publicKey, secretKey} hex
-    return doKeypairFromSeed(ctx, seedHex, docBlock, exception)
+    module.registerFn xSharedKey(mySecretHex: string,
+        theirPublicHex: string, infoHex ?: string):
+      ## x25519.sharedKey(mySecretHex, theirPublicHex[, infoHex]) -> hex
+      try:
+        if mySecretHex.len != 64:
+          raise newException(ValueError,
+            "secret must be 64 hex chars (32 bytes)")
+        if theirPublicHex.len != 64:
+          raise newException(ValueError,
+            "public must be 64 hex chars (32 bytes)")
+        let sec = fromHex[32, uint8](mySecretHex)
+        let pub = fromHex[32, uint8](theirPublicHex)
+        var info: seq[byte] = @[]
+        if infoHex.len > 0:
+          info = parseBytes(infoHex, "info")
+        let shared = sharedSecretHashed(sec, pub, info)
+        toJS(ctx, hexOut(shared.data))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "x25519.sharedKey", e.msg)
 
-  ctx.registerFn signSign(secretHex: string, text: string):
-    ## sign.sign(secretHex, text) -> hex signature
-    return doSign(ctx, secretHex, text, docBlock, exception)
+    module.registerFn aesSeal(text: string, keyHex: string,
+        nonceHex ?: string, adHex ?: string):
+      ## aes.seal(text, keyHex[, nonceHex[, adHex]]) -> {nonce, tag, cipher}
+      try:
+        let key = parseAesKey(keyHex)
+        var ad: seq[byte] = @[]
+        if adHex.len > 0:
+          ad = parseBytes(adHex, "ad")
+        var sealed: GcmSealed
+        if nonceHex.len == 0:
+          sealed = gcmSeal(text, key, ad)
+        else:
+          let nonce = parseGcmNonce(nonceHex)
+          let (ct, tag) = aesGcmEncrypt(key, nonce, toBytes(text), ad)
+          sealed = GcmSealed(nonce: nonce, tag: tag, cipherText: ct)
+        var obj = initOrderedTable[string, HostValue]()
+        obj["nonce"] = hvString(hexOut(sealed.nonce))
+        obj["tag"] = hvString(hexOut(sealed.tag))
+        obj["cipher"] = hvString(hexOut(sealed.cipherText))
+        toJS(ctx, hvObject(obj))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "aes.seal", e.msg)
 
-  ctx.registerFn signVerify(publicHex: string, text: string, sigHex: string):
-    ## sign.verify(publicHex, text, sigHex) -> bool
-    return doVerify(ctx, publicHex, text, sigHex, docBlock, exception)
+    module.registerFn aesOpen(envObj: HostValue, keyHex: string,
+        adHex ?: string):
+      ## aes.open({nonce, tag, cipher}, keyHex[, adHex]) -> text
+      try:
+        let key = parseAesKey(keyHex)
+        var ad: seq[byte] = @[]
+        if adHex.len > 0:
+          ad = parseBytes(adHex, "ad")
+        let nonceHex = envFieldStr(envObj, "nonce")
+        let tagHex = envFieldStr(envObj, "tag")
+        let cipherHex = envFieldStr(envObj, "cipher")
+        let msg = GcmSealed(nonce: parseGcmNonce(nonceHex),
+          tag: parseGcmTag(tagHex),
+          cipherText: if cipherHex.len == 0: @[]
+            else: parseBytes(cipherHex, "envelope.cipher"))
+        toJS(ctx, gcmOpenStr(msg, key, ad))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "aes.open", e.msg)
 
-  ctx.registerFn passwordHash(pw: string):
-    ## password.hash(pw) -> "hex(salt):hex(hash)"
-    return doPwHash(ctx, pw, docBlock, exception)
+    module.registerFn ecKeypair(curve: string):
+      ## ecdsa.keypair(curve) -> {privateKey, x, y, curve}
+      try:
+        let c = parseCurve(curve)
+        let (priv, pub) = generateEcKeyPair(c)
+        let n = coordLenFor(c)
+        var obj = initOrderedTable[string, HostValue]()
+        obj["privateKey"] = hvString(bigToHexFixed(priv.d, n))
+        obj["x"] = hvString(bigToHexFixed(pub.x, n))
+        obj["y"] = hvString(bigToHexFixed(pub.y, n))
+        obj["curve"] = hvString(curve)
+        toJS(ctx, hvObject(obj))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "ecdsa.keypair", e.msg)
 
-  ctx.registerFn passwordVerify(pw: string, stored: string):
-    ## password.verify(pw, stored) -> bool
-    return doPwVerify(ctx, pw, stored, docBlock, exception)
+    module.registerFn ecSign(privateHex: string, text: string,
+        curve: string):
+      ## ecdsa.sign(privateHex, text, curve) -> hex signature (R||S)
+      try:
+        let c = parseCurve(curve)
+        let n = coordLenFor(c)
+        if privateHex.len != n * 2:
+          raise newException(ValueError, "privateKey must be " &
+            $(n * 2) & " hex chars (" & $n & " bytes for " & curve & ")")
+        let priv = EcPrivateKey(curve: c,
+          d: bigFromHex(privateHex, "privateKey"))
+        toJS(ctx, hexOut(ecdsaSign(priv, text)))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "ecdsa.sign", e.msg)
 
-  ctx.registerFn xKeypair(secretHex ?: string):
-    ## x25519.keypair([secretHex]) -> {secret, public} hex
-    return doXKeypair(ctx, secretHex, docBlock, exception)
+    module.registerFn ecVerify(xHex: string, yHex: string, text: string,
+        sigHex: string, curve: string):
+      ## ecdsa.verify(xHex, yHex, text, sigHex, curve) -> bool
+      try:
+        let c = parseCurve(curve)
+        let n = coordLenFor(c)
+        if xHex.len != n * 2:
+          raise newException(ValueError, "x must be " & $(n * 2) &
+            " hex chars (" & $n & " bytes for " & curve & ")")
+        if yHex.len != n * 2:
+          raise newException(ValueError, "y must be " & $(n * 2) &
+            " hex chars (" & $n & " bytes for " & curve & ")")
+        if sigHex.len != n * 4:
+          raise newException(ValueError, "signature must be " &
+            $(n * 4) & " hex chars (R||S for " & curve & ")")
+        let pub = EcPublicKey(curve: c, x: bigFromHex(xHex, "x"),
+          y: bigFromHex(yHex, "y"))
+        toJS(ctx, ecdsaVerify(pub, text, parseBytes(sigHex, "signature")))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "ecdsa.verify", e.msg)
 
-  ctx.registerFn xSharedKey(mySecretHex: string, theirPublicHex: string, infoHex ?: string):
-    ## x25519.sharedKey(mySecretHex, theirPublicHex[, infoHex]) -> hex
-    return doXShared(ctx, mySecretHex, theirPublicHex, infoHex, docBlock,
-      exception)
+    module.registerFn ecSharedKey(privHex: string, xHex: string,
+        yHex: string, curve: string, infoHex ?: string):
+      ## ecdsa.sharedKey(privHex, xHex, yHex, curve[, infoHex]) -> hex
+      try:
+        let c = parseCurve(curve)
+        let n = coordLenFor(c)
+        if privHex.len != n * 2:
+          raise newException(ValueError, "privateKey must be " &
+            $(n * 2) & " hex chars (" & $n & " bytes for " & curve & ")")
+        if xHex.len != n * 2 or yHex.len != n * 2:
+          raise newException(ValueError, "peer x/y must each be " &
+            $(n * 2) & " hex chars for " & curve)
+        let priv = EcPrivateKey(curve: c,
+          d: bigFromHex(privHex, "privateKey"))
+        let peer = EcPublicKey(curve: c, x: bigFromHex(xHex, "x"),
+          y: bigFromHex(yHex, "y"))
+        var info: seq[byte] = @[]
+        if infoHex.len > 0:
+          info = parseBytes(infoHex, "info")
+        toJS(ctx, hexOut(ecdhHashedSecret(priv, peer, info)))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "ecdsa.sharedKey", e.msg)
 
-  ctx.registerFn aesSeal(text: string, keyHex: string, nonceHex ?: string, adHex ?: string):
-    ## aes.seal(text, keyHex[, nonceHex[, adHex]]) -> {nonce, tag, cipher}
-    return doAesSeal(ctx, text, keyHex, nonceHex, adHex, docBlock, exception)
+    module.registerFn rsaKeypair(bits: default(int, 2048)):
+      ## rsa.keypair([bits]) -> {privateKey, publicKey} (1024 is tests-only)
+      try:
+        if bits != 1024 and bits != 2048 and bits != 3072 and
+            bits != 4096:
+          raise newException(ValueError,
+            "bits must be one of 1024, 2048, 3072, 4096 " &
+            "(1024 is tests-only)")
+        var priv = generateRsaKeyPair(int(bits), 65537, bits < 2048)
+        defer: wipeRsaKey(priv)
+        let pub = rsaPublicKey(priv)
+        var privObj = initOrderedTable[string, HostValue]()
+        privObj["n"] = hvString(bigToHexTrimmed(priv.n))
+        privObj["e"] = hvString(bigToHexTrimmed(priv.e))
+        privObj["d"] = hvString(bigToHexTrimmed(priv.d))
+        privObj["p"] = hvString(bigToHexTrimmed(priv.p))
+        privObj["q"] = hvString(bigToHexTrimmed(priv.q))
+        privObj["dp"] = hvString(bigToHexTrimmed(priv.dp))
+        privObj["dq"] = hvString(bigToHexTrimmed(priv.dq))
+        privObj["qinv"] = hvString(bigToHexTrimmed(priv.qinv))
+        privObj["k"] = hvInt(int64(priv.k))
+        privObj["bits"] = hvInt(bits)
+        var pubObj = initOrderedTable[string, HostValue]()
+        pubObj["n"] = hvString(bigToHexTrimmed(pub.n))
+        pubObj["e"] = hvString(bigToHexTrimmed(pub.e))
+        pubObj["k"] = hvInt(int64(pub.k))
+        pubObj["bits"] = hvInt(bits)
+        var obj = initOrderedTable[string, HostValue]()
+        obj["privateKey"] = hvObject(privObj)
+        obj["publicKey"] = hvObject(pubObj)
+        toJS(ctx, hvObject(obj))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "rsa.keypair", e.msg)
 
-  ctx.registerFn aesOpen(envObj: JSObjectRef, keyHex: string, adHex ?: string):
-    ## aes.open({nonce, tag, cipher}, keyHex[, adHex]) -> text
-    return doAesOpen(ctx, envObj, keyHex, adHex, docBlock, exception)
+    module.registerFn rsaSign(privObj: HostValue, text: string,
+        hashName: string, padding ?: string):
+      ## rsa.sign(privateKey, text, hash[, padding]) -> hex signature
+      try:
+        var priv = readRsaPriv(privObj)
+        defer: wipeRsaKey(priv)
+        let h = parseRsaHash(hashName)
+        if h == rhSha1:
+          raise newException(ValueError,
+            "SHA-1 is OAEP-only, not for signing")
+        let pad = if padding.len == 0: "pss" else: padding.toLowerAscii()
+        let sig =
+          case pad
+          of "pss": rsaPssSign(priv, h, text)
+          of "pkcs1v15", "pkcs1-v1_5": rsaPkcs1v15Sign(priv, h, text)
+          else:
+            raise newException(ValueError,
+              "padding must be \"pss\" or \"pkcs1v15\"")
+        toJS(ctx, hexOut(sig))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "rsa.sign", e.msg)
 
-  ctx.registerFn ecKeypair(curve: string):
-    ## ecdsa.keypair(curve) -> {privateKey, x, y, curve}
-    return doEcKeypair(ctx, curve, docBlock, exception)
+    module.registerFn rsaVerify(pubObj: HostValue, text: string,
+        sigHex: string, hashName: string, padding ?: string):
+      ## rsa.verify(publicKey, text, sigHex, hash[, padding]) -> bool
+      try:
+        let pub = readRsaPub(pubObj)
+        let h = parseRsaHash(hashName)
+        let pad = if padding.len == 0: "pss" else: padding.toLowerAscii()
+        let sig = parseBytes(sigHex, "signature")
+        let ok =
+          case pad
+          of "pss": rsaPssVerify(pub, h, text, sig)
+          of "pkcs1v15", "pkcs1-v1_5": rsaPkcs1v15Verify(pub, h, text, sig)
+          else:
+            raise newException(ValueError,
+              "padding must be \"pss\" or \"pkcs1v15\"")
+        toJS(ctx, ok)
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "rsa.verify", e.msg)
 
-  ctx.registerFn ecSign(privateHex: string, text: string, curve: string):
-    ## ecdsa.sign(privateHex, text, curve) -> hex signature (R||S)
-    return doEcSign(ctx, privateHex, text, curve, docBlock, exception)
+    module.registerFn rsaEncrypt(pubObj: HostValue, text: string,
+        hashName: string):
+      ## rsa.encrypt(publicKey, text, hash) -> hex cipher (OAEP)
+      try:
+        let pub = readRsaPub(pubObj)
+        let h = parseRsaHash(hashName)
+        toJS(ctx, hexOut(rsaOaepEncrypt(pub, h, text)))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "rsa.encrypt", e.msg)
 
-  ctx.registerFn ecVerify(xHex: string, yHex: string, text: string, sigHex: string, curve: string):
-    ## ecdsa.verify(xHex, yHex, text, sigHex, curve) -> bool
-    return doEcVerify(ctx, xHex, yHex, text, sigHex, curve, docBlock,
-      exception)
+    module.registerFn rsaDecrypt(privObj: HostValue, cipherHex: string,
+        hashName: string):
+      ## rsa.decrypt(privateKey, cipherHex, hash) -> text (OAEP)
+      try:
+        var priv = readRsaPriv(privObj)
+        defer: wipeRsaKey(priv)
+        let h = parseRsaHash(hashName)
+        let ct = parseBytes(cipherHex, "cipher")
+        toJS(ctx, toString(rsaOaepDecrypt(priv, h, ct)))
+      except CatchableError as e:
+        return cryptoErr(ctx, docBlock, "rsa.decrypt", e.msg)
 
-  ctx.registerFn ecSharedKey(privHex: string, xHex: string, yHex: string, curve: string, infoHex ?: string):
-    ## ecdsa.sharedKey(privHex, xHex, yHex, curve[, infoHex]) -> hex
-    return doEcShared(ctx, privHex, xHex, yHex, curve, infoHex, docBlock,
-      exception)
-
-  ctx.registerFn rsaKeypair(bits: default(int, 2048)):
-    ## rsa.keypair([bits]) -> {privateKey, publicKey} (1024 is tests-only)
-    return doRsaKeypair(ctx, bits, docBlock, exception)
-
-  ctx.registerFn rsaSign(privObj: JSObjectRef, text: string, hashName: string, padding ?: string):
-    ## rsa.sign(privateKey, text, hash[, padding]) -> hex signature
-    return doRsaSign(ctx, privObj, text, hashName, padding, docBlock,
-      exception)
-
-  ctx.registerFn rsaVerify(pubObj: JSObjectRef, text: string, sigHex: string, hashName: string, padding ?: string):
-    ## rsa.verify(publicKey, text, sigHex, hash[, padding]) -> bool
-    return doRsaVerify(ctx, pubObj, text, sigHex, hashName, padding,
-      docBlock, exception)
-
-  ctx.registerFn rsaEncrypt(pubObj: JSObjectRef, text: string, hashName: string):
-    ## rsa.encrypt(publicKey, text, hash) -> hex cipher (OAEP)
-    return doRsaEncrypt(ctx, pubObj, text, hashName, docBlock, exception)
-
-  ctx.registerFn rsaDecrypt(privObj: JSObjectRef, cipherHex: string, hashName: string):
-    ## rsa.decrypt(privateKey, cipherHex, hash) -> text (OAEP)
-    return doRsaDecrypt(ctx, privObj, cipherHex, hashName, docBlock,
-      exception)
-
-  # Plain-object property sets cannot throw; no setupEx in scope here.
-  setProp(module.ctx, hashNs, "md5",
-    makeFunction(module.ctx, "md5", hashMd5), nil)
-  setProp(module.ctx, hashNs, "sha256hex",
-    makeFunction(module.ctx, "sha256hex", hashSha256), nil)
-  setProp(module.ctx, hashNs, "sha384hex",
-    makeFunction(module.ctx, "sha384hex", hashSha384), nil)
-  setProp(module.ctx, hashNs, "sha512hex",
-    makeFunction(module.ctx, "sha512hex", hashSha512), nil)
-  setProp(module.ctx, hashNs, "blake2bhex",
-    makeFunction(module.ctx, "blake2bhex", hashBlake2b), nil)
-  setProp(module.ctx, hashNs, "hmacSha256hex",
-    makeFunction(module.ctx, "hmacSha256hex", hashHmacSha256), nil)
-
-  setProp(module.ctx, aeadNs, "seal",
-    makeFunction(module.ctx, "seal", aeadSeal), nil)
-  setProp(module.ctx, aeadNs, "open",
-    makeFunction(module.ctx, "open", aeadOpen), nil)
-
-  setProp(module.ctx, signNs, "keypair",
-    makeFunction(module.ctx, "keypair", signKeypair), nil)
-  setProp(module.ctx, signNs, "keypairFromSeed",
-    makeFunction(module.ctx, "keypairFromSeed", signKeypairFromSeed), nil)
-  setProp(module.ctx, signNs, "sign",
-    makeFunction(module.ctx, "sign", signSign), nil)
-  setProp(module.ctx, signNs, "verify",
-    makeFunction(module.ctx, "verify", signVerify), nil)
-
-  setProp(module.ctx, passwordNs, "hash",
-    makeFunction(module.ctx, "hash", passwordHash), nil)
-  setProp(module.ctx, passwordNs, "verify",
-    makeFunction(module.ctx, "verify", passwordVerify), nil)
-
-  setProp(module.ctx, xNs, "keypair",
-    makeFunction(module.ctx, "keypair", xKeypair), nil)
-  setProp(module.ctx, xNs, "sharedKey",
-    makeFunction(module.ctx, "sharedKey", xSharedKey), nil)
-
-  setProp(module.ctx, aesNs, "seal",
-    makeFunction(module.ctx, "seal", aesSeal), nil)
-  setProp(module.ctx, aesNs, "open",
-    makeFunction(module.ctx, "open", aesOpen), nil)
-
-  setProp(module.ctx, ecdsaNs, "keypair",
-    makeFunction(module.ctx, "keypair", ecKeypair), nil)
-  setProp(module.ctx, ecdsaNs, "sign",
-    makeFunction(module.ctx, "sign", ecSign), nil)
-  setProp(module.ctx, ecdsaNs, "verify",
-    makeFunction(module.ctx, "verify", ecVerify), nil)
-  setProp(module.ctx, ecdsaNs, "sharedKey",
-    makeFunction(module.ctx, "sharedKey", ecSharedKey), nil)
-
-  setProp(module.ctx, rsaNs, "keypair",
-    makeFunction(module.ctx, "keypair", rsaKeypair), nil)
-  setProp(module.ctx, rsaNs, "sign",
-    makeFunction(module.ctx, "sign", rsaSign), nil)
-  setProp(module.ctx, rsaNs, "verify",
-    makeFunction(module.ctx, "verify", rsaVerify), nil)
-  setProp(module.ctx, rsaNs, "encrypt",
-    makeFunction(module.ctx, "encrypt", rsaEncrypt), nil)
-  setProp(module.ctx, rsaNs, "decrypt",
-    makeFunction(module.ctx, "decrypt", rsaDecrypt), nil)
-
-  setProp(module.ctx, module.ns, "hash", hashNs, nil)
-  setProp(module.ctx, module.ns, "aead", aeadNs, nil)
-  setProp(module.ctx, module.ns, "sign", signNs, nil)
-  setProp(module.ctx, module.ns, "password", passwordNs, nil)
-  setProp(module.ctx, module.ns, "x25519", xNs, nil)
-  setProp(module.ctx, module.ns, "aes", aesNs, nil)
-  setProp(module.ctx, module.ns, "ecdsa", ecdsaNs, nil)
-  setProp(module.ctx, module.ns, "rsa", rsaNs, nil)
+  # Assemble the eight groups over the internal host procs, then
+  # drop the internal exports so the surface matches the JSC module.
+  module.addWrapperLine("""
+const hash = {};
+const aead = {};
+const sign = {};
+const password = {};
+const x25519 = {};
+const aes = {};
+const ecdsa = {};
+const rsa = {};
+""")
+  for (group, jsName, internal) in [
+      ("hash", "md5", "hashMd5"), ("hash", "sha256hex", "hashSha256"),
+      ("hash", "sha384hex", "hashSha384"),
+      ("hash", "sha512hex", "hashSha512"),
+      ("hash", "blake2bhex", "hashBlake2b"),
+      ("hash", "hmacSha256hex", "hashHmacSha256"),
+      ("aead", "seal", "aeadSeal"), ("aead", "open", "aeadOpen"),
+      ("sign", "keypair", "signKeypair"),
+      ("sign", "keypairFromSeed", "signKeypairFromSeed"),
+      ("sign", "sign", "signSign"), ("sign", "verify", "signVerify"),
+      ("password", "hash", "passwordHash"),
+      ("password", "verify", "passwordVerify"),
+      ("x25519", "keypair", "xKeypair"),
+      ("x25519", "sharedKey", "xSharedKey"),
+      ("aes", "seal", "aesSeal"), ("aes", "open", "aesOpen"),
+      ("ecdsa", "keypair", "ecKeypair"), ("ecdsa", "sign", "ecSign"),
+      ("ecdsa", "verify", "ecVerify"),
+      ("ecdsa", "sharedKey", "ecSharedKey"),
+      ("rsa", "keypair", "rsaKeypair"), ("rsa", "sign", "rsaSign"),
+      ("rsa", "verify", "rsaVerify"),
+      ("rsa", "encrypt", "rsaEncrypt"),
+      ("rsa", "decrypt", "rsaDecrypt")]:
+    module.addWrapperLine(group & "." & jsName & " = exports." &
+      internal & ";\n")
+  for g in ["hash", "aead", "sign", "password", "x25519", "aes",
+      "ecdsa", "rsa"]:
+    module.addWrapperLine("exports." & g & " = " & g & ";\n")
+  for internal in ["hashMd5", "hashSha256", "hashSha384", "hashSha512",
+      "hashBlake2b", "hashHmacSha256", "aeadSeal", "aeadOpen",
+      "signKeypair", "signKeypairFromSeed", "signSign", "signVerify",
+      "passwordHash", "passwordVerify", "xKeypair", "xSharedKey",
+      "aesSeal", "aesOpen", "ecKeypair", "ecSign", "ecVerify",
+      "ecSharedKey", "rsaKeypair", "rsaSign", "rsaVerify",
+      "rsaEncrypt", "rsaDecrypt"]:
+    module.addWrapperLine("delete exports." & internal & ";\n")

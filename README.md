@@ -14,25 +14,40 @@
 
 > [!NOTE]
 > Carne is still experimental: it runs on macOS and Linux
-> (Linux needs `libjavascriptcoregtk-4.1-dev` installed), the `std/*` API
+> on its built-in pure-Nim engine (no system engine dependency), the `std/*` API
 > may change between 0.x releases. Entry scripts support
 > top-level `await`; package `require()` remains synchronous. Not recommended
 > for production yet, but the full test suite passes on both platforms
 > and every example below is covered by it.
 
 ## About
-A JavaScript runtime based on JavaScriptCore and Nim! No drama, no overhype. With a rich
+A JavaScript runtime written in Nim! No drama, no overhype. With a rich
 standard library, so you don't need npm anymore! Still, it ships with an efficient package manager that
 abolishes `node_modules` and keeps dependencies in one shared global store instead.
 
 Carne is not a drop-in replacement for Node.js, Bun or Deno, instead it is a runtime with an opinion: most scripts
 should not need a dependency at all. It trades the npm ocean for a standard library that covers
-everyday work out of the box, starts in ~8 ms on the back of JavaScriptCore, and stays ~6k lines of Nim,
+everyday work out of the box, starts in ~12.5 ms (cold empty script), and stays
 small enough to read in an afternoon. If you want the Node ecosystem, keep Node. If you want a
 script that just runs, take Carne.
 
+Carne's only engine is its built-in pure-Nim JavaScript engine (VanCode
+bytecode plus a dynasm JIT) linked into the binary: no JavaScriptCore or
+other system engine dependency.
+
+## Embedding the JS engine
+
+The engine embeds on its own, without the std library or the package
+manager — `import carne/runtime` gives you `runCode`/`runFileEx` and
+relative-file `require()`:
+
+```sh
+nimble install carne                      # engine only
+nimble install carne --features:stdlib    # full runtime: CLI, std/*, pkg manager, addons
+```
+
 ## 😍 Key Features
-- JavaScript runtime powered by JavaScriptCore
+- JavaScript runtime on a built-in pure-Nim engine (VanCode bytecode + dynasm JIT), statically linked
 - Powerful Standard Library fully written in Nim lang
 - Cryptographic library via [pkg/nimcypher](https://github.com/nimbase/nimcypher)
 - HTTP/1.1, H/2, UDP, TCP and WebSockets library via [pkg/powpow](https://github.com/openpeeps/powpow)
@@ -58,6 +73,12 @@ script that just runs, take Carne.
 
 ### Usage
 
+Running `carne` with no arguments prints the short form below:
+description and commands only, with every flag and its description
+hidden. `carne --help` (or `-h`) prints the same commands with each
+flag expanded; `carne pkg --help` and `carne gen --help` do the same
+for their subcommands.
+
 ```
 A JavaScript runtime in Nim
   (c) OpenPeeps | MIT License
@@ -69,7 +90,6 @@ Scripting:
   run <script.js> [args]    run a .js file (script args pass through verbatim)
   test [file] [...]         run tests/**/*.test.js (or the given file)
   build [input.nim [output]]  compile a native addon (.addon)
-    --release               optimized build (-d:release)
 
 Standard library:
   std init                  download JS stdlib (std/*) into ~/.carne/std
@@ -78,59 +98,30 @@ Standard library:
 
 Packages:
   pkg init [dir]            scaffold a new package (wizard, -Y skips it)
-    --yes, -Y               skip the wizard, use defaults
   pkg install <spec>        install a package by name, git URL, gh:user/repo alias, name#ref, or name + source URL
-    --url:<url>             pin a source URL
-    --npm                   resolve name[@wanted] from registry.npmjs.org
   pkg remove <name> [ver]   uninstall one version, or all
-    --yes                   skip confirmation prompts
   pkg update [name]         update one package, or all
-    --npm                   update from registry.npmjs.org (npm-managed only)
   pkg list                  list installed packages
   pkg develop [path]        editable install from a local directory
   pkg prune                 remove orphaned packages
-    --yes                   skip confirmation prompts
   pkg refresh               re-download registry data
   pkg publish               open a PR adding this package to the registry
-    --tags:<list>           comma-separated tags
-    --web:<url>             package website URL
-    --url:<url>             pin a source URL
-    --dry-run               no network, git, or secret changes
-    --yes                   skip confirmation prompts
   pkg token                 store the GitHub publish token (encrypted)
 
 Generating:
   gen docs                  generate API reference into carnedocs/ (JSON and/or HTML)
-    --format:<json|html|all>  docs output selection (default: all)
-    --out:<dir>             docs output directory (default: carnedocs)
-    --entry:<file>          document one file instead of the whole package
   gen ast <file>            dump the JavaScript AST of <file> (JSON or binary .ast)
-    --format:<json|bin>     ast output selection (default: json)
-    --out:<dir>             ast output directory (default: alongside the input)
   gen addon <dir>           scaffold a native addon project in <dir>
-
   gen bundle <entry>        bundle JS/CSS (resolve imports, minify by default)
-    --out:<file>            bundle output file (default: stdout)
-    --format:<fmt>          es, cjs, iife, umd, amd or system (default: es)
-    --minify:<bool>         minify JS output (default: true)
-    --mangle                mangle JS identifiers, implies minify
-    --sourcemap             emit a source map next to output, es format only
 
 Versioning:
   bump [semver]             bump version in package.json (or a direct dep)
-    --level:<level>         major, minor, or patch
-    --dep:<name>            bump a direct dependency spec (prefix kept)
   upgrade [version]         self-update carne from GitHub releases (into ~/.carne/bin)
-    --dry-run               print resolved URLs only, no changes
 
 Inspect:
   dump [pkg[@ref]]          print package.json (cwd or an installed package)
 
-options:
-    --isatty:<true|false>   override TTY detection (default: auto-detect)
-    --compat                bare require("name") resolves from installed packages
-  -h, --help                show this help
-  --version                 show version
+Run `carne --help` for full help, including all options.
 ```
 
 ## Package manager
@@ -261,14 +252,18 @@ Modules built with `init` can export constructors alongside functions and
 properties. The constructor body returns the instance object:
 
 ```nim
-import javascriptcore
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import carne/bridge
 
 init proc(module: Module) =
   exportObject:
     module.exportClass Point(x: int):
-      let point = newObject(ctx)
-      setProp(ctx, point, "x", toJS(ctx, x), exception)
+      let point = newObjectValue(ctx)
+      setProp(ctx, point, "x", toJS(ctx, x))
       point
 ```
 
@@ -343,7 +338,7 @@ so connections assigned to that worker wait while the other workers keep serving
 gates main-only setup, `close(port)` stops every worker, and teardown joins them.
 
 ## Roadmap
-- [x] JSC runtime: console/process/require/timers CLI
+- [x] Runtime CLI: console/process/require/timers
 - [x] Package management (`carne pkg`, manifests)
 - [x] Format std libs (yaml, toml, ical, env, plist, bson, csv, xml, vcard, feed)
 - [x] `std/sql`, `std/crypto`, `std/path`, `std/colors`
@@ -362,35 +357,59 @@ gates main-only setup, `close(port)` stops every worker, and teardown joins them
 - [x] `exportClass` in the module DSL (checked constructor arguments; constructor bodies return JS objects)
 - [x] Public package registry ([getcarne/carnepkgs](https://github.com/getcarne/carnepkgs))
 - [x] `carne pkg publish` (fork + PR flow, `.tokens` auth)
-- [x] Beyond macOS (Linux via JavaScriptCoreGTK 4.1)
+- [x] Beyond macOS (Linux on the pure-Nim engine)
 - [x] `carne gen bundle` (squeezy-backed JS/CSS bundler, minify + mangle, source maps)
 
 
 ## Benchmarks
 
-Kinda useless JS bench suite (`bench/js`, via `hyperfine --warmup 2 --min-runs 3`,
-macOS, `bench/run.sh` reproduces; node v22.22.1, bun 1.4.3):
+Engine shootout (`bench/js`, via `hyperfine --warmup 2 --min-runs 3`,
+macOS, `bench/run.sh` reproduces; node v22.22.1, bun 1.4.4).
+`carne` is the current binary (pure-Nim vancode engine, statically
+linked backend). The second half of the table ports algorithms from the
+[Bril benchmark suite](https://capra.cs.cornell.edu/bril/tools/bench.html).
+Every bench asserts identical stdout on all engines before timing
+(node crashes `tail_recursive`, as noted below).
 
 | Benchmark | carne | node | bun |
 |-----------|-------|------|-----|
-| fib_recursive | 42.4 ms ± 0.5 ms | 85.1 ms ± 1.1 ms | 45.5 ms ± 1.0 ms |
-| nested_loops | 9.3 ms ± 0.4 ms | 36.3 ms ± 0.7 ms | 11.9 ms ± 0.4 ms |
-| prime_sieve | 9.2 ms ± 0.3 ms | 35.0 ms ± 0.5 ms | 11.7 ms ± 0.3 ms |
-| string_concat | 9.4 ms ± 0.3 ms | 34.5 ms ± 0.5 ms | 11.7 ms ± 0.7 ms |
-| tail_recursive | 9.7 ms ± 0.3 ms | CRASHED | 11.8 ms ± 0.3 ms |
-| range_sum | 38.4 ms ± 0.4 ms | 43.8 ms ± 0.4 ms | 19.6 ms ± 0.3 ms |
-| collatz | 51.1 ms ± 0.4 ms | 69.5 ms ± 0.7 ms | 53.4 ms ± 2.3 ms |
-| array_sum | 14.6 ms ± 0.5 ms | 40.7 ms ± 0.9 ms | 16.8 ms ± 0.3 ms |
-| bubble_sort | 11.8 ms ± 0.3 ms | 36.7 ms ± 0.4 ms | 14.5 ms ± 0.3 ms |
-| object_access | 11.3 ms ± 0.3 ms | 36.9 ms ± 0.4 ms | 14.0 ms ± 0.3 ms |
-| float_math | 12.9 ms ± 0.3 ms | 39.1 ms ± 1.0 ms | 16.5 ms ± 0.4 ms |
-| call_overhead | 10.4 ms ± 0.2 ms | 35.5 ms ± 0.4 ms | 12.5 ms ± 0.3 ms |
-| fizzbuzz_count | 43.8 ms ± 0.4 ms | 64.8 ms ± 0.6 ms | 38.3 ms ± 0.4 ms |
+| fib_recursive | 103.4 ms ±  24.0 ms | 84.6 ms ±   1.8 ms | 44.4 ms ±   0.8 ms |
+| nested_loops | 14.8 ms ±   0.6 ms | 36.2 ms ±   1.3 ms | 12.1 ms ±   0.4 ms |
+| prime_sieve | 14.5 ms ±   0.5 ms | 35.5 ms ±   1.2 ms | 13.3 ms ±   7.5 ms |
+| string_concat | 14.6 ms ±   0.3 ms | 38.1 ms ±  22.3 ms | 12.1 ms ±   0.4 ms |
+| tail_recursive | 14.2 ms ±   0.3 ms | CRASHED | 11.8 ms ±   0.3 ms |
+| range_sum | 61.6 ms ±   0.3 ms | 41.8 ms ±   1.0 ms | 20.0 ms ±   0.7 ms |
+| collatz | 77.0 ms ±   0.5 ms | 74.7 ms ±  18.9 ms | 52.6 ms ±   0.5 ms |
+| array_sum | 21.6 ms ±   0.5 ms | 40.7 ms ±   1.4 ms | 17.7 ms ±   0.8 ms |
+| bubble_sort | 27.6 ms ±   2.6 ms | 39.6 ms ±   3.6 ms | 16.1 ms ±   2.4 ms |
+| object_access | 27.0 ms ±   0.8 ms | 37.3 ms ±   0.7 ms | 15.4 ms ±   6.7 ms |
+| float_math | 25.8 ms ±   2.7 ms | 40.1 ms ±   1.3 ms | 16.5 ms ±   0.4 ms |
+| call_overhead | 17.3 ms ±   7.3 ms | 35.6 ms ±   0.6 ms | 14.0 ms ±   7.0 ms |
+| fizzbuzz_count | 96.0 ms ±   1.9 ms | 67.4 ms ±   4.5 ms | 39.8 ms ±   2.3 ms |
+| ackermann | 67.8 ms ±   1.0 ms | 47.6 ms ±   2.2 ms | 20.0 ms ±   1.9 ms |
+| catalan | 24.4 ms ±   0.8 ms | 44.2 ms ±   2.1 ms | 22.0 ms ±   2.0 ms |
+| hanoi_count | 51.0 ms ±   0.5 ms | 58.1 ms ±   1.0 ms | 27.3 ms ±   0.4 ms |
+| eight_queens | 34.7 ms ±   1.0 ms | 38.8 ms ±   0.6 ms | 18.3 ms ±   6.5 ms |
+| quicksort | 21.0 ms ±   0.3 ms | 35.4 ms ±   0.5 ms | 11.6 ms ±   7.2 ms |
+| insertion_sort | 26.4 ms ±   0.3 ms | 36.8 ms ±   0.5 ms | 14.8 ms ±   0.5 ms |
+| binary_search | 36.3 ms ±  14.6 ms | 41.2 ms ±   0.8 ms | 18.3 ms ±   0.4 ms |
+| sieve | 36.1 ms ±   0.4 ms | 54.1 ms ±  14.9 ms | 23.2 ms ±   1.5 ms |
+| gcd_loop | 39.4 ms ±   0.6 ms | 37.1 ms ±   0.6 ms | 15.5 ms ±   1.0 ms |
+| graycode | 49.0 ms ±   1.0 ms | 37.4 ms ±   2.0 ms | 13.9 ms ±   0.3 ms |
+| fnv1_hash | 29.0 ms ±  10.9 ms | 37.3 ms ±   0.9 ms | 16.7 ms ±   1.3 ms |
+| mat_mul | 30.6 ms ±   0.9 ms | 42.6 ms ±  10.8 ms | 18.3 ms ±   0.5 ms |
+| leibniz_pi | 36.0 ms ±   0.7 ms | 39.2 ms ±   0.6 ms | 17.1 ms ±   0.3 ms |
+| montecarlo_pi | 79.1 ms ±   7.5 ms | 43.2 ms ±   1.3 ms | 19.8 ms ±   0.5 ms |
+| rot13 | 74.5 ms ±   1.3 ms | 113.4 ms ±   7.7 ms | 64.0 ms ±   4.4 ms |
 
-A cold `hello.js` run costs carne ~8.5 ms, so everything near that floor is
-startup-dominated (JSC context + stdlib install), not compute. Node crashes
-`tail_recursive` (no proper tail calls: stack overflow at 10k frames);
-carne inherits JSC's tail-call support, like bun.
+Carne beats node on most loop, array, string, and object benches
+(its startup floor is also lower) and trails on call-heavy numeric
+recursion (`fib_recursive`, `ackermann`, `montecarlo_pi`, `graycode`,
+`fizzbuzz_count`); bun is fastest overall. A cold empty-script run
+costs carne ~12.5 ms, so benches near that floor are
+startup-dominated, not compute. Node crashes `tail_recursive` (no
+proper tail calls: stack overflow); carne has proper tail calls,
+like bun.
 
 ### HTTP hello-world (`wrk`)
 

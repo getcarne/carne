@@ -214,9 +214,7 @@ function readF64(data, st) {
  * @param {string} s - String to inspect.
  * @returns {boolean} True on any unpaired surrogate.
  */
-var HAS_LONE = /[\ud800-\udfff]/;
 function hasLoneSurrogate(s) {
-  if (!HAS_LONE.test(s)) return false;
   for (var i = 0; i < s.length; i++) {
     var c = s.charCodeAt(i);
     if (c >= 0xd800 && c <= 0xdbff) {

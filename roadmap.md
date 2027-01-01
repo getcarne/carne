@@ -8,7 +8,7 @@ How to verify each item: `clue build`, `clue test <name>`, `./bin/carne run <fil
 
 Base: `src/carne/runtime.nim:162` (`runCodeEx`), `src/carne/modules.nim:48` (lazy registry), `src/carne/bridge.nim:1` (`registerFn` DSL).
 
-- [x] JSC runtime: console/process/require/timers CLI.
+- [x] Runtime CLI: console/process/require/timers.
 - [x] Top-level `await` in entry scripts without manual async IIFE wrapper. Keep sync path byte-identical, preserve line numbers on syntax errors, keep `pkg/*` requires sync.
 - [x] `exportClass` in the module DSL alongside `registerFn`. Same arity checks and error prefix, teardown-safe.
 - [x] Error contract: one `fn:` prefix, JSDoc-first type mismatches, `TypeError` for arg validation. Audit all std modules for bare `options.*` messages.
@@ -16,7 +16,7 @@ Base: `src/carne/runtime.nim:162` (`runCodeEx`), `src/carne/modules.nim:48` (laz
 - [x] Require cache and teardown: per-run `instances`, ordered `onTeardown`, worker thread isolation (`src/carne/modules.nim:40`).
 - [x] CLI help stays in sync: top-level usage and `gen` sub-help list the same commands and flags.
 - [x] Lazy startup (deferred event loop, per-run TLS, cached spec data).
-- [x] Beyond macOS (Linux via JavaScriptCoreGTK 4.1).
+- [x] Beyond macOS (Linux on the pure-Nim engine).
 - [x] Benchmark suite + results (`bench/js`, `bench/http-hello`).
 
 Verify: `clue test test_run`, bench scripts in `bench/`.
@@ -114,10 +114,10 @@ Verify: `clue test test_stdsync`, `carne gen docs/ast/addon` against `examples/a
 
 ## 7. Next: native compat (N-API)
 
-See `plans/napi-support.md`. Goal: `require()` pure N-API `.node` binaries through a JSC-backed shim. Non-goals for v1: `node.h`/`libuv`/`v8.h` addons, NAN-only modules, full Node builtins, ESM-native addons, Windows, cross-compiled binaries.
+See `plans/napi-support.md`. Goal: `require()` pure N-API `.node` binaries through a vancode-backed shim. Non-goals for v1: `node.h`/`libuv`/`v8.h` addons, NAN-only modules, full Node builtins, ESM-native addons, Windows, cross-compiled binaries.
 
 - [ ] Phase 0 spike (time-boxed ~2-3 days, go/no-go): throwaway C addon via `node-addon-api`, `dlopen` + `napi_register_module_v1` from a scratch Nim harness on macOS; success = `require("./hello.node").hello()` returns from `carne run`. Stop and re-scope to Carne-native SDK if the toolchain/ABI fights back.
-- [ ] Phase 1 loader + value core: `dlopen`/`dlsym`/`dlclose`, search order, per-`Runtime` cache + teardown, value bridge (undefined/null/bool/numbers/strings/objects/arrays, `typeof`), JSC error mapping. Fixture `.node` tests on macOS + Linux CI.
+- [ ] Phase 1 loader + value core: `dlopen`/`dlsym`/`dlclose`, search order, per-`Runtime` cache + teardown, value bridge (undefined/null/bool/numbers/strings/objects/arrays, `typeof`), JS error mapping. Fixture `.node` tests on macOS + Linux CI.
 - [ ] Phase 2 functions/objects/errors/buffers: `create_function`, `get_cb_info`, properties, `define_class` minimal, throw/pending-exception mapping, ArrayBuffer/Uint8Array, external + finalizers, `wrap/unwrap` minimal.
 - [ ] Phase 3 promises + threads: `create_promise`, async-work onto the powpow loop with `pending` accounting, thread-safe functions (single producer), per-thread handle isolation across http workers.
 - [ ] Phase 4 packaging + docs: native entry in the `pkg/` store with per-OS/arch artifacts, `pkg install` fetching the right one, publish rules + binary hashing, security warning (native code escapes the JS sandbox).

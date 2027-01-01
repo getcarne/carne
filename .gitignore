@@ -4,12 +4,14 @@ nimblecache/
 htmldocs/
 testresults/
 /tests/*
+/tests/test262/
 !/tests/*.nim
 !/tests/*.nims
 !/tests/fixtures/
 !/tests/fixtures/*.mo
 !/tests/fixtures/*.po
 !/tests/fixtures/*.pem
+!/tests/fuzz_native.js
 clue.lock
 bin/
 plans

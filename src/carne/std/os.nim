@@ -1,54 +1,29 @@
-# Carne std/os: synchronous OS utilities (files, dirs, process).
+# Native std/os provider for the vancode JS engine.
 #
-#   const os = require("std/os");
-#   os.readFile(path)         -> string (throws on IOError)
-#   os.readFileBytes(path)    -> Uint8Array (mmap zero-copy, throws on IOError)
-#   os.writeFile(path, data)  -> undefined
-#   os.writeFileBytes(path, data) -> undefined (data: string | Uint8Array)
-#   os.appendFile(path, data) -> undefined
-#   os.exists(path)           -> bool (files and dirs)
-#   os.isFile(path)           -> bool
-#   os.isDir(path)            -> bool
-#   os.readDir(path)          -> [{name, kind}] (kind: file|dir|symlink)
-#   os.mkdir(path[, recursive]) -> undefined
-#   os.remove(path)           -> undefined (files only)
-#   os.removeDir(path[, recursive]) -> undefined
-#   os.copy(src, dst)         -> undefined (files)
-#   os.move(src, dst)         -> undefined (files and dirs)
-#   os.stat(path)             -> {size, kind, mtimeMs, atimeMs, mode}
-#   os.chmod(path, mode)      -> undefined (mode: e.g. 420 for 0o644)
-#   os.symlink(target, path)  -> undefined (create a symlink at path)
-#   os.readLink(path)         -> string (symlink target)
-#   os.isSymlink(path)        -> bool
-#   os.tmpdir()               -> string
-#   os.homedir()              -> string
-#   os.configDir()            -> string
-#   os.cacheDir()             -> string
-#   os.pid()                  -> int
-#   os.cpuCount()             -> int (logical processors, >= 1)
-#   os.platform()             -> "macos" | "linux" (addon tag vocabulary)
-#   os.arch()                 -> "arm64" | "x86_64" (addon tag vocabulary)
-#   os.exec(cmd)              -> {code, output} (blocks the loop)
-#   os.spawn(cmd[, {onStdout, onStderr}])
-#     -> Promise<{code, stdout, stderr}> (async, loop-friendly: chunks
-#        stream to the callbacks while the process runs; stdin arrives
-#        closed, so readers see EOF)
-#
-# Everything throws a JS Error on failure. exec blocks the
-# event loop like any sync call: fine in scripts, stalls servers.
-# spawn never blocks: it polls the pipes on the shared loop and
-# settles the promise on exit.
+# Filesystem, path, process-info, exec and async spawn helpers.
+# `spawn` polls the child's pipes on the shared loop and streams
+# chunks to optional callbacks, mirroring the JSC version.
 
-import std/[algorithm, json, memfiles, os, osproc, streams, times]
+import std/[algorithm, os, osproc, streams, tables, times]
 
 when not defined(windows):
   import std/posix
 
-import javascriptcore
+import powpow/loop
 
-from powpow/loop import Loop, TimerId, addInterval, cancelTimer, stop
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 
+from ../jsnative/promises import promiseDeferred
 import ../bridge
+
+proc setNumberProp(rt: Runtime, obj: Value, name: string, v: int64) =
+  if v >= int64(low(int32)) and v <= int64(high(int32)):
+    setProp(rt, obj, name, int32Value(int32(v)))
+  else:
+    setProp(rt, obj, name, doubleValue(float64(v)))
 
 proc kindName(pc: PathComponent): string =
   case pc
@@ -59,15 +34,7 @@ proc kindName(pc: PathComponent): string =
 proc toMs(t: times.Time): int64 =
   int64(t.toUnix()) * 1000 + int64(t.nanosecond div 1_000_000)
 
-proc statToJson(info: FileInfo): JsonNode =
-  result = newJObject()
-  result["size"] = newJInt(info.size)
-  result["kind"] = %kindName(info.kind)
-  result["mtimeMs"] = %toMs(info.lastWriteTime)
-  result["atimeMs"] = %toMs(info.lastAccessTime)
-
 proc permsToMode(perms: set[FilePermission]): int =
-  ## 9-bit Unix mode from a permission set (e.g. 0o644).
   if fpUserRead in perms: result += 0o400
   if fpUserWrite in perms: result += 0o200
   if fpUserExec in perms: result += 0o100
@@ -79,7 +46,6 @@ proc permsToMode(perms: set[FilePermission]): int =
   if fpOthersExec in perms: result += 0o001
 
 proc modeToPerms(mode: int): set[FilePermission] =
-  ## Permission set from a 9-bit Unix mode (masked with 0o777).
   let m = mode and 0o777
   if (m and 0o400) != 0: result.incl(fpUserRead)
   if (m and 0o200) != 0: result.incl(fpUserWrite)
@@ -92,7 +58,6 @@ proc modeToPerms(mode: int): set[FilePermission] =
   if (m and 0o001) != 0: result.incl(fpOthersExec)
 
 proc mkdirRecursive(path: string) =
-  ## createDir through missing parents (no-op when path exists).
   var missing: seq[string] = @[]
   var cur = path
   while cur.len > 0 and not dirExists(cur) and not fileExists(cur):
@@ -105,9 +70,6 @@ proc mkdirRecursive(path: string) =
     createDir(missing[i])
 
 proc removeDirRecursive(path: string) =
-  ## Depth-first delete: files first, then dirs deepest-first, then
-  ## the root. Symlinked dirs are removed as links, never descended
-  ## into (followFilter stays empty).
   var files: seq[string] = @[]
   for p in walkDirRec(path, yieldFilter = {pcFile, pcLinkToFile,
       pcLinkToDir}, followFilter = {}):
@@ -122,10 +84,43 @@ proc removeDirRecursive(path: string) =
     removeDir(d)
   removeDir(path)
 
-const mmapThreshold = 64 * 1024
-  ## readFile maps instead of reading past this size: below it the
-  ## mmap syscall + page-table cost exceeds one streaming read, and
-  ## the bridge string snapshot (~1us/KB) dominates either way.
+proc hostOsName(): string =
+  when defined(macosx): "macos"
+  elif defined(linux): "linux"
+  else: hostOS
+
+proc hostArchName(): string =
+  when defined(arm64): "arm64"
+  elif defined(amd64): "x86_64"
+  else: hostCPU
+
+proc bytesArg(rt: Runtime, v: Value, fname: string): string =
+  ## `writeFileBytes` data arg: string bytes, a Uint8Array /
+  ## ArrayBuffer, or a plain number array.
+  ## Raises CatchableError with the old message shapes.
+  if isStringValue(v):
+    return asString(rt, v)
+  if isBytesValue(v) or isArrayBufferValue(v):
+    let (ok, s) = valueBytes(rt, v)
+    if ok:
+      return s
+  if isArrayValue(v):
+    var data = newString(arrayLength(v))
+    for i in 0 ..< arrayLength(v):
+      let item = arrayGet(v, i)
+      if isInt32(item) or isDouble(item):
+        let n = int64(toNumberValue(item))
+        data[i] = char(uint8(n and 0xFF))
+      else:
+        raise newException(CatchableError,
+          fname & ": byte array entries must be numbers, got " &
+          valueTypeName(rt, item))
+    return data
+  raise newException(CatchableError,
+    fname & ": expected string or byte array for 'data', got " &
+    valueTypeName(rt, v))
+
+# --- spawn: async child process with streamed pipes -------------------
 
 const spawnPollMs = 10
   ## spawn pipe poll cadence: chunks surface within ~10ms while each
@@ -133,23 +128,21 @@ const spawnPollMs = 10
 
 type
   SpawnState = ref object
-    p: Process
-    ctx: JSContextRef
+    procObj: Process
+    process: ProcessState
     rt: Runtime
     loop: Loop
     timerId: TimerId
-    onOut, onErr: JSObjectRef
-    resolveFn, rejectFn: JSObjectRef
-    promise: JSValueRef
+    onOut, onErr: Value
+    resolveFn, rejectFn: Value
     outAcc, errAcc: string
     outEof, errEof: bool
     settled: bool
 
-proc decSpawnPending(rt: Runtime) =
-  dec rt.pending
-  if rt.pending <= 0 and not rt.exitRequested:
-    rt.pending = 0
-    rt.loop.stop()
+proc ensureLoop(p: ProcessState): Loop =
+  if p.loop == nil:
+    p.loop = newLoop()
+  p.loop
 
 when not defined(windows):
   proc setNonBlockFd(fd: FileHandle) =
@@ -177,23 +170,18 @@ when not defined(windows):
           break
         raise newException(OSError, "read failed: " & $e)
 
-proc fireSpawnCb(st: SpawnState; fn: JSObjectRef; chunk: string) =
+proc fireSpawnCb(st: SpawnState; fn: Value; chunk: string) =
   ## Runs one stdout/stderr chunk callback inside JS. Callback throws
   ## are recorded as uncaught (exit 1 after drain) without killing
   ## the spawn: remaining chunks still stream.
-  if fn == nil:
+  if isEmpty(fn):
     return
-  var ex: JSValueRef = nil
-  var arg = toJS(st.ctx, chunk)
-  discard JSObjectCallAsFunction(st.ctx, fn, nil, 1, addr arg, addr ex)
-  if ex != nil:
-    if st.rt.uncaught.len == 0:
-      st.rt.uncaught = valueToString(st.ctx, ex)
-      st.rt.exitCode = 1
+  let arg = hostStringValue(st.rt, chunk)
+  fireJsCallback(st.process, fn, [arg])
 
 proc settleSpawn(st: SpawnState; code: int; errMsg: string) =
   ## Resolves {code, stdout, stderr} or rejects, then releases the
-  ## timer, the process and every protected handle. Idempotent.
+  ## timer, the process and one pending-work slot. Idempotent.
   if st.settled:
     return
   st.settled = true
@@ -202,53 +190,29 @@ proc settleSpawn(st: SpawnState; code: int; errMsg: string) =
   except CatchableError:
     discard
   try:
-    close(st.p)
+    close(st.procObj)
   except CatchableError:
     discard
-  var e2: JSValueRef = nil
   if errMsg == "":
-    var node = newJObject()
-    node["code"] = %code
-    node["stdout"] = %st.outAcc
-    node["stderr"] = %st.errAcc
-    let v = returnJson(st.ctx, node, "spawn", nil)
-    if v == nil:
-      let m = toJS(st.ctx, "spawn: could not convert result to JS")
-      let errObj = JSObjectMakeError(st.ctx, 1, unsafeAddr m, addr e2)
-      var arg = if errObj != nil: errObj else: m
-      discard JSObjectCallAsFunction(st.ctx, st.rejectFn, nil, 1,
-        addr arg, addr e2)
-    else:
-      var vv = v
-      JSValueProtect(st.ctx, v)
-      discard JSObjectCallAsFunction(st.ctx, st.resolveFn, nil, 1,
-        addr vv, addr e2)
-      JSValueUnprotect(st.ctx, v)
+    var obj = initOrderedTable[string, HostValue]()
+    obj["code"] = hvInt(int64(code))
+    obj["stdout"] = hvString(st.outAcc)
+    obj["stderr"] = hvString(st.errAcc)
+    let resVal = fromHostValue(st.rt, hvObject(obj))
+    fireJsCallback(st.process, st.resolveFn, [resVal])
   else:
-    let m = toJS(st.ctx, errMsg)
-    let errObj = JSObjectMakeError(st.ctx, 1, unsafeAddr m, addr e2)
-    var arg = if errObj != nil: errObj else: m
-    discard JSObjectCallAsFunction(st.ctx, st.rejectFn, nil, 1,
-      addr arg, addr e2)
-  if st.onOut != nil:
-    JSValueUnprotect(st.ctx, st.onOut)
-  if st.onErr != nil:
-    JSValueUnprotect(st.ctx, st.onErr)
-  JSValueUnprotect(st.ctx, st.promise)
-  JSValueUnprotect(st.ctx, st.resolveFn)
-  JSValueUnprotect(st.ctx, st.rejectFn)
-  decSpawnPending(st.rt)
+    let errVal = makeError(st.rt, "Error", errMsg)
+    fireJsCallback(st.process, st.rejectFn, [errVal])
+  decPendingWork(st.process)
 
 proc drainSpawnStream(st: SpawnState; isOut: bool) =
   ## One non-blocking drain of a single pipe: accumulate, stream the
   ## chunk to its callback, latch EOF. Read errors fail the spawn.
-  when defined(windows):
-    discard
-  else:
+  when not defined(windows):
     var eof = false
     let chunk =
-      if isOut: readAvailFd(st.p.outputHandle, eof)
-      else: readAvailFd(st.p.errorHandle, eof)
+      if isOut: readAvailFd(st.procObj.outputHandle, eof)
+      else: readAvailFd(st.procObj.errorHandle, eof)
     if chunk.len > 0:
       if isOut:
         st.outAcc.add(chunk)
@@ -272,7 +236,7 @@ proc pollSpawn(st: SpawnState) =
       drainSpawnStream(st, true)
     if not st.errEof:
       drainSpawnStream(st, false)
-    let code = peekExitCode(st.p)
+    let code = peekExitCode(st.procObj)
     if code != -1:
       if not st.outEof:
         drainSpawnStream(st, true)
@@ -282,98 +246,38 @@ proc pollSpawn(st: SpawnState) =
   except CatchableError as e:
     settleSpawn(st, -1, "spawn: " & e.msg)
 
-proc readFileFast(path: string): string =
-  ## readFile with an mmap fast path for large regular files. Small,
-  ## empty and non-mappable inputs (pipes, proc, dirs) fall back to
-  ## readFile, so errors stay byte-identical to the plain call. Raises
-  ## IOError/OSError like readFile.
-  let size =
-    try:
-      getFileSize(path)
-    except OSError:
-      return readFile(path)
-  if size <= mmapThreshold:
-    return readFile(path)
-  var mf: MemFile
-  try:
-    mf = memfiles.open(path)
-  except OSError:
-    return readFile(path)
-  try:
-    if mf.size <= 0:
-      result = readFile(path)
-    else:
-      # Immediate copy + close keeps the truncate-SIGBUS window tiny;
-      # the mapping never outlives this call.
-      result = newString(mf.size)
-      copyMem(addr result[0], mf.mem, mf.size)
-  finally:
-    mf.close()
-
-## Builds the std/os namespace object.
-init proc(module: Module) =
+bridge.init proc(module: bridge.Module) =
   exportObject:
 
     module.registerFn readFile(path: string):
-      ## os.readFile(path) -> string (throws on IOError)
+      ## os.readFile(path) -> string
       try:
-        toJS(ctx, readFileFast(path))
-      except IOError as e:
-        throwError(ctx, "readFile: " & e.msg, exception)
-        nil
-      except OSError as e:
-        throwError(ctx, "readFile: " & e.msg, exception)
-        nil
+        toJS(ctx, readFile(path))
+      except CatchableError as e:
+        return throwError(ctx, "readFile: " & e.msg, exception)
 
     module.registerFn readFileBytes(path: string):
-      ## os.readFileBytes(path) -> Uint8Array (mmap zero-copy, throws on IOError)
+      ## os.readFileBytes(path) -> Uint8Array
       try:
-        when not defined(windows):
-          let size =
-            try:
-              getFileSize(path)
-            except OSError:
-              return toJSUint8Copy(ctx, readFile(path), "readFileBytes",
-                exception)
-          if size <= 0:
-            return toJSUint8Copy(ctx, readFile(path), "readFileBytes",
-              exception)
-          var mf: MemFile
-          try:
-            mf = memfiles.open(path)
-          except OSError:
-            return toJSUint8Copy(ctx, readFile(path), "readFileBytes",
-              exception)
-          if mf.size <= 0:
-            mf.close()
-            return toJSUint8Copy(ctx, readFile(path), "readFileBytes",
-              exception)
-          # Ownership moves to JSC (munmap on GC): never close mf
-          # past this point, on success or failure.
-          let m = mf.mem
-          let s = mf.size
-          return toJSUint8Mmap(ctx, m, s, "readFileBytes", exception)
-        else:
-          return toJSUint8Copy(ctx, readFile(path), "readFileBytes",
-            exception)
-      except IOError as e:
-        throwError(ctx, "readFileBytes: " & e.msg, exception)
-        nil
-      except OSError as e:
-        throwError(ctx, "readFileBytes: " & e.msg, exception)
-        nil
+        bytesValue(ctx, readFile(path))
+      except CatchableError as e:
+        return throwError(ctx, "readFileBytes: " & e.msg, exception)
 
     module.registerFn writeFile(path: string, data: string):
       ## os.writeFile(path, data) -> undefined
       try:
         writeFile(path, data)
-      except IOError as e:
-        throwError(ctx, "writeFile: " & e.msg, exception)
-        return nil
-      except OSError as e:
-        throwError(ctx, "writeFile: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+      except CatchableError as e:
+        return throwError(ctx, "writeFile: " & e.msg, exception)
+      undefinedValue()
+
+    module.registerFn writeFileBytes(path: string, data: Value):
+      ## os.writeFileBytes(path, data) -> undefined
+      try:
+        writeFile(path, bytesArg(ctx, data, "writeFileBytes"))
+      except CatchableError as e:
+        return throwError(ctx, "writeFileBytes: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn appendFile(path: string, data: string):
       ## os.appendFile(path, data) -> undefined
@@ -383,32 +287,12 @@ init proc(module: Module) =
           f.write(data)
         finally:
           f.close()
-      except IOError as e:
-        throwError(ctx, "appendFile: " & e.msg, exception)
-        return nil
-      except OSError as e:
-        throwError(ctx, "appendFile: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
-
-    module.registerFn writeFileBytes(path: string, data: JSValueRef):
-      ## os.writeFileBytes(path, data) -> undefined (data: string | Uint8Array)
-      var bytes: string
-      if not readBytesParam(ctx, data, "writeFileBytes", "data", docBlock,
-          exception, bytes):
-        return nil
-      try:
-        writeFile(path, bytes)
-      except IOError as e:
-        throwError(ctx, "writeFileBytes: " & e.msg, exception)
-        return nil
-      except OSError as e:
-        throwError(ctx, "writeFileBytes: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+      except CatchableError as e:
+        return throwError(ctx, "appendFile: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn exists(path: string):
-      ## os.exists(path) -> bool (files and dirs)
+      ## os.exists(path) -> bool
       toJS(ctx, fileExists(path) or dirExists(path))
 
     module.registerFn isFile(path: string):
@@ -420,18 +304,24 @@ init proc(module: Module) =
       toJS(ctx, dirExists(path))
 
     module.registerFn readDir(path: string):
-      ## os.readDir(path) -> [{name, kind}]
-      var entries = newJArray()
+      ## os.readDir(path) -> array of {name, kind}
       try:
+        var entries: seq[tuple[name, kind: string]] = @[]
         for pc, entry in walkDir(path, checkDir = true):
-          var obj = newJObject()
-          obj["name"] = %entry.extractFilename()
-          obj["kind"] = %kindName(pc)
-          entries.add(obj)
-      except OSError as e:
-        throwError(ctx, "readDir: " & e.msg, exception)
-        return nil
-      returnJson(ctx, entries, "readDir", exception)
+          entries.add((entry.extractFilename(), kindName(pc)))
+        let arr = newArrayValue(ctx, entries.len)
+        discard pushRoot(ctx, arr)
+        for entry in entries:
+          let obj = newObjectValue(ctx)
+          discard pushRoot(ctx, obj)
+          setStringProp(ctx, obj, "name", entry.name)
+          setStringProp(ctx, obj, "kind", entry.kind)
+          arrayPush(arr, obj)
+          discard popRoot(ctx)
+        discard popRoot(ctx)
+        arr
+      except CatchableError as e:
+        return throwError(ctx, "readDir: " & e.msg, exception)
 
     module.registerFn mkdir(path: string, recursive ?: bool):
       ## os.mkdir(path[, recursive]) -> undefined
@@ -440,19 +330,17 @@ init proc(module: Module) =
           mkdirRecursive(path)
         else:
           createDir(path)
-      except OSError as e:
-        throwError(ctx, "mkdir: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+      except CatchableError as e:
+        return throwError(ctx, "mkdir: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn remove(path: string):
-      ## os.remove(path) -> undefined (files only)
+      ## os.remove(path) -> undefined
       try:
         removeFile(path)
-      except OSError as e:
-        throwError(ctx, "remove: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+      except CatchableError as e:
+        return throwError(ctx, "remove: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn removeDir(path: string, recursive ?: bool):
       ## os.removeDir(path[, recursive]) -> undefined
@@ -461,212 +349,204 @@ init proc(module: Module) =
           removeDirRecursive(path)
         else:
           removeDir(path)
-      except OSError as e:
-        throwError(ctx, "removeDir: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+      except CatchableError as e:
+        return throwError(ctx, "removeDir: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn copy(src: string, dst: string):
-      ## os.copy(src, dst) -> undefined (files)
+      ## os.copy(src, dst) -> undefined
       try:
         copyFile(src, dst)
-      except OSError as e:
-        throwError(ctx, "copy: " & e.msg, exception)
-        return nil
-      except IOError as e:
-        throwError(ctx, "copy: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+      except CatchableError as e:
+        return throwError(ctx, "copy: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn move(src: string, dst: string):
-      ## os.move(src, dst) -> undefined (files and dirs)
+      ## os.move(src, dst) -> undefined
       try:
         moveFile(src, dst)
-      except OSError as e:
-        throwError(ctx, "move: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+      except CatchableError as e:
+        return throwError(ctx, "move: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn stat(path: string):
       ## os.stat(path) -> {size, kind, mtimeMs, atimeMs, mode}
       try:
-        var node = statToJson(getFileInfo(path))
+        let info = getFileInfo(path)
+        let obj = newObjectValue(ctx)
+        discard pushRoot(ctx, obj)
+        setNumberProp(ctx, obj, "size", int64(info.size))
+        setStringProp(ctx, obj, "kind", kindName(info.kind))
+        setNumberProp(ctx, obj, "mtimeMs", toMs(info.lastWriteTime))
+        setNumberProp(ctx, obj, "atimeMs", toMs(info.lastAccessTime))
+        var mode = 0
         try:
-          node["mode"] = newJInt(permsToMode(getFilePermissions(path)))
+          mode = permsToMode(getFilePermissions(path))
         except OSError, IOError:
-          node["mode"] = newJInt(0)
-        returnJson(ctx, node, "stat", exception)
-      except OSError as e:
-        throwError(ctx, "stat: " & e.msg, exception)
-        nil
+          mode = 0
+        setIntProp(ctx, obj, "mode", int32(mode))
+        discard popRoot(ctx)
+        obj
+      except CatchableError as e:
+        return throwError(ctx, "stat: " & e.msg, exception)
 
-    module.registerFn chmod(path: string, mode: int):
-      ## os.chmod(path, mode) -> undefined (mode is a Unix mode, e.g. 420 for 0o644)
-      if mode < 0 or mode > 0o777:
-        throwError(ctx, "chmod: mode out of range (0..511)", exception)
-        return nil
+    module.registerFn chmod(path: string, mode: float):
+      ## os.chmod(path, mode) -> undefined
+      let m = int(mode)
+      if m < 0 or m > 0o777:
+        return throwError(ctx, "chmod: mode out of range (0..511)",
+          exception)
       try:
-        setFilePermissions(path, modeToPerms(mode))
-      except OSError as e:
-        throwError(ctx, "chmod: " & e.msg, exception)
-        return nil
-      except IOError as e:
-        throwError(ctx, "chmod: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+        setFilePermissions(path, modeToPerms(m))
+      except CatchableError as e:
+        return throwError(ctx, "chmod: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn symlink(target: string, path: string):
-      ## os.symlink(target, path) -> undefined (create a symlink at path)
+      ## os.symlink(target, path) -> undefined
       try:
         createSymlink(target, path)
-      except OSError as e:
-        throwError(ctx, "symlink: " & e.msg, exception)
-        return nil
-      except IOError as e:
-        throwError(ctx, "symlink: " & e.msg, exception)
-        return nil
-      JSValueMakeUndefined(ctx)
+      except CatchableError as e:
+        return throwError(ctx, "symlink: " & e.msg, exception)
+      undefinedValue()
 
     module.registerFn readLink(path: string):
-      ## os.readLink(path) -> string (symlink target)
+      ## os.readLink(path) -> string
       try:
         toJS(ctx, expandSymlink(path))
-      except OSError as e:
-        throwError(ctx, "readLink: " & e.msg, exception)
-        nil
-      except IOError as e:
-        throwError(ctx, "readLink: " & e.msg, exception)
-        nil
+      except CatchableError as e:
+        return throwError(ctx, "readLink: " & e.msg, exception)
 
     module.registerFn isSymlink(path: string):
       ## os.isSymlink(path) -> bool
       toJS(ctx, symlinkExists(path))
 
     module.registerFn tmpdir():
-      ## os.tmpdir() -> temp directory path
+      ## os.tmpdir() -> string
       try:
         toJS(ctx, getTempDir())
-      except OSError as e:
-        throwError(ctx, "tmpdir: " & e.msg, exception)
-        nil
+      except CatchableError as e:
+        return throwError(ctx, "tmpdir: " & e.msg, exception)
 
     module.registerFn homedir():
-      ## os.homedir() -> home directory path
+      ## os.homedir() -> string
       try:
         toJS(ctx, getHomeDir())
-      except OSError as e:
-        throwError(ctx, "homedir: " & e.msg, exception)
-        nil
+      except CatchableError as e:
+        return throwError(ctx, "homedir: " & e.msg, exception)
 
     module.registerFn configDir():
-      ## os.configDir() -> config directory path
+      ## os.configDir() -> string
       try:
         toJS(ctx, getConfigDir())
-      except OSError as e:
-        throwError(ctx, "configDir: " & e.msg, exception)
-        nil
+      except CatchableError as e:
+        return throwError(ctx, "configDir: " & e.msg, exception)
 
     module.registerFn cacheDir():
-      ## os.cacheDir() -> cache directory path
+      ## os.cacheDir() -> string
       try:
         toJS(ctx, getCacheDir())
-      except OSError as e:
-        throwError(ctx, "cacheDir: " & e.msg, exception)
-        nil
+      except CatchableError as e:
+        return throwError(ctx, "cacheDir: " & e.msg, exception)
 
     module.registerFn pid():
-      ## os.pid() -> current process id
-      toJS(ctx, int(getCurrentProcessId()))
+      ## os.pid() -> number
+      toJS(ctx, int64(getCurrentProcessId()))
 
     module.registerFn cpuCount():
-      ## os.cpuCount() -> logical processor count (>= 1)
-      toJS(ctx, max(countProcessors(), 1))
+      ## os.cpuCount() -> number
+      toJS(ctx, int64(max(countProcessors(), 1)))
 
     module.registerFn platform():
-      ## os.platform() -> "macos" | "linux" (matches addon file tags)
+      ## os.platform() -> string
       toJS(ctx, hostOsName())
 
     module.registerFn arch():
-      ## os.arch() -> "arm64" | "x86_64" (matches addon file tags)
+      ## os.arch() -> string
       toJS(ctx, hostArchName())
 
     module.registerFn exec(cmd: string):
-      ## os.exec(cmd) -> {code, output} (blocks the loop)
+      ## os.exec(cmd) -> {code, output}
       try:
         let res = execCmdEx(cmd)
-        var obj = newJObject()
-        obj["code"] = %res.exitCode
-        obj["output"] = %res.output
-        returnJson(ctx, obj, "exec", exception)
-      except OSError as e:
-        throwError(ctx, "exec: " & e.msg, exception)
-        nil
-      except IOError as e:
-        throwError(ctx, "exec: " & e.msg, exception)
-        nil
+        let obj = newObjectValue(ctx)
+        discard pushRoot(ctx, obj)
+        setIntProp(ctx, obj, "code", int32(res.exitCode))
+        let outVal = hostStringValue(ctx, res.output)
+        discard pushRoot(ctx, outVal)
+        setProp(ctx, obj, "output", outVal)
+        discard popRoot(ctx)
+        discard popRoot(ctx)
+        obj
+      except CatchableError as e:
+        return throwError(ctx, "exec: " & e.msg, exception)
 
-    module.registerFn spawn(cmd: string, optsObj ?: JSObjectRef):
+    module.registerFn spawn(cmd: string,
+        optsObj: default(Value, undefinedValue())):
       ## os.spawn(cmd[, {onStdout, onStderr}]) -> Promise<{code, stdout, stderr}>
       ## (async and loop-friendly: chunks stream to the callbacks while
       ## the process runs; stdin arrives closed, so readers see EOF)
-      var onOut, onErr: JSObjectRef = nil
-      if optsObj != nil:
-        for (key, dst) in [("onStdout", addr onOut),
-            ("onStderr", addr onErr)]:
-          var ferr = ""
-          let f = getField(ctx, optsObj, key, ferr)
-          if ferr != "":
-            throwError(ctx, "spawn: options." & key & " " & ferr,
-              exception)
-            return nil
-          case f.kind
-          of nvkFunction:
-            dst[] = f.raw
-          of nvkUndefined, nvkNull:
-            discard
+      var onOut = emptyValue()
+      var onErr = emptyValue()
+      if not isEmpty(optsObj) and not isNullOrUndefined(optsObj):
+        if not isObjectValue(optsObj):
+          return throwError(ctx,
+            "spawn: options must be an object, got " &
+            valueTypeName(ctx, optsObj), exception)
+        for key in ["onStdout", "onStderr"]:
+          let fv = getProp(ctx, optsObj, key)
+          if isEmpty(fv) or isUndefined(fv) or isNull(fv):
+            continue
+          if isCell(fv) and kindOfCell(fv) == cellFunction:
+            if key == "onStdout": onOut = fv
+            else: onErr = fv
           else:
-            throwError(ctx, "spawn: options." & key &
-              " must be a function, got " & jsTypeName(f.kind), exception)
-            return nil
-      var p: Process = nil
+            return throwError(ctx, "spawn: options." & key &
+              " must be a function, got " & valueTypeName(ctx, fv),
+              exception)
+      var procObj: Process = nil
       try:
-        p = startProcess(cmd, options = {poEvalCommand})
-        streams.close(p.inputStream)
+        procObj = startProcess(cmd, options = {poEvalCommand})
+        streams.close(procObj.inputStream)
         when not defined(windows):
-          setNonBlockFd(p.outputHandle)
-          setNonBlockFd(p.errorHandle)
+          setNonBlockFd(procObj.outputHandle)
+          setNonBlockFd(procObj.errorHandle)
       except CatchableError as e:
-        if p != nil:
+        if procObj != nil:
           try:
-            close(p)
+            close(procObj)
           except CatchableError:
             discard
-        throwError(ctx, "spawn: " & e.msg, exception)
-        return nil
-      var resolveFn, rejectFn: JSObjectRef
-      var mkEx: JSValueRef = nil
-      let promise = JSObjectMakeDeferredPromise(ctx, addr resolveFn,
-        addr rejectFn, addr mkEx)
-      if promise == nil or mkEx != nil:
+        return throwError(ctx, "spawn: " & e.msg, exception)
+      let p = module.ctx.process
+      if p == nil:
         try:
-          close(p)
+          close(procObj)
         except CatchableError:
           discard
-        throwError(ctx, "spawn: could not create promise", exception)
-        return nil
-      let rt = currentRt()
-      JSValueProtect(ctx, promise)
-      JSValueProtect(ctx, resolveFn)
-      JSValueProtect(ctx, rejectFn)
-      if onOut != nil:
-        JSValueProtect(ctx, onOut)
-      if onErr != nil:
-        JSValueProtect(ctx, onErr)
-      let loop = rt.ensureLoop()
-      inc rt.pending
-      let st = SpawnState(p: p, ctx: ctx, rt: rt, loop: loop,
-        onOut: onOut, onErr: onErr, resolveFn: resolveFn,
-        rejectFn: rejectFn, promise: promise)
-      st.timerId = loop.addInterval(spawnPollMs,
+        return throwError(ctx, "spawn: could not create promise",
+          exception)
+      let (promiseObj, resolveFn, rejectFn) =
+        promiseDeferred(p, ctx)
+      if isEmpty(resolveFn):
+        try:
+          close(procObj)
+        except CatchableError:
+          discard
+        return throwError(ctx, "spawn: could not create promise",
+          exception)
+      rootAsyncValue(p, ctx, promiseObj)
+      rootAsyncValue(p, ctx, resolveFn)
+      rootAsyncValue(p, ctx, rejectFn)
+      if not isEmpty(onOut):
+        rootAsyncValue(p, ctx, onOut)
+      if not isEmpty(onErr):
+        rootAsyncValue(p, ctx, onErr)
+      let lp = ensureLoop(p)
+      inc p.pendingWork
+      let st = SpawnState(procObj: procObj, process: p, rt: ctx,
+        loop: lp, onOut: onOut, onErr: onErr, resolveFn: resolveFn,
+        rejectFn: rejectFn)
+      st.timerId = lp.addInterval(spawnPollMs,
         proc(id: int) = pollSpawn(st))
-      promise
+      promiseObj

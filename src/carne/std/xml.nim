@@ -1,207 +1,104 @@
-# Carne std/xml: XML parsing and serialization via openparser.
-#
-#   const xml = require("std/xml");
-#   xml.parse(text)   -> {tag, attrs, children} (text nodes are strings)
-#   xml.stringify(node) -> string
-#
-# Elements + text/cdata only: comments, prologs and doctypes are dropped
-# on parse. Roundtrip target: parse(stringify(parse(x))) deep-equals
-# parse(x) for documents without those dropped nodes.
+# Native std/xml provider for the vancode JS engine.
 
 import std/tables
 
-import javascriptcore
-
 import pkg/openparser/xml
+
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
 
 import ../bridge
 
-proc xmlNodeToJS(ctx: JSContextRef; n: XmlNode): JSValueRef =
-  ## XmlNode -> live JS value, no JsonNode middle layer. Non-content
-  ## children (comments, prologs) are dropped, as before.
+proc xmlToHost(n: XmlNode): HostValue =
   case n.kind
   of xnElement:
-    let attrs = newObject(ctx)
-    if attrs == nil:
-      return nil
-    JSValueProtect(ctx, attrs)
-    try:
-      var ex: JSValueRef = nil
-      for k, v in n.attrs.pairs:
-        setProp(ctx, attrs, k, toJS(ctx, v), addr ex)
-        if ex != nil:
-          return nil
-      var ex2: JSValueRef = nil
-      let children = JSObjectMakeArray(ctx, 0, nil, addr ex2)
-      if ex2 != nil or children == nil:
-        return nil
-      JSValueProtect(ctx, children)
-      try:
-        var idx = 0
-        for c in n.children:
-          case c.kind
-          of xnElement, xnText, xnCdata:
-            let j = xmlNodeToJS(ctx, c)
-            if j == nil:
-              return nil
-            JSObjectSetPropertyAtIndex(ctx, children, cuint(idx), j,
-              addr ex2)
-            if ex2 != nil:
-              return nil
-            inc idx
-          else:
-            discard
-        let obj = newObject(ctx)
-        if obj == nil:
-          return nil
-        JSValueProtect(ctx, obj)
-        try:
-          setProp(ctx, obj, "tag", toJS(ctx, n.tag), addr ex)
-          setProp(ctx, obj, "attrs", attrs, addr ex)
-          setProp(ctx, obj, "children", children, addr ex)
-          if ex != nil:
-            return nil
-          result = obj
-        finally:
-          JSValueUnprotect(ctx, obj)
-      finally:
-        JSValueUnprotect(ctx, children)
-    finally:
-      JSValueUnprotect(ctx, attrs)
+    var attrs = initOrderedTable[string, HostValue]()
+    for k, v in n.attrs.pairs:
+      attrs[k] = hvString(v)
+    var children: seq[HostValue] = @[]
+    for c in n.children:
+      case c.kind
+      of xnElement, xnText, xnCdata:
+        children.add(xmlToHost(c))
+      else:
+        discard
+    var obj = initOrderedTable[string, HostValue]()
+    obj["tag"] = hvString(n.tag)
+    obj["attrs"] = hvObject(attrs)
+    obj["children"] = hvArray(children)
+    hvObject(obj)
   of xnText:
-    result = toJS(ctx, n.text)
+    hvString(n.text)
   of xnCdata:
-    result = toJS(ctx, n.cdata)
+    hvString(n.cdata)
   else:
-    result = JSValueMakeNull(ctx)
+    hvNull()
 
-proc xmlErr(msg: string): ref CatchableError =
-  newException(CatchableError, msg)
+proc reqProp(obj: OrderedTable[string, HostValue], key: string): HostValue =
+  if key notin obj:
+    raise newException(CatchableError,
+      "node object needs \"" & key & "\"")
+  obj[key]
 
-proc jsProp(ctx: JSContextRef; obj: JSValueRef; key: string): JSValueRef =
-  ## Raw required property. Raises like the old validators.
-  let k = newJSString(key)
-  defer: JSStringRelease(k)
-  var ex: JSValueRef = nil
-  let prop = JSObjectGetProperty(ctx, obj, k, addr ex)
-  if ex != nil or prop == nil:
-    raise xmlErr("node object needs \"" & key & "\"")
-  let t = JSValueGetType(ctx, prop)
-  if t == kJSTypeUndefined:
-    raise xmlErr("node object needs \"" & key & "\"")
-  prop
-
-proc jsToXmlNode(ctx: JSContextRef; v: JSValueRef; depth: int): XmlNode =
-  ## {tag, attrs, children} (or a text string) -> XmlNode in one walk.
-  if v == nil:
-    raise xmlErr("node must be an object with tag/attrs/children")
-  if depth > maxDumpDepth:
-    raise xmlErr("node is too deeply nested or circular")
-  if jsSkipped(ctx, v):
-    raise xmlErr("node must be an object with tag/attrs/children")
-  if JSValueGetType(ctx, v) == kJSTypeString:
-    var ex: JSValueRef = nil
-    let s = JSValueToStringCopy(ctx, v, addr ex)
-    if s == nil:
-      raise xmlErr("node must be an object with tag/attrs/children")
-    defer: JSStringRelease(s)
-    return XmlNode(kind: xnText, text: $s)
-  if JSValueGetType(ctx, v) != kJSTypeObject or
-      JSValueIsArray(ctx, v):
-    raise xmlErr("node must be an object with tag/attrs/children")
-  let tagProp = jsProp(ctx, v, "tag")
-  if JSValueGetType(ctx, tagProp) != kJSTypeString:
-    raise xmlErr("node object needs a string \"tag\"")
-  var tagEx: JSValueRef = nil
-  let tagStr = JSValueToStringCopy(ctx, tagProp, addr tagEx)
-  if tagStr == nil:
-    raise xmlErr("node object needs a string \"tag\"")
-  defer: JSStringRelease(tagStr)
-  let attrsProp = jsProp(ctx, v, "attrs")
-  if JSValueGetType(ctx, attrsProp) != kJSTypeObject or
-      JSValueIsArray(ctx, attrsProp):
-    raise xmlErr("node object needs an object \"attrs\"")
-  let childrenProp = jsProp(ctx, v, "children")
-  if JSValueGetType(ctx, childrenProp) != kJSTypeObject or
-      not JSValueIsArray(ctx, childrenProp):
-    raise xmlErr("node object needs an array \"children\"")
+proc hostToXml(v: HostValue, depth: int): XmlNode =
+  if depth > maxHostValueDepth:
+    raise newException(CatchableError,
+      "node is too deeply nested or circular")
+  case v.kind
+  of hvString:
+    return XmlNode(kind: xnText, text: v.strVal)
+  of hvObject:
+    discard
+  else:
+    raise newException(CatchableError,
+      "node must be an object with tag/attrs/children")
+  let tagV = reqProp(v.objVal, "tag")
+  if tagV.kind != hvString:
+    raise newException(CatchableError,
+      "node object needs a string \"tag\"")
+  let attrsV = reqProp(v.objVal, "attrs")
+  if attrsV.kind != hvObject:
+    raise newException(CatchableError,
+      "node object needs an object \"attrs\"")
+  let childrenV = reqProp(v.objVal, "children")
+  if childrenV.kind != hvArray:
+    raise newException(CatchableError,
+      "node object needs an array \"children\"")
   var attrs = initOrderedTable[string, string]()
-  let names = JSObjectCopyPropertyNames(ctx, attrsProp)
-  if names == nil:
-    raise xmlErr("node object needs an object \"attrs\"")
-  defer: JSPropertyNameArrayRelease(names)
-  let count = int(JSPropertyNameArrayGetCount(names))
-  for idx in 0 ..< count:
-    let jsName = JSPropertyNameArrayGetNameAtIndex(names, csize_t(idx))
-    let key = $jsName
-    var pEx: JSValueRef = nil
-    let aval = JSObjectGetProperty(ctx, attrsProp, jsName, addr pEx)
-    if pEx != nil or aval == nil:
-      raise xmlErr("attribute \"" & key & "\" must be a string")
-    if JSValueGetType(ctx, aval) != kJSTypeString:
-      raise xmlErr("attribute \"" & key & "\" must be a string")
-    var aEx: JSValueRef = nil
-    let aStr = JSValueToStringCopy(ctx, aval, addr aEx)
-    if aStr == nil:
-      raise xmlErr("attribute \"" & key & "\" must be a string")
-    defer: JSStringRelease(aStr)
-    attrs[key] = $aStr
-  var lenEx: JSValueRef = nil
-  let lenKey = newJSString("length")
-  defer: JSStringRelease(lenKey)
-  let lenV = JSObjectGetProperty(ctx, childrenProp, lenKey, addr lenEx)
-  if lenEx != nil or lenV == nil:
-    raise xmlErr("node object needs an array \"children\"")
-  var lenEx2: JSValueRef = nil
-  let n = int(JSValueToNumber(ctx, lenV, addr lenEx2))
-  if lenEx2 != nil or n < 0:
-    raise xmlErr("node object needs an array \"children\"")
+  for k, av in attrsV.objVal.pairs:
+    if av.kind != hvString:
+      raise newException(CatchableError,
+        "attribute \"" & k & "\" must be a string")
+    attrs[k] = av.strVal
   var children: seq[XmlNode] = @[]
-  for idx in 0 ..< n:
-    var eEx: JSValueRef = nil
-    let item = JSObjectGetPropertyAtIndex(ctx, childrenProp, cuint(idx),
-      addr eEx)
-    if eEx != nil or item == nil:
-      raise xmlErr("node must be an object with tag/attrs/children")
-    children.add(jsToXmlNode(ctx, item, depth + 1))
-  XmlNode(kind: xnElement, tag: $tagStr, attrs: attrs,
+  for item in childrenV.arrVal:
+    children.add(hostToXml(item, depth + 1))
+  XmlNode(kind: xnElement, tag: tagV.strVal, attrs: attrs,
     children: children)
 
-## Builds the std/xml namespace object.
-init proc(module: Module) =
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn parse(data: JSValueRef):
-      ## xml.parse(data) -> {tag, attrs, children}
-      ## (data: string or Uint8Array)
-      var text = ""
-      if not readBytesParam(ctx, data, "parse", "data", docBlock,
-          exception, text):
-        return nil
+    module.registerFn parse(data: string):
+      ## xml.parse(data) -> object
       try:
-        let node = fromXml(text)
+        let node = fromXml(data)
         if node == nil or node.kind != xnElement:
-          throwError(ctx, "parse: no root element", exception)
-          return nil
-        let j = xmlNodeToJS(ctx, node)
-        if j == nil:
-          throwError(ctx, "parse: could not convert result to JS",
-            exception)
-          return nil
-        j
+          return throwError(ctx, "parse: no root element", exception)
+        toJS(ctx, xmlToHost(node))
       except CatchableError as e:
-        throwError(ctx, "parse: " & e.msg, exception)
-        nil
+        return throwError(ctx, "parse: " & e.msg, exception)
 
-    module.registerFn stringify(value: JSValueRef):
-      ## xml.stringify(node) -> string
+    module.registerFn stringify(value: HostValue):
+      ## xml.stringify(value) -> string
       try:
-        let node = jsToXmlNode(ctx, value, 0)
+        let node = hostToXml(value, 0)
         if node.kind != xnElement:
-          throwError(ctx, "stringify: root must be an object with tag/attrs/children",
+          return throwError(ctx,
+            "stringify: root must be an object with tag/attrs/children",
             exception)
-          return nil
         toJS(ctx, toXml(node))
       except CatchableError as e:
-        throwError(ctx, "stringify: " & e.msg, exception)
-        nil
+        return throwError(ctx, "stringify: " & e.msg, exception)

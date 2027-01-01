@@ -1,263 +1,175 @@
-# Carne std/csv: CSV parsing and serialization.
-#
-#   const csv = require("std/csv");
-#   csv.parse(text[, {headers, delimiter, quote}]) -> array
-#   csv.stringify(value[, {delimiter, quote, headers}]) -> string
-#
-# Without headers: array of string arrays. With `headers: true` the first
-# row becomes keys and the result is an array of objects. openparser's CSV
-# reader is MemFile-based, so input goes through a temp file.
-# stringify is a Carne writer (openparser has no CSV dump): array of
-# arrays writes rows directly; array of objects writes the first object's
-# keys as the header row plus one row per object (missing keys read as
-# ""). Cells coerce (numbers/bools to text, null to ""); fields holding
-# the delimiter, quote, or a newline are quoted with doubled quotes.
+# Native std/csv provider for the vancode JS engine.
 
-import std/math
-import std/strutils
-import std/tables
-
-import javascriptcore
+import std/[math, strutils, tables]
 
 import pkg/openparser/csv
 
+import vancode/abi/value
+import vancode/abi/instr
+import vancode/frontend/symbols
+import vancode/ffi/client
+
 import ../bridge
 
-## Builds the std/csv namespace object.
-init proc(module: Module) =
+type
+  CsvNativeOptions = object
+    headers: bool
+    delimiter: char
+    quote: char
+
+proc readOptions(ov: HostValue, defaultHeaders: bool): CsvNativeOptions =
+  ## Options snapshot -> CsvNativeOptions (defaults when absent).
+  ## Raises CatchableError on a non-object options value.
+  result = CsvNativeOptions(headers: defaultHeaders, delimiter: ',',
+    quote: '"')
+  if ov.kind in {hvUndefined, hvNull}:
+    return
+  if ov.kind != hvObject:
+    raise newException(CatchableError, "options must be an object")
+  if "headers" in ov.objVal:
+    let h = ov.objVal["headers"]
+    if h.kind == hvBool:
+      result.headers = h.boolVal
+  if "delimiter" in ov.objVal:
+    let d = ov.objVal["delimiter"]
+    if d.kind == hvString and d.strVal.len > 0:
+      result.delimiter = d.strVal[0]
+  if "quote" in ov.objVal:
+    let q = ov.objVal["quote"]
+    if q.kind == hvString and q.strVal.len > 0:
+      result.quote = q.strVal[0]
+
+proc cellText(v: HostValue): string =
+  case v.kind
+  of hvString: v.strVal
+  of hvInt: $v.intVal
+  of hvFloat:
+    if v.floatVal == trunc(v.floatVal) and abs(v.floatVal) < 9007199254740991.0:
+      $(int64(v.floatVal))
+    else:
+      $v.floatVal
+  of hvBool:
+    if v.boolVal: "true" else: "false"
+  of hvNull, hvUndefined: ""
+  else: ""
+
+proc isScalar(v: HostValue): bool =
+  v.kind notin {hvObject, hvArray, hvOther}
+
+proc escField(s: string, delim, quote: char): string =
+  var needs = false
+  for c in s:
+    if c == delim or c == quote or c == '\n' or c == '\r':
+      needs = true
+      break
+  if not needs:
+    return s
+  result = newStringOfCap(s.len + 2)
+  result.add(quote)
+  for c in s:
+    if c == quote:
+      result.add(quote)
+      result.add(quote)
+    else:
+      result.add(c)
+  result.add(quote)
+
+init proc(module: bridge.Module) =
   exportObject:
 
-    module.registerFn parse(data: JSValueRef, optsObj ?: JSObjectRef):
-      ## csv.parse(data[, {headers, delimiter, quote}]) -> array
-      ## (data: string or Uint8Array)
-      var headers = false
-      var opts = defaultCsvOptions()
-      if optsObj != nil:
-        var err = ""
-        let h = getField(ctx, optsObj, "headers", err)
-        if err != "":
-          throwError(ctx, "parse: options.headers " & err, exception)
-          return nil
-        if h.kind == nvkBool:
-          headers = h.b
-        let d = getField(ctx, optsObj, "delimiter", err)
-        if err != "":
-          throwError(ctx, "parse: options.delimiter " & err, exception)
-          return nil
-        if d.kind == nvkString and d.s.len > 0:
-          opts.delimiter = d.s[0]
-        let q = getField(ctx, optsObj, "quote", err)
-        if err != "":
-          throwError(ctx, "parse: options.quote " & err, exception)
-          return nil
-        if q.kind == nvkString and q.s.len > 0:
-          opts.quote = q.s[0]
-      var text = ""
-      if not readBytesParam(ctx, data, "parse", "data", docBlock,
-          exception, text):
-        return nil
-      var rows: seq[seq[string]] = @[]
+    module.registerFn parse(data: string, opts ?: HostValue):
+      ## csv.parse(data[, opts]) -> array
       try:
-        proc onRow(fields: openArray[CsvFieldSlice], row: int): bool =
-          var r: seq[string] = @[]
-          for f in fields:
-            r.add($f)
-          rows.add(r)
-          true
-        parseCsvString(text, onRow, opts)
-      except CatchableError as e:
-        throwError(ctx, "parse: " & e.msg, exception)
-        return nil
-      try:
-        var arrEx: JSValueRef = nil
-        let arr = JSObjectMakeArray(ctx, 0, nil, addr arrEx)
-        if arrEx != nil or arr == nil:
-          throwError(ctx, "parse: could not convert result to JS",
-            exception)
-          return nil
-        JSValueProtect(ctx, arr)
-        try:
-          var rowIdx = 0
-          if headers and rows.len > 0:
-            let heads = rows[0]
-            for r in rows[1 .. ^1]:
-              let obj = newObject(ctx)
-              if obj == nil:
-                throwError(ctx, "parse: could not convert result to JS",
-                  exception)
-                return nil
-              JSValueProtect(ctx, obj)
-              try:
-                var ex: JSValueRef = nil
-                for i, h in heads:
-                  setProp(ctx, obj, h, toJS(ctx, if i < r.len: r[i] else: ""),
-                    addr ex)
-                  if ex != nil:
-                    throwError(ctx, "parse: could not convert result to JS",
-                      exception)
-                    return nil
-                JSObjectSetPropertyAtIndex(ctx, arr, cuint(rowIdx), obj,
-                  addr arrEx)
-                if arrEx != nil:
-                  throwError(ctx, "parse: could not convert result to JS",
-                    exception)
-                  return nil
-                inc rowIdx
-              finally:
-                JSValueUnprotect(ctx, obj)
-          elif not headers:
-            for r in rows:
-              var fEx: JSValueRef = nil
-              let a = JSObjectMakeArray(ctx, 0, nil, addr fEx)
-              if fEx != nil or a == nil:
-                throwError(ctx, "parse: could not convert result to JS",
-                  exception)
-                return nil
-              JSValueProtect(ctx, a)
-              try:
-                var colIdx = 0
-                for f in r:
-                  let fv = toJS(ctx, f)
-                  if fv == nil:
-                    throwError(ctx, "parse: could not convert result to JS",
-                      exception)
-                    return nil
-                  JSObjectSetPropertyAtIndex(ctx, a, cuint(colIdx), fv,
-                    addr fEx)
-                  if fEx != nil:
-                    throwError(ctx, "parse: could not convert result to JS",
-                      exception)
-                    return nil
-                  inc colIdx
-                JSObjectSetPropertyAtIndex(ctx, arr, cuint(rowIdx), a,
-                  addr arrEx)
-                if arrEx != nil:
-                  throwError(ctx, "parse: could not convert result to JS",
-                    exception)
-                  return nil
-                inc rowIdx
-              finally:
-                JSValueUnprotect(ctx, a)
-          arr
-        finally:
-          JSValueUnprotect(ctx, arr)
-      except CatchableError as e:
-        throwError(ctx, "parse: " & e.msg, exception)
-        nil
-
-    module.registerFn stringify(value: NimValue, optsObj ?: JSObjectRef):
-      ## csv.stringify(value[, {delimiter, quote, headers}]) -> string
-      var delim = ','
-      var quote = '"'
-      var headers = true
-      if optsObj != nil:
-        var err = ""
-        let d = getField(ctx, optsObj, "delimiter", err)
-        if err != "":
-          throwError(ctx, "stringify: options.delimiter " & err, exception)
-          return nil
-        if d.kind == nvkString and d.s.len > 0:
-          delim = d.s[0]
-        let q = getField(ctx, optsObj, "quote", err)
-        if err != "":
-          throwError(ctx, "stringify: options.quote " & err, exception)
-          return nil
-        if q.kind == nvkString and q.s.len > 0:
-          quote = q.s[0]
-        let h = getField(ctx, optsObj, "headers", err)
-        if err != "":
-          throwError(ctx, "stringify: options.headers " & err, exception)
-          return nil
-        if h.kind == nvkBool:
-          headers = h.b
-      if value.kind != nvkArray:
-        throwError(ctx, "stringify: expected array, got " &
-          jsTypeName(value.kind), exception)
-        return nil
-      if value.arr.len == 0:
-        return toJS(ctx, "")
-      proc cellText(v: NimValue): string =
-        case v.kind
-        of nvkString: v.s
-        of nvkInt: $v.i
-        of nvkFloat:
-          if v.f == trunc(v.f) and abs(v.f) < 9007199254740991.0:
-            $(int64(v.f))
-          else:
-            $v.f
-        of nvkBool:
-          if v.b: "true" else: "false"
-        of nvkNull, nvkUndefined: ""
-        else: ""
-      proc needsQuote(s: string): bool =
-        for c in s:
-          if c == delim or c == quote or c == '\n' or c == '\r':
-            return true
-        false
-      proc escField(s: string): string =
-        if not needsQuote(s):
-          return s
-        result = newStringOfCap(s.len + 2)
-        result.add(quote)
-        for c in s:
-          if c == quote:
-            result.add(quote)
-            result.add(quote)
-          else:
-            result.add(c)
-        result.add(quote)
-      try:
+        let o = readOptions(opts, false)
         var rows: seq[seq[string]] = @[]
-        if value.arr[0].kind == nvkArray:
-          for item in value.arr:
-            if item.kind != nvkArray:
-              throwError(ctx, "stringify: expected array of arrays " &
-                "or array of objects, got mixed kinds", exception)
-              return nil
-            var r: seq[string] = @[]
-            for cell in item.arr:
-              if cell.kind in {nvkObject, nvkArray, nvkFunction,
-                  nvkSymbol, nvkBigInt}:
-                throwError(ctx, "stringify: cells must be scalars, got " &
-                  jsTypeName(cell.kind), exception)
-                return nil
-              r.add(escField(cellText(cell)))
-            rows.add(r)
-        elif value.arr[0].kind == nvkObject:
+        var copts = defaultCsvOptions()
+        copts.delimiter = o.delimiter
+        copts.quote = o.quote
+        parseCsvString(data,
+          proc (fields: openArray[CsvFieldSlice], row: int): bool =
+            var rowVals: seq[string] = @[]
+            for f in fields:
+              rowVals.add($f)
+            rows.add(rowVals)
+            true,
+          copts)
+        var parsed: HostValue
+        if o.headers and rows.len > 0:
+          let heads = rows[0]
+          var arr: seq[HostValue] = @[]
+          for ri in 1 ..< rows.len:
+            var obj = initOrderedTable[string, HostValue]()
+            for i, h in heads:
+              obj[h] = hvString(if i < rows[ri].len: rows[ri][i] else: "")
+            arr.add(hvObject(obj))
+          parsed = hvArray(arr)
+        else:
+          var arr: seq[HostValue] = @[]
+          for rowVals in rows:
+            var rowArr: seq[HostValue] = @[]
+            for cell in rowVals:
+              rowArr.add(hvString(cell))
+            arr.add(hvArray(rowArr))
+          parsed = hvArray(arr)
+        toJS(ctx, parsed)
+      except CatchableError as e:
+        return throwError(ctx, "parse: " & e.msg, exception)
+
+    module.registerFn stringify(value: HostValue, opts ?: HostValue):
+      ## csv.stringify(value[, opts]) -> string
+      try:
+        let o = readOptions(opts, true)
+        if value.kind != hvArray:
+          return throwError(ctx, "stringify: expected array, got " &
+            hostTypeName(value), exception)
+        if value.arrVal.len == 0:
+          return toJS(ctx, "")
+        var rows: seq[seq[string]] = @[]
+        if value.arrVal[0].kind == hvArray:
+          for item in value.arrVal:
+            if item.kind != hvArray:
+              return throwError(ctx, "stringify: expected array of " &
+                "arrays or array of objects, got mixed kinds", exception)
+            var row: seq[string] = @[]
+            for cell in item.arrVal:
+              if not isScalar(cell):
+                return throwError(ctx,
+                  "stringify: cells must be scalars, got " &
+                  hostTypeName(cell), exception)
+              row.add(escField(cellText(cell), o.delimiter, o.quote))
+            rows.add(row)
+        elif value.arrVal[0].kind == hvObject:
           var colKeys: seq[string] = @[]
-          for k in keys(value.arr[0].obj):
+          for k in value.arrVal[0].objVal.keys:
             colKeys.add(k)
-          if headers:
+          if o.headers:
             var hr: seq[string] = @[]
             for k in colKeys:
-              hr.add(escField(k))
+              hr.add(escField(k, o.delimiter, o.quote))
             rows.add(hr)
-          for item in value.arr:
-            if item.kind != nvkObject:
-              throwError(ctx, "stringify: expected array of arrays " &
-                "or array of objects, got mixed kinds", exception)
-              return nil
-            var r: seq[string] = @[]
+          for item in value.arrVal:
+            if item.kind != hvObject:
+              return throwError(ctx, "stringify: expected array of " &
+                "arrays or array of objects, got mixed kinds", exception)
+            var row: seq[string] = @[]
             for k in colKeys:
-              if item.obj.hasKey(k):
-                let cell = item.obj[k]
-                if cell.kind in {nvkObject, nvkArray, nvkFunction,
-                    nvkSymbol, nvkBigInt}:
-                  throwError(ctx, "stringify: cells must be scalars, got " &
-                    jsTypeName(cell.kind), exception)
-                  return nil
-                r.add(escField(cellText(cell)))
+              if k in item.objVal:
+                let cell = item.objVal[k]
+                if not isScalar(cell):
+                  return throwError(ctx,
+                    "stringify: cells must be scalars, got " &
+                    hostTypeName(cell), exception)
+                row.add(escField(cellText(cell), o.delimiter, o.quote))
               else:
-                r.add("")
-            rows.add(r)
+                row.add("")
+            rows.add(row)
         else:
-          throwError(ctx, "stringify: expected array of arrays or " &
-            "array of objects", exception)
-          return nil
+          return throwError(ctx,
+            "stringify: expected array of arrays or array of objects",
+            exception)
         var outLines: seq[string] = @[]
-        for r in rows:
-          outLines.add(r.join($delim))
+        for row in rows:
+          outLines.add(row.join($o.delimiter))
         toJS(ctx, outLines.join("\n"))
       except CatchableError as e:
-        throwError(ctx, "stringify: " & e.msg, exception)
-        nil
+        return throwError(ctx, "stringify: " & e.msg, exception)
