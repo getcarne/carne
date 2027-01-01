@@ -12,7 +12,7 @@ binDir        = "bin"
 # Dependencies
 
 requires "nim >= 2.2.0"
-requires "vancode >= 0.5.13"
+requires "vancode >= 0.5.14"
 # Engine-only dependencies (jsnative): the JS engine embeds without the
 # pkg manager or std providers behind the `stdlib` feature.
 requires "powpow >= 0.3.0[ntls]"
