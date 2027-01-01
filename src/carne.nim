@@ -690,8 +690,7 @@ when isMainModule and defined(features.carne.stdlib):
   quit(main())
 
 elif isMainModule:
-  echo "Tried to install Carne without Standard Library. Pass `--features:stdlib`"
-  quit(1)
+    {.error: "tried to install Carne without Standard Library. Pass `--features:stdlib`".}
 else:
   # Imported as a Nimble library (the embed case): thin, high-level
   # API over the runtime facade re-exported above. Works without the
