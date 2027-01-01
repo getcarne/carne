@@ -1126,7 +1126,8 @@ proc parseVarDecl(p: var Parser, kind: NodeKind): Node
 proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
     isAsync: bool = false, accessorKind: string = "",
     isGen: bool = false, superAllowed: bool = false): Node
-proc parseClassDecl(p: var Parser, allowAnonymous: bool = false): Node
+proc parseClassDecl(p: var Parser, allowAnonymous: bool = false,
+    asExpr: bool = false): Node
 proc parseArrow(p: var Parser, nameOpt: Node): Node
 proc parseArrowValue(p: var Parser): Node
 proc parseFunctionExpr(p: var Parser, isAsync: bool = false): Node
@@ -3291,7 +3292,7 @@ proc parsePrimary(p: var Parser): Node =
   of tkClass:
     # Class expression: hoisted maker proc runs the declaration
     # lowering and returns the meta object.
-    let decl = p.parseClassDecl(allowAnonymous = true)
+    let decl = p.parseClassDecl(allowAnonymous = true, asExpr = true)
     let gname = p.freshTmp("clsExpr")
     let retIdent = if decl[0].kind == nkIdent: decl[0]
       else: ast.newIdent("__clsAnon" & $decl[2].intVal & "_" &
@@ -6471,7 +6472,8 @@ proc parseClassMember(p: var Parser): Node =
   ast.newTree(nkClassField, memberName,
     ast.newBoolLit(isStatic), ast.newBoolLit(isPriv), initN)
 
-proc parseClassDecl(p: var Parser, allowAnonymous: bool = false): Node =
+proc parseClassDecl(p: var Parser, allowAnonymous: bool = false,
+    asExpr: bool = false): Node =
   ## `class Name [extends Base] { ... }` as a declaration node: the
   ## whole class body is AST (`nkClassCtor`/`nkClassMethod`/
   ## `nkClassField`/`nkClassAccessor`/`nkClassStaticBlock`); codegen
@@ -6513,7 +6515,10 @@ proc parseClassDecl(p: var Parser, allowAnonymous: bool = false): Node =
     result.add(p.parseClassMember())
   p.classBaseIsExpr = savedBaseExpr
   p.expectPunct("}")
-  p.optSemi()
+  if not asExpr:
+    # Declaration statements eat a trailing `;`; expression primaries
+    # must not (a for-header separator would be swallowed).
+    p.optSemi()
 
 proc parseCommaExpr(p: var Parser): Node =
   ## Full JS Expression production: the comma operator folds left
@@ -6818,6 +6823,11 @@ proc parseStmt(p: var Parser): Node =
       if isAwait:
         raise err(t, "'for await' is only valid with 'of' in the vancode engine")
       p.prescanLoopDecay(1)
+      # Hoists produced by header expressions (class-expression
+      # maker procs) must run before the header, not leak into the
+      # body drain. Sliced out below and prepended to the outer
+      # block.
+      let hoistBase = p.hoists.len
       var initN = ast.newEmpty()
       if not p.atPunct(";"):
         # init may be var decl or expr
@@ -6840,6 +6850,8 @@ proc parseStmt(p: var Parser): Node =
           p.expectPunct(";")
       else:
         discard p.next() # consume `;`
+      let initHoists = p.hoists[hoistBase ..< p.hoists.len]
+      p.hoists = p.hoists[0 ..< hoistBase]
       var condN = ast.newEmpty()
       var condPos = 0
       var condLn = 0
@@ -6862,6 +6874,8 @@ proc parseStmt(p: var Parser): Node =
       var updN = ast.newEmpty()
       if not p.atPunct(")"):
         updN = p.parseCommaSeq()
+      let headerHoists = p.hoists[hoistBase ..< p.hoists.len]
+      p.hoists = p.hoists[0 ..< hoistBase]
       p.expectPunct(")")
       inc p.loopDepth
       let body =
@@ -6877,7 +6891,9 @@ proc parseStmt(p: var Parser): Node =
           let (nc, ok) = p.reparseCond(condPos, condLn, condCol, condAhead, ";")
           if ok:
             condN = nc
-      if initN.kind == nkEmpty and condN.kind == nkEmpty and updN.kind == nkEmpty:
+      if initN.kind == nkEmpty and condN.kind == nkEmpty and
+          updN.kind == nkEmpty and initHoists.len == 0 and
+          headerHoists.len == 0:
         # `for (;;)` -> `while true`
         return ast.newTree(nkWhile, ast.newBoolLit(true), body)
       # VanCode `nkFor` is `for x in iter` (iterator loops), not C-style.
@@ -6905,10 +6921,14 @@ proc parseStmt(p: var Parser): Node =
         # `continue`s targeting this loop must run it (shared node,
         # like for-of's shared idxInc below — codegen only reads).
         p.loopUpdates[cast[pointer](whileN)] = updN
-      if initN.kind == nkEmpty:
+      if initN.kind == nkEmpty and initHoists.len == 0 and
+          headerHoists.len == 0:
         return whileN
       var outer = ast.newTree(nkBlock)
-      outer.add(initN)
+      for h in initHoists: outer.add(h)
+      for h in headerHoists: outer.add(h)
+      if initN.kind != nkEmpty:
+        outer.add(initN)
       outer.add(whileN)
       return outer
     else:
