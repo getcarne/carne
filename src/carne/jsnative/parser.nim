@@ -359,7 +359,8 @@ proc restoreLit(p: var Parser, s: LitSaveState) =
   p.hoists = s.hoists
 
 proc lineContext*(src: string, ln, col: int, maxContext = 80): string =
-  ## Source window around (`ln`, `col`) with a `^` caret marker.
+  ## `<ln> | ` prefixed source window around (`ln`, `col`) with a
+  ## `^` caret marker aligned under the error column.
   ## Mirrors sweetsyntax `getContext`: the error line capped to
   ## `maxContext` chars on each side, `... ` ellipsis when truncated.
   var i = 0
@@ -379,8 +380,10 @@ proc lineContext*(src: string, ln, col: int, maxContext = 80): string =
   if windowStart > 0: prefix = "... "
   if windowEnd < line.len: suffix = " ..."
   let snippet = line[windowStart ..< windowEnd]
-  prefix & snippet & suffix & "\n" &
-    " ".repeat(prefix.len + (min(relCol, line.len) - windowStart)) & "^"
+  let numPrefix = $ln & " | "
+  numPrefix & prefix & snippet & suffix & "\n" &
+    " ".repeat(numPrefix.len + prefix.len +
+      (min(relCol, line.len) - windowStart)) & "^"
 
 proc err(t: Tok, msg: string): ref JsParseError =
   result = (ref JsParseError)(msg: msg, ln: t.ln, col: t.col)
