@@ -4879,6 +4879,12 @@ proc parseExpr(p: var Parser, minPrec = 0): Node =
         if isRequireCall(rhs):
           p.tyEnv[lhs.ident] = jtRequire
       lhs = assignDesugar(lhs, rhs)
+    elif op in ["||=", "&&=", "??="] and lhs.kind == nkIdent:
+      # Ident target: keep the logical-assignment op node so codegen
+      # can skip the store (and the const-assignment throw) when the
+      # assignment is short-circuited, instead of desugaring to `=`.
+      p.recordTy(lhs.ident, p.inferTy(rhs))
+      lhs = ast.newTree(nkInfix, ast.newIdent(op), lhs, rhs)
     elif op in ["||=", "&&=", "??="]:
       # Logical assignment: `x ||= e` is `x = x || e` (likewise `&&`/`??`).
       # Member receivers/keys bind to temps first so they evaluate
@@ -5415,24 +5421,30 @@ proc desugarForOf(p: var Parser, targetKind: NodeKind, target: Node,
   if targetKind == nkEmpty:
     # bare identifier: assignment (undeclared names implicitly declare
     # an `any` variable in gradual mode, matching sloppy JS)
-    prefixIdx.add(ast.newTree(nkInfix, ast.newIdent("="), target, idxAccess))
-    prefixIter.add(ast.newTree(nkInfix, ast.newIdent("="),
-      ast.newIdent(target.ident, target.ln, target.col), iterAccess))
+    if awaitEach:
+      prefixIdx.add(ast.newTree(nkInfix, ast.newIdent("="), target,
+        ast.newTree(nkAwait, idxAccess)))
+      prefixIter.add(ast.newTree(nkInfix, ast.newIdent("="),
+        ast.newIdent(target.ident, target.ln, target.col),
+        ast.newTree(nkAwait, iterAccess)))
+    else:
+      prefixIdx.add(ast.newTree(nkInfix, ast.newIdent("="), target, idxAccess))
+      prefixIter.add(ast.newTree(nkInfix, ast.newIdent("="),
+        ast.newIdent(target.ident, target.ln, target.col), iterAccess))
   else:
+    # `for await` awaits the element in the initializer itself (never
+    # a post-declaration assignment: a `const` target must not be
+    # assigned to) — spec: bind the awaited value to the target.
+    let initIdx = if awaitEach: ast.newTree(nkAwait, idxAccess)
+      else: idxAccess
+    let initIter = if awaitEach: ast.newTree(nkAwait, iterAccess)
+      else: iterAccess
     prefixIdx.add(ast.newTree(targetKind, ast.newTree(nkBlock,
-      ast.newTree(nkIdentDefs, target, ast.newIdent("any"), idxAccess))))
+      ast.newTree(nkIdentDefs, target, ast.newIdent("any"), initIdx))))
     prefixIter.add(ast.newTree(targetKind, ast.newTree(nkBlock,
       ast.newTree(nkIdentDefs,
         ast.newIdent(target.ident, target.ln, target.col),
-        ast.newIdent("any"), iterAccess))))
-  if awaitEach:
-    proc addAwait(prefix: var seq[Node]) =
-      prefix.add(ast.newTree(nkInfix, ast.newIdent("="),
-        ast.newIdent(target.ident, target.ln, target.col),
-        ast.newTree(nkAwait,
-          ast.newIdent(target.ident, target.ln, target.col))))
-    addAwait(prefixIdx)
-    addAwait(prefixIter)
+        ast.newIdent("any"), initIter))))
   p.forOfLoop(arrTmp, idxTmp, stepTmp, iterable, prefixIdx, prefixIter,
     body, hoists, awaitEach)
 

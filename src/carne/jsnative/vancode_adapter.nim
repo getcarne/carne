@@ -367,6 +367,10 @@ proc jsHostCallHook(hookCtx: pointer, rt: Runtime, callee: Value,
     return 0
   let name = stringBytes(rt, callee)
   case name
+  of "__jsConstAssign":
+    # Assignment to a `const` binding (wires emit after RHS eval).
+    return throwJsError(rt, outValue, "TypeError",
+      "Assignment to constant variable.")
   of "__jsNew":
     # `new F(args...)`: callee followed by the call arguments.
     if argc < 1 or args == nil:

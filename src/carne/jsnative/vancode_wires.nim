@@ -133,15 +133,46 @@ block extendVanCodeForJs:
       gen.freeSlot(a)
       (true, dst)
 
+    proc jsThrowConstAssign(gen: VanCodeCodeGen, ln, col: int): int
+    proc jsLogicalAssignIdent(gen: VanCodeCodeGen, op: string,
+        left, right: Node): tuple[handled: bool, slot: int]
+
     proc jsBinaryGuard*(gen: VanCodeCodeGen, op: string,
         left, right: Node): tuple[handled: bool, slot: int] =
       case op
+      of "||=", "&&=", "??=":
+        if left.kind == nkIdent:
+          result = gen.jsLogicalAssignIdent(op, left, right)
+        else:
+          result = (false, -1)
       of "**": result = gen.jsEmitBinary(jsOpPow, left, right)
       of "===": result = gen.jsEmitBinary(opEq, left, right)
       of "!==": result = gen.jsEmitBinary(opNe, left, right)
       of "==": result = gen.jsEmitBinary(jsOpLooseEq, left, right)
       of "!=": result = gen.jsEmitBinary(jsOpLooseNe, left, right)
       else: result = (false, -1)
+
+    proc jsIsConstTarget(gen: VanCodeCodeGen, name: string): bool =
+      ## Whether `name` currently binds a `const`: local env entries
+      ## via the frontend's envConst table, globals via their Sym
+      ## kind. Captured bindings are not tracked yet.
+      if name in gen.capturedNames:
+        return false
+      let key = envKey(name)
+      if key in gen.env:
+        return key in gen.envConst and gen.envConst[key]
+      if gen.module != nil:
+        # Mirrors codegen's selectVarSym (defined below the injection
+        # point, so not callable from here).
+        let s = gen.module.sym(name)
+        if s != nil:
+          if s.kind in skVars:
+            return s.kind == skConst
+          if s.kind == skChoice:
+            for ch in s.choices:
+              if ch.kind in skVars:
+                return ch.kind == skConst
+      false
 
     proc jsUpdateOp(gen: VanCodeCodeGen, op: string, target: Node,
         postfix: bool): tuple[handled: bool, slot: int] =
@@ -192,6 +223,22 @@ block extendVanCodeForJs:
       else:
         gen.emit(opGetProperty, int32(oldSlot), int32(baseSlot), -1, 0,
           propKey)
+      if isIdent and gen.jsIsConstTarget(identName):
+        # `constx++`: numeric conversion still happens (spec order),
+        # then the store throws instead of writing back.
+        let numSlot = gen.allocSlot()
+        let oneSlot = gen.allocSlot()
+        gen.emit(opLoadInt32, int32(oneSlot), -1, -1, 1)
+        let newSlot = gen.allocSlot()
+        gen.emit(jsOpToNumber, int32(numSlot), int32(oldSlot), -1)
+        gen.emit(arithOp, int32(newSlot), int32(numSlot), int32(oneSlot))
+        gen.freeSlot(oldSlot)
+        gen.freeSlot(oneSlot)
+        discard gen.jsThrowConstAssign(target.ln, target.col)
+        if postfix:
+          return (true, numSlot)
+        gen.freeSlot(numSlot)
+        return (true, newSlot)
       # Fast path: numeric old values increment in core ops (the
       # common case in loops, and the only way the optimizing tier
       # accepts the function: an unconditional jsOpToNumber extension
@@ -289,6 +336,57 @@ block extendVanCodeForJs:
       if argc > 0:
         gen.freeBlock(argBase, argc)
       gen.freeSlot(calleeSlot)
+
+    proc jsThrowConstAssign(gen: VanCodeCodeGen, ln, col: int): int =
+      ## Emit the assignment-to-const runtime throw (RHS/target value
+      ## already evaluated by the caller, per spec order). The host
+      ## call never returns normally; the undefined load keeps the
+      ## slot accounting total for the unreachable fallthrough.
+      gen.curLoc = packLoc(ln, col)
+      discard gen.jsHostCall("__jsConstAssign", @[])
+      result = gen.allocSlot()
+      gen.emitLoadConst(result, undefinedValue())
+
+    proc jsLogicalAssignIdent(gen: VanCodeCodeGen, op: string,
+        left, right: Node): tuple[handled: bool, slot: int] =
+      ## `x ||= e` / `x &&= e` / `x ??= e` (ident target only; the
+      ## parser keeps the op node): evaluate `x`, skip RHS+store when
+      ## short-circuited (so a const target does not throw then),
+      ## otherwise evaluate RHS, store or throw-for-const. Completion
+      ## is the stored value, or the current `x` when skipped.
+      let name = left.ident
+      let aSlot = gen.compileExpr(left)
+      result = (true, gen.allocSlot())
+      gen.emit(opMove, int32(result.slot), int32(aSlot), -1)
+      var skipPatch = -1
+      case op
+      of "||=":
+        skipPatch = gen.emit(opJumpIfTrue, -1, int32(aSlot), -1, -1)
+      of "&&=":
+        skipPatch = gen.emit(opJumpIfFalse, -1, int32(aSlot), -1, -1)
+      else: # "??=": skip unless `x == nil` (loose: null or undefined)
+        let eqSlot = gen.compileExpr(ast.newTree(nkInfix,
+          ast.newIdent("=="), left, ast.newNil()))
+        skipPatch = gen.emit(opJumpIfFalse, -1, int32(eqSlot), -1, -1)
+        gen.freeSlot(eqSlot)
+      let bSlot = gen.compileExpr(right)
+      if gen.jsIsConstTarget(name):
+        discard gen.jsThrowConstAssign(left.ln, left.col)
+      else:
+        if name in gen.capturedNames:
+          gen.emit(opStoreCapture, int32(bSlot), int32(gen.envSlot),
+            -1, 0, gen.internName(name))
+        elif envKey(name) in gen.env:
+          gen.emit(opMove, int32(gen.env[envKey(name)]), int32(bSlot), -1)
+          gen.envSet[envKey(name)] = true
+        else:
+          let gslot = gen.globalSlotFor(name)
+          gen.emit(opStoreGlobal, int32(bSlot), int32(gslot), -1, 0,
+            gen.internName(name))
+        gen.emit(opMove, int32(result.slot), int32(bSlot), -1)
+      gen.patchJump(skipPatch, gen.instrs.len)
+      gen.freeSlot(bSlot)
+      gen.freeSlot(aSlot)
 
     proc jsMethodCallee(gen: VanCodeCodeGen, node: Node,
         recvSlot: int): int =
@@ -1286,6 +1384,16 @@ block extendVanCodeForJs:
 
     proc jsExprGuard*(gen: VanCodeCodeGen, node: Node):
         tuple[handled: bool, slot: int] =
+      if node.kind == nkInfix and node.len >= 3 and
+          node[0].kind == nkIdent and node[0].ident == "=" and
+          node[1].kind == nkIdent and
+          gen.jsIsConstTarget(node[1].ident):
+        # Assignment to a `const` binding: the RHS evaluates first
+        # (valueslot discarded), then the store throws. Compound and
+        # logical assignments reach here too (parser desugars to `=`).
+        let slot = gen.compileExpr(node[2])
+        gen.freeSlot(slot)
+        return (true, gen.jsThrowConstAssign(node[1].ln, node[1].col))
       if node.kind == nkWhile:
         # Statement loops in expression position (generator yield*
         # delegation desugar): compile as a statement, yield undefined.

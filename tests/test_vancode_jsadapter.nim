@@ -129,6 +129,21 @@ console.log(User());
   check plain.uncaught.contains("number is not a function")
   check plain.uncaught.contains(":2")
 
+test "vancode js adapter: assignment to const throws":
+  check runJsVanCode("""
+let m = "";
+try { const x = 1; x = 2; } catch (e) { m = e.name + "|" + e.message; }
+m;
+""").output == "TypeError|Assignment to constant variable."
+  check runJsVanCode("let a = 1; a = 2; a += 10; a++; a;").output == "13"
+  check runJsVanCode("try { const c = 1; c++; } catch (e) { e.name; }").output == "TypeError"
+  check runJsVanCode("try { const c = 1; ++c; } catch (e) { e.name; }").output == "TypeError"
+  check runJsVanCode("const c = 1; c ||= 2; c ??= 4; const d = 0; d &&= 3; c + ',' + d;").output == "1,0"
+  check runJsVanCode("try { const c = 1; c &&= 3; } catch (e) { e.name; }").output == "TypeError"
+  check runJsVanCode("try { const c = 0; c ||= 2; } catch (e) { e.name; }").output == "TypeError"
+  check runJsVanCode("const o = {n: 1}; o.n = 5; o.n;").output == "5"
+  check runJsVanCode("let s = 1; { const s = 2; s; }").output == "2"
+
 test "vancode js adapter: modulo preserves negative zero":
   check runJsVanCode("1 / (-4 % 2);").output == "-Infinity"
   check runJsVanCode("1 / (4 % 2);").output == "Infinity"
