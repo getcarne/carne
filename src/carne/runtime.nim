@@ -6,6 +6,10 @@
 # installed `pkg/...` packages, `--compat` bare packages, JS-source
 # `std/...` modules, native Nim std providers, and native addons
 # (`.addon`). `jit` and `stackTrace` are accepted for call-shape parity.
+#
+# Engine-only embeds (without `-d:features.carne.stdlib`) get relative
+# file resolution plus any native providers they register themselves;
+# `compat` and `stdHome` are ignored in that flavor.
 
 import ./bridge
 import ./jsnative/runtime as nativeRuntime

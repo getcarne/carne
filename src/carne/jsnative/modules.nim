@@ -8,14 +8,21 @@
 
 import std/[dynlib, options, os, strutils, tables, unicode]
 
-import pkg/pluginkit
-import pkg/semver
-
 import powpow/loop
 
-import ../pkg/resolve
-import ../pkg/stdstore
-import ../cli
+when defined(features.carne.stdlib):
+  # Full-runtime resolution: pkg store (pkgman/datpkgr), JS std store,
+  # CLI version string, native addon loader deps, and the native std
+  # providers. Engine-only embeds get relative-file resolution below.
+  import pkg/pluginkit
+  import pkg/semver
+  import ../pkg/resolve
+  import ../pkg/stdstore
+  import ../cli
+  import ../std/all
+
+# Pure native-std name list (no deps); used for error classification
+# in both build flavors.
 import ../std/catalog
 
 import vancode/abi/value
@@ -30,7 +37,65 @@ import ./hostapi
 import ./classlib
 import ./promises as jsPromises
 import ./libsystem
-import ../std/all
+
+when not defined(features.carne.stdlib):
+  ## Engine-only module resolution: relative JS files only (x, x.js,
+  ## x/index.js in the importer's directory). No pkg store, no compat
+  ## bare specs, no JS std store; native addons classify so the
+  ## require path can reject them with a clear message.
+  type
+    ResolvedKind = enum rkJsFile, rkAddon, rkMissing
+    ResolvedModule = object
+      kind: ResolvedKind
+      path: string
+      cacheKey: string
+      error: string
+
+  proc normalizedPath(p: string): string =
+    try:
+      expandFilename(p)
+    except OSError:
+      p
+
+  proc looksEsm(code: string): bool =
+    ## Mirror of pkg/resolve.looksEsm (line-anchored import/export
+    ## heuristic; kept local so the engine does not import the pkg
+    ## manager for one predicate).
+    for line in code.splitLines():
+      let t = line.strip()
+      if t.startsWith("//"):
+        continue
+      for kw in ["import", "export"]:
+        if t.startsWith(kw):
+          if t.len == kw.len:
+            return true
+          if t[kw.len] in {' ', '\t', '{', '*', '"', '\''}:
+            return true
+    false
+
+  proc resolveSpec(spec, importerDir: string,
+      compat: bool = false): ResolvedModule =
+    discard compat
+    if spec.startsWith("./") or spec.startsWith("../") or
+        spec == "." or spec == "..":
+      if importerDir.len == 0:
+        return ResolvedModule(kind: rkMissing, error:
+          "require: relative import \"" & spec &
+          "\" outside a package (only pkg files can use ./...)")
+      let joined = normalizedPath(importerDir / spec)
+      for cand in [joined & ".addon", joined & ".node",
+          joined & ".so", joined & ".dylib"]:
+        if fileExists(cand):
+          return ResolvedModule(kind: rkAddon, path: cand,
+            cacheKey: normalizedPath(cand))
+      for cand in [joined, joined & ".js", joined / "index.js"]:
+        if fileExists(cand):
+          return ResolvedModule(kind: rkJsFile, path: cand,
+            cacheKey: normalizedPath(cand))
+      return ResolvedModule(kind: rkMissing,
+        error: "require: cannot find \"" & spec & "\"")
+    ResolvedModule(kind: rkMissing,
+      error: "require: unknown module \"" & spec & "\"")
 
 type
   ValueFormatter* = proc (rt: Runtime, v: Value): string
@@ -897,127 +962,141 @@ proc requireNativeStd(loader: NativeLoader, spec: string,
 
 proc requireStd(loader: NativeLoader, spec: string,
     outValue: ptr Value): cint =
-  ensureNativeStdRegistered()
+  when defined(features.carne.stdlib):
+    ensureNativeStdRegistered()
   let factory = findNativeStd(spec)
   if factory != nil:
     return loader.requireNativeStd(spec, factory, outValue)
   if isNativeStd(spec):
     return loader.throwJs(outValue, "require: \"" & spec &
       "\" is a native std module but is not registered")
-  let name = spec["std/".len .. ^1]
-  if name.len == 0 or name.find("..") >= 0 or '/' in name or '\\' in name or
-      '\0' in name:
-    return loader.throwJs(outValue, "require: unknown module \"" & spec & "\"")
-  let path = stdJsFile(name, loader.stdHome)
-  if not fileExists(path):
-    if isKnownJs(name, loader.stdHome):
-      return loader.throwJs(outValue, "require: \"" & spec &
-        "\" is not installed (run `carne std init`)")
-    return loader.throwJs(outValue, "require: unknown module \"" & spec & "\"")
-  loader.requireFile(spec, path, normalizedPath(path), outValue)
+  when defined(features.carne.stdlib):
+    let name = spec["std/".len .. ^1]
+    if name.len == 0 or name.find("..") >= 0 or '/' in name or '\\' in name or
+        '\0' in name:
+      return loader.throwJs(outValue, "require: unknown module \"" & spec & "\"")
+    let path = stdJsFile(name, loader.stdHome)
+    if not fileExists(path):
+      if isKnownJs(name, loader.stdHome):
+        return loader.throwJs(outValue, "require: \"" & spec &
+          "\" is not installed (run `carne std init`)")
+      return loader.throwJs(outValue, "require: unknown module \"" & spec & "\"")
+    return loader.requireFile(spec, path, normalizedPath(path), outValue)
+  else:
+    # Engine-only: no JS std store. Native providers registered by the
+    # embedder via hostapi.registerNativeStd still resolve above.
+    loader.throwJs(outValue, "require: unknown module \"" & spec &
+      "\" (std modules require the full carne build)")
 
-# --- Native addons (pluginkit libraries built against carne/api/addon) --
+when defined(features.carne.stdlib):
+  # --- Native addons (pluginkit libraries built against carne/api/addon) --
 
-type
-  AddonInitFn = proc (rt: pointer, exportsBits: uint64): cint {.cdecl.}
-  AddonVersionFn = proc (): cstring {.cdecl.}
-  PluginInitFn = proc (): cint {.cdecl.}
-  PluginManifestFn = proc (outManifest: pointer): cint {.cdecl.}
+  type
+    AddonInitFn = proc (rt: pointer, exportsBits: uint64): cint {.cdecl.}
+    AddonVersionFn = proc (): cstring {.cdecl.}
+    PluginInitFn = proc (): cint {.cdecl.}
+    PluginManifestFn = proc (outManifest: pointer): cint {.cdecl.}
 
-var addonLibs = initTable[string, LibHandle]()
-var addonInitFns = initTable[string, AddonInitFn]()
-  ## Process-wide library cache: dlopen + plugin_init run once per
-  ## library (its Nim runtime starts once); every session gets a
-  ## fresh exports object from `carne_addon_init`. Never unloaded.
+  var addonLibs = initTable[string, LibHandle]()
+  var addonInitFns = initTable[string, AddonInitFn]()
+    ## Process-wide library cache: dlopen + plugin_init run once per
+    ## library (its Nim runtime starts once); every session gets a
+    ## fresh exports object from `carne_addon_init`. Never unloaded.
 
-proc hostCarneMajor(): int =
-  ## Major of the running binary's version (carne.nimble, via cli).
-  try:
-    parseVersion(versionStr).major
-  except CatchableError:
-    -1
+  proc hostCarneMajor(): int =
+    ## Major of the running binary's version (carne.nimble, via cli).
+    try:
+      parseVersion(versionStr).major
+    except CatchableError:
+      -1
 
-proc requireAddon(loader: NativeLoader, spec, path, cacheKey: string,
-    outValue: ptr Value): cint =
-  ## Loads (once per process) and initializes a native addon,
-  ## returning its per-session exports object.
-  let rt = loader.session.rt
-  let key = if cacheKey.len > 0: cacheKey else: normalizedPath(path)
-  if key in loader.addonCache:
-    outValue[] = loader.addonCache[key]
-    return hostCallHandled
-  var real = ""
-  try:
-    real = expandFilename(path)
-  except OSError as e:
-    return loader.throwJs(outValue,
-      "require: cannot read \"" & spec & "\": " & e.msg)
-  if not fileExists(real):
-    return loader.throwJs(outValue,
-      "require: cannot read \"" & spec & "\"")
-  if real notin addonLibs:
-    let lib = loadLib(real)
-    if lib == nil:
+  proc requireAddon(loader: NativeLoader, spec, path, cacheKey: string,
+      outValue: ptr Value): cint =
+    ## Loads (once per process) and initializes a native addon,
+    ## returning its per-session exports object.
+    let rt = loader.session.rt
+    let key = if cacheKey.len > 0: cacheKey else: normalizedPath(path)
+    if key in loader.addonCache:
+      outValue[] = loader.addonCache[key]
+      return hostCallHandled
+    var real = ""
+    try:
+      real = expandFilename(path)
+    except OSError as e:
       return loader.throwJs(outValue,
-        "require: could not load addon \"" & spec & "\"")
-    let getManifest = cast[PluginManifestFn](
-      lib.symAddr("plugin_get_manifest"))
-    let pluginInit = cast[PluginInitFn](lib.symAddr("plugin_init"))
-    let addonInit = cast[AddonInitFn](
-      lib.symAddr("carne_addon_init"))
-    let addonVersion = cast[AddonVersionFn](
-      lib.symAddr("carne_addon_carne_version"))
-    if getManifest == nil or pluginInit == nil or addonInit == nil or
-        addonVersion == nil:
-      unloadLib(lib)
-      return loader.throwJs(outValue, "require: addon \"" & spec &
-        "\" is not a carne addon (built with carne/api/addon?)")
-    var mf: PluginManifest
-    if getManifest(addr mf) != 0:
-      unloadLib(lib)
-      return loader.throwJs(outValue, "require: addon \"" & spec &
-        "\" manifest read failed")
-    if mf.abiVersion != PluginAbiVersion:
-      unloadLib(lib)
-      return loader.throwJs(outValue, "require: addon \"" & spec &
-        "\" ABI mismatch (expected " & $PluginAbiVersion & ", got " &
-        $mf.abiVersion & ")")
-    let built = $addonVersion()
-    var builtMajor = -1
-    var builtMinor = -1
-    try:
-      let v = parseVersion(built)
-      builtMajor = v.major
-      builtMinor = v.minor
-    except CatchableError:
-      discard
-    let running = hostCarneMajor()
-    if builtMajor < 0 or builtMajor != running:
-      unloadLib(lib)
-      return loader.throwJs(outValue, "require: addon \"" & spec &
-        "\" built for carne " & built & ", running " & versionStr &
-        " (major mismatch)")
-    try:
-      if parseVersion(versionStr).minor != builtMinor:
-        stderr.writeLine("Warning: addon \"" & spec &
+        "require: cannot read \"" & spec & "\": " & e.msg)
+    if not fileExists(real):
+      return loader.throwJs(outValue,
+        "require: cannot read \"" & spec & "\"")
+    if real notin addonLibs:
+      let lib = loadLib(real)
+      if lib == nil:
+        return loader.throwJs(outValue,
+          "require: could not load addon \"" & spec & "\"")
+      let getManifest = cast[PluginManifestFn](
+        lib.symAddr("plugin_get_manifest"))
+      let pluginInit = cast[PluginInitFn](lib.symAddr("plugin_init"))
+      let addonInit = cast[AddonInitFn](
+        lib.symAddr("carne_addon_init"))
+      let addonVersion = cast[AddonVersionFn](
+        lib.symAddr("carne_addon_carne_version"))
+      if getManifest == nil or pluginInit == nil or addonInit == nil or
+          addonVersion == nil:
+        unloadLib(lib)
+        return loader.throwJs(outValue, "require: addon \"" & spec &
+          "\" is not a carne addon (built with carne/api/addon?)")
+      var mf: PluginManifest
+      if getManifest(addr mf) != 0:
+        unloadLib(lib)
+        return loader.throwJs(outValue, "require: addon \"" & spec &
+          "\" manifest read failed")
+      if mf.abiVersion != PluginAbiVersion:
+        unloadLib(lib)
+        return loader.throwJs(outValue, "require: addon \"" & spec &
+          "\" ABI mismatch (expected " & $PluginAbiVersion & ", got " &
+          $mf.abiVersion & ")")
+      let built = $addonVersion()
+      var builtMajor = -1
+      var builtMinor = -1
+      try:
+        let v = parseVersion(built)
+        builtMajor = v.major
+        builtMinor = v.minor
+      except CatchableError:
+        discard
+      let running = hostCarneMajor()
+      if builtMajor < 0 or builtMajor != running:
+        unloadLib(lib)
+        return loader.throwJs(outValue, "require: addon \"" & spec &
           "\" built for carne " & built & ", running " & versionStr &
-          " (minor drift)")
-    except CatchableError:
-      discard
-    if pluginInit() != 0:
-      unloadLib(lib)
+          " (major mismatch)")
+      try:
+        if parseVersion(versionStr).minor != builtMinor:
+          stderr.writeLine("Warning: addon \"" & spec &
+            "\" built for carne " & built & ", running " & versionStr &
+            " (minor drift)")
+      except CatchableError:
+        discard
+      if pluginInit() != 0:
+        unloadLib(lib)
+        return loader.throwJs(outValue,
+          "require: failed to initialize \"" & spec & "\"")
+      addonLibs[real] = lib
+      addonInitFns[real] = addonInit
+    let exportsObj = newObjectValue(rt)
+    discard pushRoot(rt, exportsObj)
+    if addonInitFns[real](cast[pointer](rt), bitsOf(exportsObj)) != 0:
       return loader.throwJs(outValue,
         "require: failed to initialize \"" & spec & "\"")
-    addonLibs[real] = lib
-    addonInitFns[real] = addonInit
-  let exportsObj = newObjectValue(rt)
-  discard pushRoot(rt, exportsObj)
-  if addonInitFns[real](cast[pointer](rt), bitsOf(exportsObj)) != 0:
-    return loader.throwJs(outValue,
-      "require: failed to initialize \"" & spec & "\"")
-  loader.addonCache[key] = exportsObj
-  outValue[] = exportsObj
-  hostCallHandled
+    loader.addonCache[key] = exportsObj
+    outValue[] = exportsObj
+    hostCallHandled
+else:
+  proc requireAddon(loader: NativeLoader, spec, path, cacheKey: string,
+      outValue: ptr Value): cint =
+    discard cacheKey
+    loader.throwJs(outValue, "require: native addons (\"" & spec &
+      "\") require the full carne build")
 
 proc requireSpec(loader: NativeLoader, importerDir, spec: string,
     outValue: ptr Value): cint =
@@ -1039,7 +1118,10 @@ proc newNativeLoader(script: Script, ext: ExtensionProc, host: HostCallProc,
     asyncSettle: AsyncSettleProc = nil,
     asyncSuspended: SuspendedProc = nil,
     resolve2: HostResolveProc2 = nil): NativeLoader =
-  let home = if stdHome.len > 0: stdHome else: defaultStdHome()
+  when defined(features.carne.stdlib):
+    let home = if stdHome.len > 0: stdHome else: defaultStdHome()
+  else:
+    let home = stdHome
   result = NativeLoader(
     script: script,
     compat: compat,

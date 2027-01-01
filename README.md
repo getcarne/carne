@@ -35,6 +35,17 @@ Carne's only engine is its built-in pure-Nim JavaScript engine (VanCode
 bytecode plus a dynasm JIT) linked into the binary: no JavaScriptCore or
 other system engine dependency.
 
+## Embedding the JS engine
+
+The engine embeds on its own, without the std library or the package
+manager — `import carne/runtime` gives you `runCode`/`runFileEx` and
+relative-file `require()`:
+
+```sh
+nimble install carne                      # engine only
+nimble install carne --features:stdlib    # full runtime: CLI, std/*, pkg manager, addons
+```
+
 ## 😍 Key Features
 - JavaScript runtime on a built-in pure-Nim engine (VanCode bytecode + dynasm JIT), statically linked
 - Powerful Standard Library fully written in Nim lang

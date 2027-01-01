@@ -6,7 +6,9 @@
 import ./carne/runtime
 export runtime
 
-when isMainModule:
+when isMainModule and defined(features.carne.stdlib):
+  # The CLI (pkg manager, std catalog, generators) is full-build only;
+  # engine-only embeds import the library API above without this block.
   import std/[algorithm, options, os, parseopt, strutils]
 
   import ./carne/cli
@@ -683,3 +685,6 @@ when isMainModule:
       return 1
 
   quit(main())
+
+elif isMainModule:
+  error("Tried to install Carne without Standard Library. Pass `--features:stdlib`")

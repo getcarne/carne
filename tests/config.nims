@@ -1,3 +1,4 @@
+switch("define", "features.carne.stdlib")
 switch("path", "$projectDir/../src")
 switch("path", "../vendor/bigints")
 --define:features.vancode.dynamic
