@@ -12,7 +12,7 @@ jobs:
     with:
       os: '[{"os":"ubuntu-24.04"},{"os":"ubuntu-24.04-arm"}]'
       test-flags: '--features:stdlib'
-      install-command: 'clue install --features:stdlib'
+      install-command: 'clue install carne --features:stdlib'
       pre-test-command: |
         set -eu
         git config --global user.email "carne-ci@openpeeps.dev"
