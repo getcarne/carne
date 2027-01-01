@@ -713,13 +713,13 @@ else:
     ## Non-raising `runJsFile`.
     tryRunFile(path)
 
-  import ./carne/jsnative/parser
+  import ./carne/jsnative/[vancode_adapter, parser]
   import vancode/frontend/ast
   import pkg/openparser/json
 
-  # The vancode `Ast`/`Node` types returned by `getAst` (embedders
+  # The vancode `Ast`/`Node` types returned by `parseJs` (embedders
   # annotate/inspect results with them).
-  export Ast, Node, parseJavaScript
+  export Ast, Node, parseJavaScript, vancode_adapter
 
   proc parseJs*(code: string; sourceURL = "script.js";
       allowTLA = false): Ast =

@@ -5,7 +5,7 @@
 # each test's harness includes (`assert.js`, `sta.js`, plus the files
 # named in its `includes:` metadata) and a minimal `$262` host stub
 # are concatenated with the test source and run in a fresh session
-# via `runJsVanCode`.
+# via `runJavaScript`.
 #
 # Verdicts follow INTERPRETING.md: positive tests pass when execution
 # completes without an uncaught exception; `negative` tests must
@@ -288,7 +288,7 @@ proc runOne*(root, relPath: string, mode: string,
   var exitCode = 0
   var printed = ""
   try:
-    let res = runJsVanCode(code, sourceURL = relPath)
+    let res = runJavaScript(code, sourceURL = relPath)
     uncaught = res.uncaught
     exitCode = res.exitCode
     printed = res.printed

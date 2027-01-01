@@ -1,37 +1,37 @@
 import std/[unittest, strutils]
 import carne
 import carne/runtime
-import carne/jsnative/vancode_adapter
+import vancode/frontend/ast
 
 test "vancode js adapter: arithmetic and vars":
-  check runJsVanCode("1 + 2 * 3;").output == "7"
-  check runJsVanCode("let x = 7; x + 1;").output == "8"
-  check runJsVanCode("let i = 0; i += 2; i;").output == "2"
-  check runJsVanCode("7 / 2;").output == "3.5"
-  check runJsVanCode("7 % 3;").output == "1"
-  check runJsVanCode("2 ** 10;").output == "1024"
+  check runJavaScript("1 + 2 * 3;").output == "7"
+  check runJavaScript("let x = 7; x + 1;").output == "8"
+  check runJavaScript("let i = 0; i += 2; i;").output == "2"
+  check runJavaScript("7 / 2;").output == "3.5"
+  check runJavaScript("7 % 3;").output == "1"
+  check runJavaScript("2 ** 10;").output == "1024"
 
 test "vancode js adapter: strings, typeof, equality":
-  check runJsVanCode("\"hi \" + \"there\";").output == "hi there"
-  check runJsVanCode("let s = \"a\"; s + \"b\";").output == "ab"
-  check runJsVanCode("typeof 1;").output == "number"
-  check runJsVanCode("typeof \"x\";").output == "string"
-  check runJsVanCode("1 == true;").output == "true"
-  check runJsVanCode("1 === true;").output == "false"
-  check runJsVanCode("1 != true;").output == "false"
-  check runJsVanCode("1 !== true;").output == "true"
-  check runJsVanCode("1 == 1;").output == "true"
-  check runJsVanCode("null == null;").output == "true"
+  check runJavaScript("\"hi \" + \"there\";").output == "hi there"
+  check runJavaScript("let s = \"a\"; s + \"b\";").output == "ab"
+  check runJavaScript("typeof 1;").output == "number"
+  check runJavaScript("typeof \"x\";").output == "string"
+  check runJavaScript("1 == true;").output == "true"
+  check runJavaScript("1 === true;").output == "false"
+  check runJavaScript("1 != true;").output == "false"
+  check runJavaScript("1 !== true;").output == "true"
+  check runJavaScript("1 == 1;").output == "true"
+  check runJavaScript("null == null;").output == "true"
 
 test "vancode js adapter: functions and loops":
-  check runJsVanCode("function add(a, b) { return a + b; } add(2, 3);").output == "5"
-  check runJsVanCode("function foo() { return 42; } foo();").output == "42"
-  check runJsVanCode("let s = 0; for (var i = 0; i < 3; i = i + 1) { s = s + i; } s;").output == "3"
+  check runJavaScript("function add(a, b) { return a + b; } add(2, 3);").output == "5"
+  check runJavaScript("function foo() { return 42; } foo();").output == "42"
+  check runJavaScript("let s = 0; for (var i = 0; i < 3; i = i + 1) { s = s + i; } s;").output == "3"
 
 test "vancode js adapter: if, arrays, objects":
-  check runJsVanCode("let x = 0; if (x == 0) { 1; } else { 2; }").output == "1"
-  check runJsVanCode("let a = [10, 20]; a[1];").output == "20"
-  check runJsVanCode("let o = {x: 41}; o.x + 1;").output == "42"
+  check runJavaScript("let x = 0; if (x == 0) { 1; } else { 2; }").output == "1"
+  check runJavaScript("let a = [10, 20]; a[1];").output == "20"
+  check runJavaScript("let o = {x: 41}; o.x + 1;").output == "42"
 
 test "vancode js adapter: differential vs native engine":
   let programs = [
@@ -67,7 +67,7 @@ test "vancode js adapter: differential vs native engine":
   ]
   for code in programs:
     let expected = runCodeEx(code).output
-    check runJsVanCode(code).output == expected
+    check runJavaScript(code).output == expected
     check runCodeEx(code).output == expected
 
 test "vancode js adapter: baseline JIT differential vs JSC":
@@ -83,39 +83,39 @@ test "vancode js adapter: baseline JIT differential vs JSC":
   ]
   for code in programs:
     let expected = runCodeEx(code).output
-    check runJsVanCode(code).output == expected
+    check runJavaScript(code).output == expected
     check runCodeEx(code).output == expected
 
 test "vancode js adapter: closures capture locals by reference":
   # The native engine cannot yet run local closures, so these check the
   # vancode adapter against known JS semantics directly.
-  check runJsVanCode("function make() { var c = 0; function inc() { c = c + 1; return c; } return inc; } let f = make(); f(); f();").output == "2"
-  check runJsVanCode("function outer() { let x = 1; function get() { return x; } x = 2; return get(); } outer();").output == "2"
-  check runJsVanCode("function adder(n) { function add(x) { return x + n; } return add; } let add5 = adder(5); add5(10);").output == "15"
-  check runJsVanCode("function make() { var c = 0; function inc() { c = c + 1; return c; } return inc; } let f = make(); let g = make(); f(); f(); g();").output == "1"
-  check runJsVanCode("function outer() { let x = 1; function mid() { function inner() { return x; } return inner; } x = 9; let h = mid(); return h(); } outer();").output == "9"
-  check runJsVanCode("function make(n) { function inc() { n = n + 1; return n; } return inc; } let f = make(10); f(); f();").output == "12"
+  check runJavaScript("function make() { var c = 0; function inc() { c = c + 1; return c; } return inc; } let f = make(); f(); f();").output == "2"
+  check runJavaScript("function outer() { let x = 1; function get() { return x; } x = 2; return get(); } outer();").output == "2"
+  check runJavaScript("function adder(n) { function add(x) { return x + n; } return add; } let add5 = adder(5); add5(10);").output == "15"
+  check runJavaScript("function make() { var c = 0; function inc() { c = c + 1; return c; } return inc; } let f = make(); let g = make(); f(); f(); g();").output == "1"
+  check runJavaScript("function outer() { let x = 1; function mid() { function inner() { return x; } return inner; } x = 9; let h = mid(); return h(); } outer();").output == "9"
+  check runJavaScript("function make(n) { function inc() { n = n + 1; return n; } return inc; } let f = make(10); f(); f();").output == "12"
 
 test "vancode js adapter: uncaught throw after finally":
-  let res = runJsVanCode("let x = 0; try { throw 7; } finally { x = 3; } x;")
+  let res = runJavaScript("let x = 0; try { throw 7; } finally { x = 3; } x;")
   check res.status != 0
   check res.output == ""
 
 test "vancode js adapter: optimizing tier recursion and OSR":
-  check runJsVanCode("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(22);").output == "17711"
-  check runJsVanCode("function tailRecSum(n, acc) { return n === 0 ? acc : tailRecSum(n - 1, acc + n); } tailRecSum(200000, 0);").output == "20000100000"
-  check runJsVanCode("function nested(n) { let total = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) for (let k = 0; k < n; k++) total++; return total; } nested(20);").output == "8000"
-  check runJsVanCode("function collatzLen(n) { let x = n, len = 0; while (x > 1) { x = x - Math.floor(x / 2) * 2 === 0 ? x / 2 : x * 3 + 1; len++; } return len; } collatzLen(27);").output == "111"
+  check runJavaScript("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(22);").output == "17711"
+  check runJavaScript("function tailRecSum(n, acc) { return n === 0 ? acc : tailRecSum(n - 1, acc + n); } tailRecSum(200000, 0);").output == "20000100000"
+  check runJavaScript("function nested(n) { let total = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) for (let k = 0; k < n; k++) total++; return total; } nested(20);").output == "8000"
+  check runJavaScript("function collatzLen(n) { let x = n, len = 0; while (x > 1) { x = x - Math.floor(x / 2) * 2 === 0 ? x / 2 : x * 3 + 1; len++; } return len; } collatzLen(27);").output == "111"
 
 test "vancode js adapter: calling a non-function throws a catchable TypeError":
-  check runJsVanCode("var o = {}; try { o.missing(); 'no'; } catch (e) { e.name; }").output == "TypeError"
-  check runJsVanCode("var f = 1; try { f(); 'no'; } catch (e) { e.name; }").output == "TypeError"
-  check runJsVanCode("var o = null; try { o.m(); 'no'; } catch (e) { e.name; }").output == "TypeError"
-  check runJsVanCode("var o = {}; var s = 0; for (let i = 0; i < 50000; i++) { try { o.missing(i); } catch (e) { s += 1; } } s;").output == "50000"
-  check runJsVanCode("var o = { ok: function(x) { return x + 1; } }; var s = 0; for (let i = 0; i < 50000; i++) s += o.ok(i); s;").output == "1250025000"
+  check runJavaScript("var o = {}; try { o.missing(); 'no'; } catch (e) { e.name; }").output == "TypeError"
+  check runJavaScript("var f = 1; try { f(); 'no'; } catch (e) { e.name; }").output == "TypeError"
+  check runJavaScript("var o = null; try { o.m(); 'no'; } catch (e) { e.name; }").output == "TypeError"
+  check runJavaScript("var o = {}; var s = 0; for (let i = 0; i < 50000; i++) { try { o.missing(i); } catch (e) { s += 1; } } s;").output == "50000"
+  check runJavaScript("var o = { ok: function(x) { return x + 1; } }; var s = 0; for (let i = 0; i < 50000; i++) s += o.ok(i); s;").output == "1250025000"
 
 test "vancode js adapter: uncaught class call reports context":
-  let res = runJsVanCode("""
+  let res = runJavaScript("""
 class User {
   test() {}
 }
@@ -126,24 +126,24 @@ console.log(User());
   check res.uncaught.contains(":4")
   check res.uncaught.contains("console.log(User());")
   check res.uncaught.contains("^")
-  let plain = runJsVanCode("var f = 1;\nf();")
+  let plain = runJavaScript("var f = 1;\nf();")
   check plain.uncaught.contains("number is not a function")
   check plain.uncaught.contains(":2")
 
 test "vancode js adapter: assignment to const throws":
-  check runJsVanCode("""
+  check runJavaScript("""
 let m = "";
 try { const x = 1; x = 2; } catch (e) { m = e.name + "|" + e.message; }
 m;
 """).output == "TypeError|Assignment to constant variable."
-  check runJsVanCode("let a = 1; a = 2; a += 10; a++; a;").output == "13"
-  check runJsVanCode("try { const c = 1; c++; } catch (e) { e.name; }").output == "TypeError"
-  check runJsVanCode("try { const c = 1; ++c; } catch (e) { e.name; }").output == "TypeError"
-  check runJsVanCode("const c = 1; c ||= 2; c ??= 4; const d = 0; d &&= 3; c + ',' + d;").output == "1,0"
-  check runJsVanCode("try { const c = 1; c &&= 3; } catch (e) { e.name; }").output == "TypeError"
-  check runJsVanCode("try { const c = 0; c ||= 2; } catch (e) { e.name; }").output == "TypeError"
-  check runJsVanCode("const o = {n: 1}; o.n = 5; o.n;").output == "5"
-  check runJsVanCode("let s = 1; { const s = 2; s; }").output == "2"
+  check runJavaScript("let a = 1; a = 2; a += 10; a++; a;").output == "13"
+  check runJavaScript("try { const c = 1; c++; } catch (e) { e.name; }").output == "TypeError"
+  check runJavaScript("try { const c = 1; ++c; } catch (e) { e.name; }").output == "TypeError"
+  check runJavaScript("const c = 1; c ||= 2; c ??= 4; const d = 0; d &&= 3; c + ',' + d;").output == "1,0"
+  check runJavaScript("try { const c = 1; c &&= 3; } catch (e) { e.name; }").output == "TypeError"
+  check runJavaScript("try { const c = 0; c ||= 2; } catch (e) { e.name; }").output == "TypeError"
+  check runJavaScript("const o = {n: 1}; o.n = 5; o.n;").output == "5"
+  check runJavaScript("let s = 1; { const s = 2; s; }").output == "2"
 
 test "vancode js adapter: tryRun embed API":
   let ok = tryRunCode("1 + 2;")
@@ -157,11 +157,11 @@ test "vancode js adapter: tryRun embed API":
   check not missing.ok
   check missing.error.len > 0
 
-test "vancode js adapter: getAst embed API":
-  let ast = getAst(parseJs("let x = 1;"))
+test "vancode js adapter: parseJs/getAstJson embed API":
+  let ast = parseJs("let x = 1;")
   check ast.nodes.len == 1
   check ast.sourcePath == "script.js"
-  let cls = getAst(parseJavaScript("class C { m() { return 1; } }", sourceURL = "c.js"))
+  let cls = parseJavaScript("class C { m() { return 1; } }", sourcePath = "c.js")
   check cls.nodes[0].kind == nkClassDef
   check cls.sourcePath == "c.js"
   let json = getAstJson(parseJs("let x = 1;"))
@@ -171,9 +171,9 @@ test "vancode js adapter: getAst embed API":
     discard parseJs("x = ;")
 
 test "vancode js adapter: modulo preserves negative zero":
-  check runJsVanCode("1 / (-4 % 2);").output == "-Infinity"
-  check runJsVanCode("1 / (4 % 2);").output == "Infinity"
-  check runJsVanCode("var s = 0; for (let i = 1; i < 50000; i++) { s += 1 / ((0 - i * 2) % 2); } s;").output == "-Infinity"
+  check runJavaScript("1 / (-4 % 2);").output == "-Infinity"
+  check runJavaScript("1 / (4 % 2);").output == "Infinity"
+  check runJavaScript("var s = 0; for (let i = 1; i < 50000; i++) { s += 1 / ((0 - i * 2) % 2); } s;").output == "-Infinity"
 
 test "vancode js adapter: optimizing tier deoptimizes at exact pc":
   let code = """
@@ -186,7 +186,7 @@ let t = 0; for(let i = 0; i < 2000; i++) t += concatN(1);
 let u = concatN("a");
 a + ":" + b + ":" + t + ":" + u;
 """
-  check runJsVanCode(code).output == "2001000:1997000:10000:0aaaaa"
+  check runJavaScript(code).output == "2001000:1997000:10000:0aaaaa"
 
 test "vancode js adapter: optimizing tier exit backoff and recovery":
   let code = """
@@ -201,23 +201,23 @@ var t = "";
 for (var k = 0; k < 100; k++) t = build(40, "a");
 r.length + ":" + t.length + ":" + t[0] + t[2];
 """
-  check runJsVanCode(code).output == "42:42:xa"
+  check runJavaScript(code).output == "42:42:xa"
 
 test "vancode js adapter: bitwise and modulo lowering":
-  check runJsVanCode("(5 & 3) + (5 | 2) + (5 ^ 3) + (~5) + (1 << 4) + (-16 >> 2);").output == "20"
-  check runJsVanCode("-1 >>> 0;").output == "4294967295"
-  check runJsVanCode("-7 % 3;").output == "-1"
-  check runJsVanCode("7 % 0;").output == "NaN"
-  check runJsVanCode("\"7\" & 3;").output == "3"
-  check runJsVanCode("true | 0;").output == "1"
-  check runJsVanCode("function f(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + (i % 5)) ^ 0; return s; } f(2000);").output == "4000"
-  check runJsVanCode("function h(n) { let x = 2166136261; for (let i = 0; i < n; i++) { x = x ^ (i & 255); x = (x * 16777619) >>> 0; } return x; } h(5000);").output == "2206801624"
+  check runJavaScript("(5 & 3) + (5 | 2) + (5 ^ 3) + (~5) + (1 << 4) + (-16 >> 2);").output == "20"
+  check runJavaScript("-1 >>> 0;").output == "4294967295"
+  check runJavaScript("-7 % 3;").output == "-1"
+  check runJavaScript("7 % 0;").output == "NaN"
+  check runJavaScript("\"7\" & 3;").output == "3"
+  check runJavaScript("true | 0;").output == "1"
+  check runJavaScript("function f(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + (i % 5)) ^ 0; return s; } f(2000);").output == "4000"
+  check runJavaScript("function h(n) { let x = 2166136261; for (let i = 0; i < n; i++) { x = x ^ (i & 255); x = (x * 16777619) >>> 0; } return x; } h(5000);").output == "2206801624"
 
 test "vancode js adapter: double array indices and loop fast entry":
-  check runJsVanCode("let a = []; for (let i = 0; i < 100; i++) a.push(i); let s = 0; for (let i = 0; i < 100; i++) s += a[i]; s;").output == "4950"
-  check runJsVanCode("let a = [1, 2, 3]; let i = 4 / 2; a[i] = 9; a[i];").output == "9"
-  check runJsVanCode("function catalan(n) { if (n <= 1) return 1; var s = 0; for (var i = 0; i < n; i++) s += catalan(i) * catalan(n - 1 - i); return s; } catalan(10);").output == "16796"
-  check runJsVanCode("let s = \"hello\"; let a = 0; for (let i = 0; i < 1000; i++) a += s[i % 5].charCodeAt(0); a;").output == "106400"
+  check runJavaScript("let a = []; for (let i = 0; i < 100; i++) a.push(i); let s = 0; for (let i = 0; i < 100; i++) s += a[i]; s;").output == "4950"
+  check runJavaScript("let a = [1, 2, 3]; let i = 4 / 2; a[i] = 9; a[i];").output == "9"
+  check runJavaScript("function catalan(n) { if (n <= 1) return 1; var s = 0; for (var i = 0; i < n; i++) s += catalan(i) * catalan(n - 1 - i); return s; } catalan(10);").output == "16796"
+  check runJavaScript("let s = \"hello\"; let a = 0; for (let i = 0; i < 1000; i++) a += s[i % 5].charCodeAt(0); a;").output == "106400"
 
 test "vancode js adapter: polymorphic call sites stay optimized":
   let code = """
@@ -236,7 +236,7 @@ for (let k = 0; k < 2000; k++) {
 }
 r;
 """
-  check runJsVanCode(code).output == "119970"
+  check runJavaScript(code).output == "119970"
   let code2 = """
 function add1(x) { return x + 1; }
 function sub1(x) { return x - 1; }
@@ -246,7 +246,7 @@ for (let k = 0; k < 1200; k++) a += apply(add1, 10);
 for (let k = 0; k < 1200; k++) a += apply(sub1, 10);
 a;
 """
-  check runJsVanCode(code2).output == "108000"
+  check runJavaScript(code2).output == "108000"
 
 test "vancode js adapter: compiled handlers and cross-tier unwind":
   let code = """
@@ -277,10 +277,10 @@ let u = 0;
 for (let i = 0; i < 2000; i++) u += fin(i % 2);
 s + ":" + t + ":" + u;
 """
-  check runJsVanCode(code).output == "11333:19000:30000"
+  check runJavaScript(code).output == "11333:19000:30000"
 
 test "vancode js adapter: rope string concatenation":
-  check runJsVanCode("let s = \"\"; for (let i = 0; i < 1000; i++) s += \"ab\"; s.length + \":\" + s[999] + \":\" + s.charCodeAt(1999);").output == "2000:b:98"
+  check runJavaScript("let s = \"\"; for (let i = 0; i < 1000; i++) s += \"ab\"; s.length + \":\" + s[999] + \":\" + s.charCodeAt(1999);").output == "2000:b:98"
   let code = """
 function build(n) { let s = ""; for (let i = 0; i < n; i++) s += "ab"; return s; }
 let s = build(500);
@@ -292,7 +292,7 @@ let ne = (s + "Y") !== t;
 let ch = u.charAt(1) + u[0];
 before + ":" + u.length + ":" + u.charCodeAt(1) + ":" + ch + ":" + eq + ":" + ne;
 """
-  check runJsVanCode(code).output == "1000:1001:Z:98:2:8364:€é:true:true"
+  check runJavaScript(code).output == "1000:1001:Z:98:2:8364:€é:true:true"
   let rot = """
 var lo = "abcdefghijklmnopqrstuvwxyz";
 function rot13(s) {
@@ -310,10 +310,10 @@ let acc = 0;
 for (let r = 0; r < 20; r++) acc += rot13(chunk).length;
 acc;
 """
-  check runJsVanCode(rot).output == "35840"
+  check runJavaScript(rot).output == "35840"
 
 test "vancode js adapter: optimizing tier string builder lowering":
-  check runJsVanCode("""
+  check runJavaScript("""
 function build(n) {
   var a = "s:";
   var b = "b:";
@@ -330,7 +330,7 @@ var r = "";
 for (var k = 0; k < 100; k++) r = build(80);
 r;
 """).output == "173:115:A:82"
-  check runJsVanCode("""
+  check runJavaScript("""
 var snap = "";
 function build(n) {
   var s = "a";
@@ -346,7 +346,7 @@ var r = "";
 for (var k = 0; k < 100; k++) r = build(60);
 r;
 """).output == "61:122:945:7:945"
-  check runJsVanCode("""
+  check runJavaScript("""
 function build(n) {
   var s = "abc";
   var t = 0;
@@ -360,7 +360,7 @@ var r = "";
 for (var k = 0; k < 100; k++) r = build(40);
 r;
 """).output == "1760:83:ay"
-  check runJsVanCode("""
+  check runJavaScript("""
 function build(n) {
   var s = "";
   for (var i = 0; i < n; i++) {
@@ -373,7 +373,7 @@ var r = "";
 for (var k = 0; k < 100; k++) r = build(50);
 r.length + ":" + r[0] + ":" + r[48] + ":" + r[49] + ":" + r[53];
 """).output == "54:a:a:1:5"
-  check runJsVanCode("""
+  check runJavaScript("""
 var base = "abcdefghijklmnopqrstuvwxyz0123456789";
 var part = base + base + base + base;
 function build(n) {
@@ -388,7 +388,7 @@ var r = "";
 for (var k = 0; k < 100; k++) r = build(40);
 r;
 """).output == "5762:112:0:9"
-  check runJsVanCode("""
+  check runJavaScript("""
 function churn(n) {
   var a = [];
   for (var i = 0; i < n; i++) a[i] = "some string " + i;
@@ -407,7 +407,7 @@ var r = "";
 for (var k = 0; k < 40; k++) r = build(50);
 r;
 """).output == "2500:106:sb"
-  check runJsVanCode("""
+  check runJavaScript("""
 function build(n) {
   var s = "";
   for (var i = 0; i < n; i++) {
@@ -420,7 +420,7 @@ var r = "";
 for (var k = 0; k < 100; k++) r = build(20);
 r + ":" + build(3);
 """).output == "aaaaaa:aaa"
-  check runJsVanCode("""
+  check runJavaScript("""
 function build(n) {
   var s = "z";
   for (var i = 0; i < n; i++) s = "a" + s;
@@ -430,7 +430,7 @@ var r = "";
 for (var k = 0; k < 100; k++) r = build(50);
 r.length + ":" + r[0] + ":" + r[50];
 """).output == "51:a:z"
-  check runJsVanCode("""
+  check runJavaScript("""
 function build(n) {
   var s = "hi";
   for (var i = 0; i < n; i++) s += "!";
@@ -440,7 +440,7 @@ var r = "";
 for (var k = 0; k < 20; k++) r = build(1000);
 r.length + ":" + build(0) + ":" + build(3);
 """).output == "1002:hi:hi!!!"
-  check runJsVanCode("""
+  check runJavaScript("""
 function build(n) {
   var s = "a";
   for (var i = 0; i < n; i++) {
@@ -455,7 +455,7 @@ for (var k = 0; k < 100; k++) r = build(30);
 r.length + ":" + r.charCodeAt(2) + ":" + r.charCodeAt(3) + ":" +
   r.charCodeAt(r.length - 3);
 """).output == "34:122:945:49"
-  check runJsVanCode("""
+  check runJavaScript("""
 var saved = "";
 function keep(x) {
   var a = [];
@@ -478,123 +478,123 @@ r;
 """).output == "20:31:4:x"
 
 test "vancode js adapter: optimized string loops and GC roots":
-  check runJsVanCode("function f(s) { let t = 0; for (let i = 0; i < 2000; i++) { t += s.charCodeAt(i % s.length); t += s[i % s.length].length; } return t; } f(\"abc\");").output == "197999"
-  check runJsVanCode("function mix(a, b) { let t = \"\"; for (let i = 0; i < 2000; i++) t = t + a + b; return t.length + \":\" + t.charAt(0) + t.charAt(1) + t.charAt(2); } mix(\"x\", 1);").output == "4000:x1x"
-  check runJsVanCode("function u() { let s = \"a\"; for (let i = 0; i < 2000; i++) s += \"€\"; return s.length + \":\" + s.charCodeAt(1) + \":\" + s[1]; } u();").output == "2001:8364:€"
-  check runJsVanCode("function oob(s) { let t = 0; for (let i = 0; i < 2000; i++) t += s.charCodeAt(i % (s.length + 1)); return t; } oob(\"abc\");").output == "NaN"
-  check runJsVanCode("function fc(s) { let t = s + \"!\"; return t.charCodeAt(0); } function loopc(s) { let a = 0; for (let i = 0; i < 2000; i++) a += fc(s); return a; } loopc(\"012345678901234567890123456789\");").output == "96000"
-  check runJsVanCode("function mk(n) { let a = []; for (let i = 0; i < n; i++) a.push(\"item\" + i); return a.length; } function hold(s, n) { let t = s + \"!\"; let r = mk(n); return t + \":\" + r; } let acc = \"\"; for (let k = 0; k < 1000; k++) acc = hold(\"hello\", 20); acc;").output == "hello!:20"
-  check runJsVanCode("function fgc(s) { let t = s + \"!\"; return t.charCodeAt(0); } function loopgc(s) { let a = 0; for (let i = 0; i < 20000; i++) a += fgc(s); return a; } loopgc(\"012345678901234567890123456789\");").output == "960000"
+  check runJavaScript("function f(s) { let t = 0; for (let i = 0; i < 2000; i++) { t += s.charCodeAt(i % s.length); t += s[i % s.length].length; } return t; } f(\"abc\");").output == "197999"
+  check runJavaScript("function mix(a, b) { let t = \"\"; for (let i = 0; i < 2000; i++) t = t + a + b; return t.length + \":\" + t.charAt(0) + t.charAt(1) + t.charAt(2); } mix(\"x\", 1);").output == "4000:x1x"
+  check runJavaScript("function u() { let s = \"a\"; for (let i = 0; i < 2000; i++) s += \"€\"; return s.length + \":\" + s.charCodeAt(1) + \":\" + s[1]; } u();").output == "2001:8364:€"
+  check runJavaScript("function oob(s) { let t = 0; for (let i = 0; i < 2000; i++) t += s.charCodeAt(i % (s.length + 1)); return t; } oob(\"abc\");").output == "NaN"
+  check runJavaScript("function fc(s) { let t = s + \"!\"; return t.charCodeAt(0); } function loopc(s) { let a = 0; for (let i = 0; i < 2000; i++) a += fc(s); return a; } loopc(\"012345678901234567890123456789\");").output == "96000"
+  check runJavaScript("function mk(n) { let a = []; for (let i = 0; i < n; i++) a.push(\"item\" + i); return a.length; } function hold(s, n) { let t = s + \"!\"; let r = mk(n); return t + \":\" + r; } let acc = \"\"; for (let k = 0; k < 1000; k++) acc = hold(\"hello\", 20); acc;").output == "hello!:20"
+  check runJavaScript("function fgc(s) { let t = s + \"!\"; return t.charCodeAt(0); } function loopgc(s) { let a = 0; for (let i = 0; i < 20000; i++) a += fgc(s); return a; } loopgc(\"012345678901234567890123456789\");").output == "960000"
 
 test "vancode js adapter: JSON and builtin static handlers":
-  check runJsVanCode("""JSON.stringify({a: [1, 2.5, true, null]})""").output ==
+  check runJavaScript("""JSON.stringify({a: [1, 2.5, true, null]})""").output ==
     """{"a":[1,2.5,true,null]}"""
-  check runJsVanCode("""JSON.parse('{"a":[1,2],"b":"hi"}').a[1]""").output == "2"
-  check runJsVanCode("""JSON.stringify(JSON.parse('{"a":[1,2],"b":"hi"}'))""").output ==
+  check runJavaScript("""JSON.parse('{"a":[1,2],"b":"hi"}').a[1]""").output == "2"
+  check runJavaScript("""JSON.stringify(JSON.parse('{"a":[1,2],"b":"hi"}'))""").output ==
     """{"a":[1,2],"b":"hi"}"""
-  check runJsVanCode("""let o = {a: 1}; Object.assign(o, {b: 2}, {c: 3}); o.a + o.b + o.c;""").output == "6"
-  check runJsVanCode("""Object.hasOwn({a: 1}, "a") + ":" + Object.hasOwn({a: 1}, "b")""").output ==
+  check runJavaScript("""let o = {a: 1}; Object.assign(o, {b: 2}, {c: 3}); o.a + o.b + o.c;""").output == "6"
+  check runJavaScript("""Object.hasOwn({a: 1}, "a") + ":" + Object.hasOwn({a: 1}, "b")""").output ==
     "true:false"
-  check runJsVanCode("""JSON.stringify(Object.fromEntries([["a", 1], ["b", 2]]))""").output ==
+  check runJavaScript("""JSON.stringify(Object.fromEntries([["a", 1], ["b", 2]]))""").output ==
     """{"a":1,"b":2}"""
-  check runJsVanCode("""Array.isArray([1]) + ":" + Array.isArray("x")""").output ==
+  check runJavaScript("""Array.isArray([1]) + ":" + Array.isArray("x")""").output ==
     "true:false"
-  check runJsVanCode("""Object.keys({a: 1, b: 2}).join(",") + ":" +
+  check runJavaScript("""Object.keys({a: 1, b: 2}).join(",") + ":" +
     Object.values({a: 1, b: 2}).join(",") + ":" +
     Object.entries({a: 1, b: 2})[1][0]""").output == "a,b:1,2:b"
-  check runJsVanCode("""parseInt("42px") + ":" + parseFloat("2.5x") + ":" +
+  check runJavaScript("""parseInt("42px") + ":" + parseFloat("2.5x") + ":" +
     Number("7") + ":" + Boolean(0) + ":" + isNaN("x") + ":" + isFinite(1)""").output ==
     "42:2.5:7:false:true:true"
 
 test "vancode js adapter: method handlers for arrays, strings, objects":
-  check runJsVanCode("""let s = "hello"; s.slice(1, 3) + ":" + s.indexOf("l") +
+  check runJavaScript("""let s = "hello"; s.slice(1, 3) + ":" + s.indexOf("l") +
     ":" + s.lastIndexOf("l") + ":" + s.includes("ell") + ":" + s.at(-1)""").output ==
     "el:2:3:true:o"
-  check runJsVanCode("""let a = [1, 2, 3, 2]; a.indexOf(2) + ":" +
+  check runJavaScript("""let a = [1, 2, 3, 2]; a.indexOf(2) + ":" +
     a.lastIndexOf(2) + ":" + a.includes(9) + ":" + a.at(-1) + ":" +
     a.slice(1, 3).join(",")""").output == "1:3:false:2:2,3"
-  check runJsVanCode("""[1].concat([2, 3]).join(",") + ":" + "a".concat("b")""").output ==
+  check runJavaScript("""[1].concat([2, 3]).join(",") + ":" + "a".concat("b")""").output ==
     "1,2,3:ab"
-  check runJsVanCode("""let s = 0; let o = {1: "a", 2: "b"};
+  check runJavaScript("""let s = 0; let o = {1: "a", 2: "b"};
     for (let k in o) s += k.length; s;""").output == "2"
-  check runJsVanCode("""let o = {a: 1, b: 2}; o["b"] = 5; o["a"] + o["b"];""").output == "6"
+  check runJavaScript("""let o = {a: 1, b: 2}; o["b"] = 5; o["a"] + o["b"];""").output == "6"
 
 test "vancode js adapter: pattern ops, spreads, and delete":
-  check runJsVanCode("""let [h, ...t] = "abc"; h + ":" + t.length + ":" + t[1];""").output ==
+  check runJavaScript("""let [h, ...t] = "abc"; h + ":" + t.length + ":" + t[1];""").output ==
     "a:2:c"
-  check runJsVanCode("""let {a, ...r} = {a: 1, b: 2, c: 3}; a + ":" + r.b + ":" + r.c;""").output ==
+  check runJavaScript("""let {a, ...r} = {a: 1, b: 2, c: 3}; a + ":" + r.b + ":" + r.c;""").output ==
     "1:2:3"
-  check runJsVanCode("""let {...r} = [7, 8]; r["0"] + "," + r["1"];""").output == "7,8"
-  check runJsVanCode("""let a = [..."ab"]; a.length + ":" + a[1];""").output == "2:b"
-  check runJsVanCode("""let o = {...null, a: 1}; o.a;""").output == "1"
-  check runJsVanCode("""let a = [0, ...[1, 2], 3, ..."xy", 4];
+  check runJavaScript("""let {...r} = [7, 8]; r["0"] + "," + r["1"];""").output == "7,8"
+  check runJavaScript("""let a = [..."ab"]; a.length + ":" + a[1];""").output == "2:b"
+  check runJavaScript("""let o = {...null, a: 1}; o.a;""").output == "1"
+  check runJavaScript("""let a = [0, ...[1, 2], 3, ..."xy", 4];
     a.length + ":" + a[0] + a[2] + a[4] + a[6];""").output == "7:02x4"
-  check runJsVanCode("""let o = {a: 1, b: 2}; delete o.a;
+  check runJavaScript("""let o = {a: 1, b: 2}; delete o.a;
     o.b + ":" + Object.hasOwn(o, "a");""").output == "2:false"
-  check runJsVanCode("""let o = {a: 1, b: 2}; delete o.a; JSON.stringify(o);""").output ==
+  check runJavaScript("""let o = {a: 1, b: 2}; delete o.a; JSON.stringify(o);""").output ==
     """{"b":2}"""
-  check runJsVanCode("""let a = [1, 2, 3]; delete a[1]; a.length + ":" + a[1];""").output ==
+  check runJavaScript("""let a = [1, 2, 3]; delete a[1]; a.length + ":" + a[1];""").output ==
     "3:undefined"
-  check runJsVanCode("""var s = ""; for (var c of "hi") s += c; s;""").output == "hi"
-  check runJsVanCode("""let s = 0; for (let x of [1, 2, 3]) s += x; s;""").output == "6"
-  check runJsVanCode("""[..."ab"].join(",");""").output == "a,b"
-  check runJsVanCode("""let {p: {q}, r = 5} = {p: {q: 7}}; q + r;""").output == "12"
-  check runJsVanCode("""let [a, , c] = [1, 2, 3]; a + c;""").output == "4"
-  check runJsVanCode("""let s = ""; for (const [k, v] of [["a", 1], ["b", 2]]) {
+  check runJavaScript("""var s = ""; for (var c of "hi") s += c; s;""").output == "hi"
+  check runJavaScript("""let s = 0; for (let x of [1, 2, 3]) s += x; s;""").output == "6"
+  check runJavaScript("""[..."ab"].join(",");""").output == "a,b"
+  check runJavaScript("""let {p: {q}, r = 5} = {p: {q: 7}}; q + r;""").output == "12"
+  check runJavaScript("""let [a, , c] = [1, 2, 3]; a + c;""").output == "4"
+  check runJavaScript("""let s = ""; for (const [k, v] of [["a", 1], ["b", 2]]) {
     s = s + k + v; } s;""").output == "a1b2"
-  check runJsVanCode("""[...null];""").status != 0
-  check runJsVanCode("""let [x] = 5;""").status != 0
-  check runJsVanCode("""let {a} = null;""").status != 0
+  check runJavaScript("""[...null];""").status != 0
+  check runJavaScript("""let [x] = 5;""").status != 0
+  check runJavaScript("""let {a} = null;""").status != 0
 
 test "vancode js adapter: arrow functions as values":
-  check runJsVanCode("let g; g = x => x + 1; g(2);").output == "3"
-  check runJsVanCode("let o = {f: x => x + 1}; o.f(2);").output == "3"
-  check runJsVanCode("let o = {m(a) { return a + 1; }}; o.m(2);").output == "3"
-  check runJsVanCode("function apply(f) { return f(3); } apply(x => x * 2);").output == "6"
-  check runJsVanCode("function mk() { return x => x + 1; } let f = mk(); f(2);").output == "3"
-  check runJsVanCode("let fs = [x => x + 1, x => x * 2]; fs[0](10) + fs[1](10);").output == "31"
-  check runJsVanCode("let o = {cb: (a, b) => a + b}; o.cb(20, 22);").output == "42"
-  check runJsVanCode("function outer() { let x = 1; let get = () => x; x = 9; return get(); } outer();").output == "9"
-  check runJsVanCode("function mk() { let c = 0; return () => { c += 1; return c; }; } let f = mk(); f(); f(); f();").output == "3"
-  check runJsVanCode("let f = (x => y => x + y)(3); f(4);").output == "7"
-  check runJsVanCode("typeof (() => 1);").output == "function"
+  check runJavaScript("let g; g = x => x + 1; g(2);").output == "3"
+  check runJavaScript("let o = {f: x => x + 1}; o.f(2);").output == "3"
+  check runJavaScript("let o = {m(a) { return a + 1; }}; o.m(2);").output == "3"
+  check runJavaScript("function apply(f) { return f(3); } apply(x => x * 2);").output == "6"
+  check runJavaScript("function mk() { return x => x + 1; } let f = mk(); f(2);").output == "3"
+  check runJavaScript("let fs = [x => x + 1, x => x * 2]; fs[0](10) + fs[1](10);").output == "31"
+  check runJavaScript("let o = {cb: (a, b) => a + b}; o.cb(20, 22);").output == "42"
+  check runJavaScript("function outer() { let x = 1; let get = () => x; x = 9; return get(); } outer();").output == "9"
+  check runJavaScript("function mk() { let c = 0; return () => { c += 1; return c; }; } let f = mk(); f(); f(); f();").output == "3"
+  check runJavaScript("let f = (x => y => x + y)(3); f(4);").output == "7"
+  check runJavaScript("typeof (() => 1);").output == "function"
 
 test "vancode js adapter: callback methods and sort comparator":
-  check runJsVanCode("[1, 2, 3].map(x => x + 1).join(\",\");").output == "2,3,4"
-  check runJsVanCode("[1, 2, 3, 4].filter(x => x % 2 === 0).join(\",\");").output == "2,4"
-  check runJsVanCode("[\"a\", \"bb\"].find(x => x.length > 1);").output == "bb"
-  check runJsVanCode("[\"a\", \"bb\"].findIndex(x => x.length > 1);").output == "1"
-  check runJsVanCode("[1, 2].every(x => x > 0) + \":\" + [1, -1].some(x => x < 0);").output == "true:true"
-  check runJsVanCode("[].every(x => false);").output == "true"
-  check runJsVanCode("[1, 2, 3].reduce((a, b) => a + b, 10);").output == "16"
-  check runJsVanCode("[1, 2, 3].reduce((a, b) => a + b);").output == "6"
-  check runJsVanCode("[1, 2, 3].reduceRight((a, b) => a + b);").output == "6"
-  check runJsVanCode("[[1], [2, 3]].flatMap(x => x).join(\",\");").output == "1,2,3"
-  check runJsVanCode("let s = 0; [1, 2, 3].forEach(x => { s += x; }); s;").output == "6"
-  check runJsVanCode("[3, 1, 2].sort((a, b) => a - b).join(\",\");").output == "1,2,3"
-  check runJsVanCode("[3, 1, 2].sort((a, b) => b - a).join(\",\");").output == "3,2,1"
-  check runJsVanCode("let a = [1, 2]; a.map((x, i) => x + i).join(\",\");").output == "1,3"
-  check runJsVanCode("[].reduce((a, b) => a + b);").status != 0
+  check runJavaScript("[1, 2, 3].map(x => x + 1).join(\",\");").output == "2,3,4"
+  check runJavaScript("[1, 2, 3, 4].filter(x => x % 2 === 0).join(\",\");").output == "2,4"
+  check runJavaScript("[\"a\", \"bb\"].find(x => x.length > 1);").output == "bb"
+  check runJavaScript("[\"a\", \"bb\"].findIndex(x => x.length > 1);").output == "1"
+  check runJavaScript("[1, 2].every(x => x > 0) + \":\" + [1, -1].some(x => x < 0);").output == "true:true"
+  check runJavaScript("[].every(x => false);").output == "true"
+  check runJavaScript("[1, 2, 3].reduce((a, b) => a + b, 10);").output == "16"
+  check runJavaScript("[1, 2, 3].reduce((a, b) => a + b);").output == "6"
+  check runJavaScript("[1, 2, 3].reduceRight((a, b) => a + b);").output == "6"
+  check runJavaScript("[[1], [2, 3]].flatMap(x => x).join(\",\");").output == "1,2,3"
+  check runJavaScript("let s = 0; [1, 2, 3].forEach(x => { s += x; }); s;").output == "6"
+  check runJavaScript("[3, 1, 2].sort((a, b) => a - b).join(\",\");").output == "1,2,3"
+  check runJavaScript("[3, 1, 2].sort((a, b) => b - a).join(\",\");").output == "3,2,1"
+  check runJavaScript("let a = [1, 2]; a.map((x, i) => x + i).join(\",\");").output == "1,3"
+  check runJavaScript("[].reduce((a, b) => a + b);").status != 0
   # method-call receivers from calls (colors-style chains)
-  check runJsVanCode(
+  check runJavaScript(
     "function triad() { return [10, 20]; } triad().map(x => x + 1).join(\"-\");").output == "11-21"
 
 test "vancode js adapter: in operator, reserved keys, optional calls":
-  check runJsVanCode("let o = {x: 1}; (\"x\" in o) + \":\" + (\"y\" in o);").output == "true:false"
-  check runJsVanCode("(\"length\" in [1]) + \":\" + (\"0\" in [9]);").output == "true:true"
-  check runJsVanCode("let o = {default: 41}; o.default + 1;").output == "42"
-  check runJsVanCode("let o = {new: 1, class: 2}; o.new + o.class;").output == "3"
+  check runJavaScript("let o = {x: 1}; (\"x\" in o) + \":\" + (\"y\" in o);").output == "true:false"
+  check runJavaScript("(\"length\" in [1]) + \":\" + (\"0\" in [9]);").output == "true:true"
+  check runJavaScript("let o = {default: 41}; o.default + 1;").output == "42"
+  check runJavaScript("let o = {new: 1, class: 2}; o.new + o.class;").output == "3"
   # Bare-undefined completions read as "" (see modules completion).
-  check runJsVanCode("let o = null; o?.f;").output == ""
-  check runJsVanCode("let o = {f(a) { return a * 3; }}; o?.f(4);").output == "12"
-  check runJsVanCode("let o = null; o?.f(4);").output == ""
-  check runJsVanCode("let o = {a: {b: 5}}; o?.a?.b;").output == "5"
-  check runJsVanCode("let e = TypeError(\"boom\"); e.message + \":\" + e.name;").output == "boom:TypeError"
-  check runJsVanCode("let x = 0; try { throw new TypeError(\"boom\"); } catch (e) { x = e.message; } x;").output == "boom"
+  check runJavaScript("let o = null; o?.f;").output == ""
+  check runJavaScript("let o = {f(a) { return a * 3; }}; o?.f(4);").output == "12"
+  check runJavaScript("let o = null; o?.f(4);").output == ""
+  check runJavaScript("let o = {a: {b: 5}}; o?.a?.b;").output == "5"
+  check runJavaScript("let e = TypeError(\"boom\"); e.message + \":\" + e.name;").output == "boom:TypeError"
+  check runJavaScript("let x = 0; try { throw new TypeError(\"boom\"); } catch (e) { x = e.message; } x;").output == "boom"
 
 test "vancode js adapter: object getters and setters":
   # Caching accessor pair + derived getter (concarne request shape).
-  check runJsVanCode("""
+  check runJavaScript("""
     var cached = null; var calls = 0;
     var o = {
       get x() { calls++; if (cached === null) cached = 41; return cached; },
@@ -606,7 +606,7 @@ test "vancode js adapter: object getters and setters":
     r + ":" + o.x + ":" + o.dbl;
   """).output == "41,41,2,82:10:20"
   # Hot loop across tiers: every read/write invokes the accessor.
-  check runJsVanCode("""
+  check runJavaScript("""
     var store = 0;
     var o = { get x() { return store; }, set x(v) { store = v; } };
     var s = 0;
@@ -614,30 +614,30 @@ test "vancode js adapter: object getters and setters":
     s;
   """).output == "199990000"
   # Setter-only reads undefined; getter reads the stored value.
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = { set x(v) { this._v = v; }, get y() { return this._v; } };
     o.x = 7; o.y + ":" + o.x;
   """).output == "7:undefined"
   # Bracket access invokes accessors too.
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = { get x() { return 5; }, set x(v) { this._s = v; } };
     o["x"] = 9; o["x"] + ":" + o._s;
   """).output == "5:9"
   # Computed-key accessor.
-  check runJsVanCode("""
+  check runJavaScript("""
     var k = "zz";
     var o = { get [k]() { return 11; } };
     o.zz;
   """).output == "11"
   # Prototype getter receives the instance as `this`.
-  check runJsVanCode("""
+  check runJavaScript("""
     var base = { get who() { return this.name; } };
     var o = Object.create(base);
     o.name = "bob";
     o.who;
   """).output == "bob"
   # Delete clears the accessor; reassignment is plain enumerable data.
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = { get x() { return 1; } };
     delete o.x;
     o.x = 5;
@@ -646,32 +646,32 @@ test "vancode js adapter: object getters and setters":
   # Getter/setter arity is validated at parse time.
   var threw = false
   try:
-    discard runJsVanCode("var o = { get x(a) { return a; } };")
+    discard runJavaScript("var o = { get x(a) { return a; } };")
   except CatchableError:
     threw = true
   check threw
   threw = false
   try:
-    discard runJsVanCode("var o = { set x() { } };")
+    discard runJavaScript("var o = { set x() { } };")
   except CatchableError:
     threw = true
   check threw
 
 test "vancode js adapter: defineProperty and descriptors":
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {a: 1};
     Object.defineProperty(o, "b", {value: 2, enumerable: false});
     Object.defineProperty(o, "c", {get: function () { return 3; }});
     Object.keys(o).join(",") + ":" + o.b + ":" + o.c;
   """).output == "a:2:3"
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {};
     Object.defineProperty(o, "x", {get: function () { return 5; }, enumerable: true});
     var d = Object.getOwnPropertyDescriptor(o, "x");
     d.get() + ":" + d.enumerable + ":" + d.set + ":" +
       (Object.getOwnPropertyDescriptor(o, "nope") === undefined);
   """).output == "5:true:undefined:true"
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {}; var msg = "";
     try {
       Object.defineProperty(o, "x", {get: function () { return 1; }, value: 2});
@@ -680,7 +680,7 @@ test "vancode js adapter: defineProperty and descriptors":
   """).output == "TypeError"
   # Data property flipped to an accessor after the loop is hot:
   # reads must invoke the getter, not a stale inline-cache slot.
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {x: 1};
     var s = 0;
     for (var i = 0; i < 20000; i++) s += o.x;
@@ -688,18 +688,18 @@ test "vancode js adapter: defineProperty and descriptors":
     s + ":" + o.x + ":" + o.x;
   """).output == "20000:100:100"
   # Object.assign reads through source getters.
-  check runJsVanCode("""
+  check runJavaScript("""
     var src = { get x() { return 7; } };
     var dst = {};
     Object.assign(dst, src);
     dst.x;
   """).output == "7"
   # Object.create(null) and descriptor form.
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = Object.create(null); o.a = 1;
     o.a + ":" + Object.keys(o).join(",");
   """).output == "1:a"
-  check runJsVanCode("""
+  check runJavaScript("""
     var d = Object.create(null, {
       x: {value: 5, enumerable: true},
       y: {get: function () { return 9; }}
@@ -708,37 +708,37 @@ test "vancode js adapter: defineProperty and descriptors":
   """).output == "5:9:x"
 
 test "vancode js adapter: Date subset":
-  check runJsVanCode("""
+  check runJavaScript("""
     var d = new Date(0);
     d.toUTCString() + "|" + d.getTime() + "|" + (d instanceof Date) +
       "|" + (d.valueOf() === 0);
   """).output == "Thu, 01 Jan 1970 00:00:00 GMT|0|true|true"
-  check runJsVanCode("new Date(86400000).toUTCString();").output ==
+  check runJavaScript("new Date(86400000).toUTCString();").output ==
     "Fri, 02 Jan 1970 00:00:00 GMT"
-  check runJsVanCode("new Date(1700000000000).toUTCString();").output ==
+  check runJavaScript("new Date(1700000000000).toUTCString();").output ==
     "Tue, 14 Nov 2023 22:13:20 GMT"
-  check runJsVanCode("(Date.now() > 0) + \":\" + typeof Date + \":\" + typeof Date();").output ==
+  check runJavaScript("(Date.now() > 0) + \":\" + typeof Date + \":\" + typeof Date();").output ==
     "true:function:string"
-  check runJsVanCode("new Date(\"nope\").toUTCString() + \":\" + new Date(\"nope\").getTime();").output ==
+  check runJavaScript("new Date(\"nope\").toUTCString() + \":\" + new Date(\"nope\").getTime();").output ==
     "Invalid Date:NaN"
 
 test "vancode js adapter: URI globals, function length, arguments extras":
-  check runJsVanCode("""
+  check runJavaScript("""
     encodeURIComponent("x y&z=") + "|" + decodeURIComponent("x%20y%26z%3D") +
       "|" + encodeURI("a/b?c=d e");
   """).output == "x%20y%26z%3D|x y&z=|a/b?c=d%20e"
-  check runJsVanCode("""
+  check runJavaScript("""
     var m = "";
     try { decodeURIComponent("%zz"); } catch (e) { m = e.name; }
     m;
   """).output == "URIError"
-  check runJsVanCode("""
+  check runJavaScript("""
     function f(a, b) {}
     f.length + ":" + (function (a) { return arguments[1]; })(1, 2) +
       ":" + f["length"];
   """).output == "2:2:2"
   # Nested function referencing itself by name as a value.
-  check runJsVanCode("""
+  check runJavaScript("""
     function outer() {
       var n = 0;
       function step() { n++; if (n < 3) step(); return n; }
@@ -751,30 +751,30 @@ test "vancode js adapter: real-name conversion globals":
   # parseInt family are ordinary module globals now (host cells in
   # variable bindings): direct calls, typeof, and value positions
   # all resolve without parser rewrites.
-  check runJsVanCode("""
+  check runJavaScript("""
     parseInt("42") + ":" + parseInt("ff", 16) + ":" + parseFloat("1.5x") +
       ":" + isNaN("x") + ":" + isFinite(3);
   """).output == "42:255:1.5:true:true"
-  check runJsVanCode("typeof parseInt + \":\" + typeof encodeURIComponent;").output ==
+  check runJavaScript("typeof parseInt + \":\" + typeof encodeURIComponent;").output ==
     "function:function"
-  check runJsVanCode("""
+  check runJavaScript("""
     var enc = encodeURIComponent;
     enc("a b") + ":" + enc.name + ":" + enc.length;
   """).output == "a%20b:encodeURIComponent:1"
-  check runJsVanCode("""
+  check runJavaScript("""
     function shadowTest() {
       let parseInt = function (s) { return 99; };
       return parseInt("12");
     }
     shadowTest();
   """).output == "99"
-  check runJsVanCode("""
+  check runJavaScript("""
     function parseInt(x) { return 99; }
     parseInt("12");
   """).output == "99"
 
 test "vancode js adapter: defineProperty on functions and attributes":
-  check runJsVanCode("""
+  check runJavaScript("""
     function f() { return 1; }
     Object.defineProperty(f, "x", {
       get: function () { return 42; },
@@ -783,13 +783,13 @@ test "vancode js adapter: defineProperty on functions and attributes":
     f.x = 7;
     f.x + ":" + f._sx + ":" + f["x"];
   """).output == "42:7:42"
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {x: 1};
     Object.defineProperty(o, "x", {writable: false});
     o.x = 9;
     o.x;
   """).output == "1"
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {};
     Object.defineProperty(o, "x",
       {value: 1, writable: false, configurable: false, enumerable: true});
@@ -798,20 +798,20 @@ test "vancode js adapter: defineProperty on functions and attributes":
     catch (e) { msg = e.name; }
     msg + ":" + (delete o.x) + ":" + o.x;
   """).output == "TypeError:false:1"
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {a: 1};
     Object.freeze(o);
     o.a = 9; o.b = 2;
     o.a + ":" + o.b + ":" + Object.isFrozen(o) + ":" +
       Object.isExtensible(o) + ":" + Object.isSealed(o);
   """).output == "1:undefined:true:false:true"
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {a: 1};
     Object.seal(o);
     o.a = 5; o.b = 2;
     o.a + ":" + o.b + ":" + Object.isSealed(o) + ":" + Object.isFrozen(o);
   """).output == "5:undefined:true:false"
-  check runJsVanCode("""
+  check runJavaScript("""
     var o = {};
     Object.preventExtensions(o);
     var msg = "";
@@ -821,58 +821,58 @@ test "vancode js adapter: defineProperty on functions and attributes":
   """).output == "TypeError:false"
 
 test "vancode js adapter: Date parsing and getters":
-  check runJsVanCode("new Date(\"1970-01-02\").getTime();").output == "86400000"
-  check runJsVanCode("new Date(\"1970-01-01T00:00:00.500Z\").getTime();").output == "500"
-  check runJsVanCode("new Date(\"1970-01-01T01:00:00+01:00\").getTime();").output == "0"
-  check runJsVanCode("new Date(\"2024-02-29\").toUTCString();").output ==
+  check runJavaScript("new Date(\"1970-01-02\").getTime();").output == "86400000"
+  check runJavaScript("new Date(\"1970-01-01T00:00:00.500Z\").getTime();").output == "500"
+  check runJavaScript("new Date(\"1970-01-01T01:00:00+01:00\").getTime();").output == "0"
+  check runJavaScript("new Date(\"2024-02-29\").toUTCString();").output ==
     "Thu, 29 Feb 2024 00:00:00 GMT"
-  check runJsVanCode("new Date(\"2023-02-29\").toUTCString();").output ==
+  check runJavaScript("new Date(\"2023-02-29\").toUTCString();").output ==
     "Invalid Date"
-  check runJsVanCode("new Date(\"Thu, 01 Jan 1970 00:00:00 GMT\").getTime();").output == "0"
-  check runJsVanCode("Date.parse(\"2024-01-15T12:30:45.250Z\");").output ==
+  check runJavaScript("new Date(\"Thu, 01 Jan 1970 00:00:00 GMT\").getTime();").output == "0"
+  check runJavaScript("Date.parse(\"2024-01-15T12:30:45.250Z\");").output ==
     "1705321845250"
-  check runJsVanCode("new Date(Date.UTC(2024, 0, 15, 12, 30, 45, 250)).toISOString();").output ==
+  check runJavaScript("new Date(Date.UTC(2024, 0, 15, 12, 30, 45, 250)).toISOString();").output ==
     "2024-01-15T12:30:45.250Z"
-  check runJsVanCode("new Date(Date.UTC(99, 0, 1)).getUTCFullYear();").output == "1999"
-  check runJsVanCode("""
+  check runJavaScript("new Date(Date.UTC(99, 0, 1)).getUTCFullYear();").output == "1999"
+  check runJavaScript("""
     var d = new Date(1700000000000);
     [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay(),
      d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(),
      d.getUTCMilliseconds()].join(",");
   """).output == "2023,10,14,2,22,13,20,0"
-  check runJsVanCode("new Date(0).toISOString();").output ==
+  check runJavaScript("new Date(0).toISOString();").output ==
     "1970-01-01T00:00:00.000Z"
-  check runJsVanCode("""
+  check runJavaScript("""
     var msg = "";
     try { new Date("x").toISOString(); } catch (e) { msg = e.name; }
     msg + ":" + new Date("x").getTime();
   """).output == "RangeError:NaN"
-  check runJsVanCode("""
+  check runJavaScript("""
     var s = new Date(1700000000123).toISOString();
     new Date(s).getTime();
   """).output == "1700000000123"
 
 test "vancode js adapter: enumeration getter throws propagate":
-  check runJsVanCode("""
+  check runJavaScript("""
     var src = { a: 1, get bad() { throw new RangeError("boom"); }, c: 3 };
     var out = "";
     try { Object.values(src); } catch (e) { out = e.name + ":" + e.message; }
     out;
   """).output == "RangeError:boom"
-  check runJsVanCode("""
+  check runJavaScript("""
     var src = { a: 1, get bad() { throw new RangeError("boom"); }, c: 3 };
     var dst = {};
     var out = "";
     try { Object.assign(dst, src); } catch (e) { out = e.name; }
     out + ":" + dst.a + ":" + dst.c;
   """).output == "RangeError:1:undefined"
-  check runJsVanCode("""
+  check runJavaScript("""
     var src = { a: 1, get bad() { throw new RangeError("boom"); }, c: 3 };
     Object.keys(src).join(",");
   """).output == "a,bad,c"
 
 test "vancode js adapter: classes":
-  check runJsVanCode("""
+  check runJavaScript("""
     class Animal {
       constructor(name) { this.name = name; }
       speak() { return this.name + " makes a sound"; }
@@ -882,7 +882,7 @@ test "vancode js adapter: classes":
     a.speak() + "|" + a.name + "|" + (a instanceof Animal) + "|" +
       Animal.create("tom").name;
   """).output == "rex makes a sound|rex|true|tom"
-  check runJsVanCode("""
+  check runJavaScript("""
     class Animal {
       constructor(name) { this.name = name; }
       speak() { return this.name + " makes a sound"; }
@@ -899,7 +899,7 @@ test "vancode js adapter: classes":
     d.speak() + "|" + d.parentSpeak() + "|" + d.breed + "|" +
       (d instanceof Dog) + ":" + (d instanceof Animal);
   """).output == "fido barks|fido makes a sound|lab|true:true"
-  check runJsVanCode("""
+  check runJavaScript("""
     class Counter {
       #count = 0;
       #secret = 42;
@@ -911,7 +911,7 @@ test "vancode js adapter: classes":
     var c2 = new Counter();
     c1.inc() + "," + c1.inc() + "," + c1.count + ":" + c1.reveal(c2);
   """).output == "1,2,2:true"
-  check runJsVanCode("""
+  check runJavaScript("""
     class Counter {
       #count = 0;
       inc() { this.#count++; return this.#count; }
@@ -922,7 +922,7 @@ test "vancode js adapter: classes":
     try { incM.call({}); } catch (e) { msg = e.name; }
     msg;
   """).output == "TypeError"
-  check runJsVanCode("""
+  check runJavaScript("""
     class Acc {
       _v = 1;
       get val() { return this._v; }
@@ -935,7 +935,7 @@ test "vancode js adapter: classes":
     Acc.kind = "z";
     acc.val + ":" + Acc._k + ":" + Acc.kind;
   """).output == "42:z:acc"
-  check runJsVanCode("""
+  check runJavaScript("""
     class Base {
       constructor() { this.fromBase = "base"; }
     }
@@ -946,14 +946,15 @@ test "vancode js adapter: classes":
   """).output == "base:true"
 
 test "vancode js adapter: timers as real-name globals":
-  check runJsVanCode("typeof setTimeout + \":\" + typeof clearInterval;").output ==
+  check runJavaScript("typeof setTimeout + \":\" + typeof clearInterval;").output ==
     "function:function"
-  check runJsVanCode("""
+  check runJavaScript("""
     var st = setTimeout;
-    st(function () {}, 100000);
+    var id = st(function () {}, 100000);
+    clearTimeout(id);
     "ok";
   """).output == "ok"
-  check runJsVanCode("""
+  check runJavaScript("""
     function shadowTest() {
       let setTimeout = function (fn, ms) { return "shadow"; };
       return setTimeout(1, 2);
@@ -962,7 +963,7 @@ test "vancode js adapter: timers as real-name globals":
   """).output == "shadow"
 
 test "vancode js adapter: private accessors":
-  check runJsVanCode("""
+  check runJavaScript("""
     class Box {
       #v = 1;
       get #secret() { return this.#v; }
@@ -975,14 +976,14 @@ test "vancode js adapter: private accessors":
     b.write(4);
     r + ":" + b.read();
   """).output == "1:40"
-  check runJsVanCode("""
+  check runJavaScript("""
     class Box {
       static #n = 5;
       static bump() { this.#n++; return this.#n; }
     }
     Box.bump() + ":" + Box.bump();
   """).output == "6:7"
-  check runJsVanCode("""
+  check runJavaScript("""
     class Ro {
       get #only() { return 3; }
       read() { return this.#only; }
@@ -993,7 +994,7 @@ test "vancode js adapter: private accessors":
     try { ro.write(); } catch (e) { msg = e.name; }
     ro.read() + ":" + msg;
   """).output == "3:TypeError"
-  check runJsVanCode("""
+  check runJavaScript("""
     class Wo {
       set #only(v) { this._v = v; }
       read() { return this.#only; }
@@ -1004,7 +1005,7 @@ test "vancode js adapter: private accessors":
   """).output == "8:undefined"
 
 test "vancode js adapter: computed members, class expressions, static blocks":
-  check runJsVanCode("""
+  check runJavaScript("""
     var key = "dynMethod";
     class C {
       [key]() { return "computed!"; }
@@ -1014,7 +1015,7 @@ test "vancode js adapter: computed members, class expressions, static blocks":
     var c = new C();
     c.dynMethod() + "|" + c["stat"]() + "|" + C.make();
   """).output == "computed!|static-computed|made"
-  check runJsVanCode("""
+  check runJavaScript("""
     var Base = class {
       hello() { return "from-anon"; }
     };
@@ -1024,7 +1025,7 @@ test "vancode js adapter: computed members, class expressions, static blocks":
     new Base().hello() + "|" + new Named().hi() + "|" +
       (new Base() instanceof Base);
   """).output == "from-anon|inner|true"
-  check runJsVanCode("""
+  check runJavaScript("""
     var log = [];
     class S {
       static a = (log.push("field-a"), 1);
@@ -1033,14 +1034,14 @@ test "vancode js adapter: computed members, class expressions, static blocks":
     }
     log.join(",") + "|" + S.a + ":" + S.b;
   """).output == "field-a,block1,block2:1:2|1:2"
-  check runJsVanCode("""
+  check runJavaScript("""
     class WithComputedField {
       ["dyn" + "Field"] = 42;
       getDyn() { return this.dynField; }
     }
     new WithComputedField().getDyn();
   """).output == "42"
-  check runJsVanCode("""
+  check runJavaScript("""
     var k = "zz";
     class Acc {
       _v = 3;
@@ -1050,7 +1051,7 @@ test "vancode js adapter: computed members, class expressions, static blocks":
   """).output == "3"
 
 test "vancode js adapter: array defineProperty accessors and descriptors":
-  check runJsVanCode("""
+  check runJavaScript("""
     var a = [10, 20, 30];
     Object.defineProperty(a, "1", {
       get: function() { return 99; },
@@ -1058,7 +1059,7 @@ test "vancode js adapter: array defineProperty accessors and descriptors":
       configurable: true });
     a[1] + "|" + a["1"] + "|" + a[0] + "|" + a[2];
   """).output == "99|99|10|30"
-  check runJsVanCode("""
+  check runJavaScript("""
     var a = [10, 20, 30];
     Object.defineProperty(a, "1", {
       get: function() { return 99; },
@@ -1068,7 +1069,7 @@ test "vancode js adapter: array defineProperty accessors and descriptors":
     a["1"] = 8;
     a._acc1;
   """).output == "8"
-  check runJsVanCode("""
+  check runJavaScript("""
     var a = [10, 20, 30];
     Object.defineProperty(a, "foo", {
       get: function() { return "exp"; },
@@ -1079,7 +1080,7 @@ test "vancode js adapter: array defineProperty accessors and descriptors":
     a["foo"] = "w2";
     ok + "|" + a._foo + "|" + Object.hasOwn(a, "foo");
   """).output == "exp|exp|w2|true"
-  check runJsVanCode("""
+  check runJavaScript("""
     var a = [10, 20, 30];
     var dl = Object.getOwnPropertyDescriptor(a, "length");
     var d0 = Object.getOwnPropertyDescriptor(a, "0");
@@ -1088,12 +1089,12 @@ test "vancode js adapter: array defineProperty accessors and descriptors":
       dl.configurable + "|" + d0.value + "," + d0.enumerable + "|" +
       (dm === undefined);
   """).output == "3,true,false,false|10,true|true"
-  check runJsVanCode("""
+  check runJavaScript("""
     var a = [1, 2, 3];
     Object.defineProperty(a, "length", { value: 2 });
     a.length + "," + a[2];
   """).output == "2,undefined"
-  check runJsVanCode("""
+  check runJavaScript("""
     var a = [1];
     var out = "";
     try {
@@ -1106,26 +1107,26 @@ test "vancode js adapter: array defineProperty accessors and descriptors":
     } catch (e) { out += "|" + e.name; }
     out;
   """).output == "TypeError|RangeError"
-  check runJsVanCode("""
+  check runJavaScript("""
     var c = [1, 2, 3];
     Object.defineProperty(c, "5", { value: 55 });
     c.length + "," + c[5];
   """).output == "6,55"
-  check runJsVanCode("""
+  check runJavaScript("""
     var tgt = [0, 0];
     Object.defineProperty(tgt, "0", {
       set: function(v) { this._hit = v; }, configurable: true });
     Object.assign(tgt, [42, 43]);
     tgt._hit + "," + tgt[1];
   """).output == "42,43"
-  check runJsVanCode("""
+  check runJavaScript("""
     var b = [1];
     Object.defineProperty(b, "foo", {
       get: function() { return "exp"; }, configurable: true });
     var r = delete b.foo;
     r + "|" + (b.foo === undefined) + "|" + Object.hasOwn(b, "foo");
   """).output == "true|true|false"
-  check runJsVanCode("""
+  check runJavaScript("""
     var a = [1, 2];
     Object.defineProperty(a, "0", {
       get: function() { throw new RangeError("boom"); } });
@@ -1136,7 +1137,7 @@ test "vancode js adapter: array defineProperty accessors and descriptors":
   """).output == "RangeError:boom"
 
 test "vancode js adapter: core neg/not/typeof ops in hot loops":
-  check runJsVanCode("""
+  check runJavaScript("""
     var s = 0;
     for (var i = 0; i < 20000; i++) {
       var x = -i;
@@ -1145,13 +1146,13 @@ test "vancode js adapter: core neg/not/typeof ops in hot loops":
     }
     s;
   """).output == "199991000"
-  check runJsVanCode("""
+  check runJavaScript("""
     typeof 1 + "|" + typeof "a" + "|" + typeof true + "|" +
     typeof null + "|" + typeof undefined + "|" + typeof {} + "|" +
     typeof [];
   """).output == "number|string|boolean|object|undefined|object|object"
-  check runJsVanCode("""
+  check runJavaScript("""
     (-"5") + "|" + (-true) + "|" + (-null) + "|" + (-undefined) + "|" +
     (!0) + "|" + (!1) + "|" + (!null) + "|" + (!undefined);
   """).output == "-5|-1|0|NaN|true|false|true|true"
-  check runJsVanCode("""var nz = 0; for (var i = 0; i < 20000; i++) { if (Object.is(0, -0)) nz++; if (Object.is(-0, -0)) nz += 2; } nz;""").output == "40000"
+  check runJavaScript("""var nz = 0; for (var i = 0; i < 20000; i++) { if (Object.is(0, -0)) nz++; if (Object.is(-0, -0)) nz += 2; } nz;""").output == "40000"

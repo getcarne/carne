@@ -31,7 +31,7 @@ proc runVanCodeCodeEx*(code: string, sourceURL = "script.js",
   discard stackTrace
   loopCreatedLastRun = false
   try:
-    let res = vancodeAdapter.runJsVanCode(code, allowExprResult,
+    let res = vancodeAdapter.runJavaScript(code, allowExprResult,
       sourceURL = sourceURL, baseDir = baseDir, compat = compat,
       stdHome = stdHome, argv = argv)
     loopCreatedLastRun = res.loopCreated

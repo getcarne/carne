@@ -1305,7 +1305,7 @@ proc jsFormatThrown(rt: Runtime, v: Value): string =
       return jsDisplayString(rt, m.value)
   jsDisplayString(rt, v)
 
-proc runJsVanCode*(code: string, allowExprResult: bool = true,
+proc runJavaScript*(code: string, allowExprResult: bool = true,
     sourceURL = "<vancode>", baseDir = "",
     compat = false, stdHome = "",
     argv: seq[string] = @[]): tuple[output: string, status: int32,
