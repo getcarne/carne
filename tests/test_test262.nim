@@ -155,6 +155,36 @@ const knownPassing = [
   "test/language/literals/numeric/octal-invalid-digit.js",
   "test/language/literals/numeric/octal-invalid-truncated.js",
   "test/language/literals/numeric/octal.js",
+  "test/language/expressions/array/spread-err-sngl-err-itr-value.js",
+  "test/language/expressions/array/spread-err-mult-err-itr-value.js",
+  "test/language/expressions/array/spread-err-sngl-err-itr-step.js",
+  "test/language/expressions/array/spread-err-mult-err-itr-step.js",
+  "test/language/expressions/call/spread-err-sngl-err-itr-value.js",
+  "test/language/expressions/arrow-function/dstr/ary-ptrn-elem-id-iter-val-err.js",
+  "test/language/expressions/arrow-function/dstr/ary-ptrn-rest-id-iter-val-err.js",
+  "test/language/expressions/function/dstr/ary-ptrn-elem-id-iter-val-err.js",
+  "test/language/statements/const/dstr/ary-ptrn-elem-id-iter-val-err.js",
+  "test/language/statements/for-of/dstr/let-ary-ptrn-elem-id-iter-val-err.js",
+  "test/language/expressions/arrow-function/dstr/ary-init-iter-close.js",
+  "test/language/expressions/generators/dstr/ary-init-iter-close.js",
+  "test/language/expressions/class/dstr/meth-ary-init-iter-close.js",
+  "test/language/expressions/assignment/dstr/array-empty-iter-close-err.js",
+  "test/language/expressions/class/accessor-name-inst/literal-numeric-exponent.js",
+  "test/language/expressions/class/accessor-name-inst/literal-numeric-leading-decimal.js",
+  "test/language/expressions/class/accessor-name-inst/literal-numeric-non-canonical.js",
+  "test/language/expressions/class/accessor-name-static/literal-numeric-exponent.js",
+  "test/language/expressions/class/accessor-name-inst-computed-in.js",
+  "test/language/expressions/class/accessor-name-inst/computed-err-evaluation.js",
+  "test/language/statements/for-of/break-label-from-catch.js",
+  "test/language/statements/for-of/continue-label-from-catch.js",
+  "test/language/statements/for-of/continue-label-from-finally.js",
+  "test/language/identifiers/part-unicode-5.2.0-class.js",
+  "test/language/identifiers/part-unicode-6.0.0-class.js",
+  "test/language/rest-parameters/array-pattern.js",
+  "test/language/rest-parameters/object-pattern.js",
+  "test/language/statements/for-of/iterator-close-via-break.js",
+  "test/language/statements/for-of/iterator-close-via-return.js",
+  "test/language/statements/for-of/iterator-close-non-object.js",
 ]
 
 suite "test262":
@@ -207,7 +237,7 @@ suite "test262":
   test "curated known-passing tests still pass":
     let root = defaultRoot()
     if dirExists(root / "test" / "language"):
-      check knownPassing.len == 131
+      check knownPassing.len == 161
       var failures: seq[string] = @[]
       for rel in knownPassing:
         let r = runOne(root, rel, "run", @[])
