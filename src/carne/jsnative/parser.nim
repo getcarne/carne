@@ -2497,6 +2497,39 @@ type
     patStmts: seq[Node]
       ## Pattern binding statements against `nameNode` (pattern only).
     patIsObj: bool
+    isRest: bool
+      ## Pattern is a rest pattern (`...[a]` / `...{a}`): prologues
+      ## bind the temp from the packed trailing arguments.
+
+proc parsePatternTemp(p: var Parser, isObj: bool,
+    popen: Tok): tuple[nameNode: Node, stmts: seq[Node]] =
+  ## Fresh temp plus binding statements for an array/object pattern
+  ## whose opening bracket has just been consumed.
+  let tmp = p.freshTmp("prm")
+  let tmpId = ast.newIdent(tmp.ident, popen.ln, popen.col)
+  var stmts: seq[Node] = @[]
+  if isObj:
+    p.parseObjPat(tmpId, stmts, popen, pbLet)
+    p.expectPunct("}")
+  else:
+    p.parseArrPat(tmpId, stmts, popen, pbLet)
+    p.expectPunct("]")
+  (tmpId, stmts)
+
+proc patBoundNames(stmts: seq[Node]): seq[string] =
+  ## Bound names in pattern binding statements (declaration
+  ## IdentDefs and bare assignments), mirroring recordPatNames.
+  for s in stmts:
+    if s.kind in {nkLet, nkConst, nkVar} and s.len > 0 and
+        s[0].kind == nkBlock:
+      for d in s[0]:
+        if d.kind == nkIdentDefs and d.len > 0 and
+            d[0].kind == nkIdent:
+          result.add(d[0].ident)
+    elif s.kind == nkInfix and s.len >= 3 and
+        s[0].kind == nkIdent and s[0].ident == "=" and
+        s[1].kind == nkIdent:
+      result.add(s[1].ident)
 
 proc parseParamList(p: var Parser): tuple[formal: Node,
     specs: seq[ParamSpec], hoists: seq[Node]] =
@@ -2517,25 +2550,25 @@ proc parseParamList(p: var Parser): tuple[formal: Node,
       var spec: ParamSpec
       if p.peek().kind == tkOp and p.peek().s == "...":
         discard p.next()
-        let nt = p.next()
-        if nt.kind != tkIdent:
-          raise err(nt, "expected parameter name after '...'")
-        spec = ParamSpec(kind: pkRest, name: nt.s,
-          nameNode: ast.newIdent(nt.s, nt.ln, nt.col))
         seenRest = true
+        if p.atPunct("{") or p.atPunct("["):
+          let isObj = p.atPunct("{")
+          let popen = p.next()
+          let (tmpId, stmts) = p.parsePatternTemp(isObj, popen)
+          spec = ParamSpec(kind: pkPattern, name: tmpId.ident,
+            nameNode: tmpId, patStmts: stmts, patIsObj: isObj,
+            isRest: true)
+        else:
+          let nt = p.next()
+          if nt.kind != tkIdent:
+            raise err(nt, "expected parameter name after '...'")
+          spec = ParamSpec(kind: pkRest, name: nt.s,
+            nameNode: ast.newIdent(nt.s, nt.ln, nt.col))
       elif p.atPunct("{") or p.atPunct("["):
         let isObj = p.atPunct("{")
         let popen = p.next()
-        let tmp = p.freshTmp("prm")
-        let tmpId = ast.newIdent(tmp.ident, popen.ln, popen.col)
-        var stmts: seq[Node] = @[]
-        if isObj:
-          p.parseObjPat(tmpId, stmts, popen, pbLet)
-          p.expectPunct("}")
-        else:
-          p.parseArrPat(tmpId, stmts, popen, pbLet)
-          p.expectPunct("]")
-        spec = ParamSpec(kind: pkPattern, name: tmp.ident,
+        let (tmpId, stmts) = p.parsePatternTemp(isObj, popen)
+        spec = ParamSpec(kind: pkPattern, name: tmpId.ident,
           nameNode: tmpId, patStmts: stmts, patIsObj: isObj)
       else:
         let pt = p.next()
@@ -2544,7 +2577,7 @@ proc parseParamList(p: var Parser): tuple[formal: Node,
         spec = ParamSpec(kind: pkPlain, name: pt.s,
           nameNode: ast.newIdent(pt.s, pt.ln, pt.col))
       if p.peek().kind == tkOp and p.peek().s == "=":
-        if spec.kind == pkRest:
+        if spec.kind == pkRest or spec.isRest:
           raise err(p.peek(), "rest parameter cannot have a default")
         discard p.next()
         spec.defaultExpr = p.parseExpr()
@@ -2557,6 +2590,25 @@ proc parseParamList(p: var Parser): tuple[formal: Node,
           break
       else:
         break
+  # Early error: a rest pattern makes the list non-simple, so any
+  # duplicate bound name across the formals is a SyntaxError.
+  var hasRestPattern = false
+  for spec in specs:
+    if spec.isRest:
+      hasRestPattern = true
+  if hasRestPattern:
+    var seenNames: seq[string] = @[]
+    for spec in specs:
+      var names: seq[string] = @[]
+      case spec.kind
+      of pkPlain, pkRest:
+        names.add(spec.name)
+      of pkPattern:
+        names.add(patBoundNames(spec.patStmts))
+      for nm in names:
+        if nm in seenNames:
+          raise err(p.peek(), "duplicate parameter name '" & nm & "'")
+        seenNames.add(nm)
   let hoists = p.hoists[hoistStart ..< p.hoists.len]
   p.hoists = p.hoists[0 ..< hoistStart]
   (formal, specs, hoists)
@@ -2591,7 +2643,12 @@ proc paramPrologue(specs: seq[ParamSpec], argBase: int = 0): seq[Node] =
         ast.newIdent(spec.name, spec.nameNode.ln, spec.nameNode.col),
         pack))
     of pkPattern:
-      if spec.defaultExpr != nil:
+      if spec.isRest:
+        let pack = ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
+          ast.newIdent("arguments"), ast.newIntLit(int64(i + argBase)))
+        result.add(ast.newTree(nkInfix, ast.newIdent("="),
+          spec.nameNode, pack))
+      elif spec.defaultExpr != nil:
         let cond = dynOpNode("===", spec.nameNode, undefCall())
         let assign = ast.newTree(nkInfix, ast.newIdent("="),
           spec.nameNode, spec.defaultExpr)
@@ -2635,7 +2692,12 @@ proc genParamPrologue(specs: seq[ParamSpec], argsId, thisId: Node):
         ast.newTree(nkCall, ast.newIdent("__sysPackRest"), argsId,
           ast.newIntLit(int64(i)))))
     of pkPattern:
-      result.add(bindNode(pbLet, spec.nameNode, argExpr(i)))
+      let patSrc = if spec.isRest:
+        ast.newTree(nkCall, ast.newIdent("__sysPackRest"), argsId,
+          ast.newIntLit(int64(i)))
+      else:
+        argExpr(i)
+      result.add(bindNode(pbLet, spec.nameNode, patSrc))
       if spec.defaultExpr != nil:
         result.add(undefGuard(spec.nameNode, spec.defaultExpr))
       result.add(patOpNode(
@@ -4892,7 +4954,7 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
   if accessorKind == "get" and specs.len != 0:
     raise err(p.peek(), "getter must not have parameters")
   if accessorKind == "set" and
-      (specs.len != 1 or specs[0].kind == pkRest):
+      (specs.len != 1 or specs[0].kind == pkRest or specs[0].isRest):
     # A default on the single setter parameter is grammatical
     # (and fires when the setter is called with undefined).
     raise err(p.peek(), "setter must have exactly one parameter")
@@ -4998,10 +5060,20 @@ proc parseFunctionDecl(p: var Parser, nameOpt: Node = nil,
     for spec in specs:
       argNodes.add(ast.newIdent(spec.name, spec.nameNode.ln,
         spec.nameNode.col))
+    # With a rest parameter the trailing actuals live past the
+    # declared formals, so forward the full argument list (the
+    # same shape generator-method wrappers use in the wires).
+    let hasRest = specs.len > 0 and
+      (specs[^1].kind == pkRest or specs[^1].isRest)
+    let argsForward = if hasRest:
+      ast.newTree(nkCall, ast.newIdent("__sysPackRest"),
+        ast.newIdent("arguments"), ast.newIntLit(0))
+    else:
+      arrLit(argNodes)
     let call = ast.newTree(nkCall,
       ast.newIdent(if isAsync: "__sysGenCreateA" else: "__sysGenCreate"),
       ast.newIdent(bodyName.ident, name.ln, name.col),
-      ast.newIdent("this"), arrLit(argNodes))
+      ast.newIdent("this"), argsForward)
     let factoryBody = ast.newTree(nkBlock,
       ast.newTree(nkReturn, call))
     return ast.newTree(nkProc, name, ast.newEmpty(), formal,
@@ -6370,7 +6442,7 @@ proc parseClassMember(p: var Parser): Node =
       if accKind == "get" and specs.len != 0:
         raise err(nameTok, "getter must not have parameters")
       if accKind == "set" and (specs.len != 1 or
-          specs[0].kind == pkRest):
+          specs[0].kind == pkRest or specs[0].isRest):
         raise err(nameTok, "setter must have exactly one parameter")
       return ast.newTree(nkClassAccessor, memberName,
         ast.newBoolLit(isStatic), ast.newBoolLit(isPriv),
