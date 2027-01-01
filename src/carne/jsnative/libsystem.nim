@@ -1831,6 +1831,8 @@ proc buildNumberSingleton*(p: ProcessState, rt: Runtime): Value =
   p.numberProto = proto
   ctor
 
+proc patchSysCells*(p: ProcessState, rt: Runtime, obj: Value, kind: string)
+
 proc buildStringSingleton*(p: ProcessState, rt: Runtime): Value =
   ## Lazily built `String` singleton cell.
   if p == nil or rt == nil:
@@ -1842,6 +1844,10 @@ proc buildStringSingleton*(p: ProcessState, rt: Runtime): Value =
     cast[pointer](stringValueOfCell), @[])
   p.stringCtor = ctor
   p.stringProto = proto
+  # Host statics (fromCharCode/fromCodePoint) + prototype members:
+  # the global binding is this host singleton, not the patched
+  # system-module wrapper, so value-position reads land here.
+  patchSysCells(p, rt, ctor, "String")
   ctor
 
 proc buildBooleanSingleton*(p: ProcessState, rt: Runtime): Value =
