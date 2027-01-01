@@ -1,4 +1,5 @@
 import std/[unittest, strutils]
+import carne
 import carne/runtime
 import carne/jsnative/vancode_adapter
 

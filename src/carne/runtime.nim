@@ -19,14 +19,8 @@
 
 import ./bridge
 import ./jsnative/runtime as nativeRuntime
-import ./jsnative/parser
-import vancode/frontend/ast
-import pkg/openparser/json
 
 export bridge
-# The vancode `Ast`/`Node` types returned by `getAst` (embedders
-# annotate/inspect results with them).
-export ast
 
 var loopCreatedLastRun* = false
   ## True when the most recent run on this thread created a powpow
@@ -92,22 +86,6 @@ proc tryRunCode*(code: string; sourceURL = "script.js";
     (true, runCodeEx(code, sourceURL, argv, baseDir).output, "")
   except CarneError as e:
     (false, "", e.msg)
-
-proc getAst*(code: string; sourceURL = "script.js";
-    allowTLA = false): Ast =
-  ## Parse JS source into a vancode `Ast` (no execution). Raises
-  ## CarneError with source context on parse failure, like a run.
-  try:
-    parseJsToVanCode(code, sourceURL, allowTLA)
-  except JsParseError as e:
-    raise newException(CarneError, sourceURL & "\n" &
-      lineContext(code, e.ln, e.col) &
-      "\nError (" & $e.ln & ":" & $e.col & ") " & e.msg)
-
-proc getAstJson*(code: string; sourceURL = "script.js";
-    allowTLA = false): string =
-  ## `getAst` serialized to JSON via openparser's `toJson`.
-  toJson(getAst(code, sourceURL, allowTLA))
 
 proc tryRunFile*(path: string; extraArgs: seq[string] = @[]):
     tuple[ok: bool, output: string, error: string] =
