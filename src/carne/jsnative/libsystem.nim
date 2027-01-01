@@ -8355,6 +8355,15 @@ proc toStrImpl(p: ProcessState, rt: Runtime,
       outValue[] = hostStringValue(rt,
         formatNumberRadix(asNumber(args[0]), radix))
       return 1
+  block:
+    # String wrappers carry their primitive in a hidden slot;
+    # answer directly instead of recursing through the generic
+    # toString method OrdinaryToPrimitive would find on the
+    # populated String.prototype.
+    let (foundPrim, primVal) = primSlotOf(rt, args[0], "Str")
+    if foundPrim:
+      outValue[] = primVal
+      return 1
   var ex = emptyValue()
   let prim = toPrimitiveValue(rt, addr ex, args[0], true)
   if not isEmpty(ex):
