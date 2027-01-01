@@ -503,6 +503,13 @@ proc resultsToJson*(results: seq[Test262Result]): JsonNode =
     })
 
 when isMainModule:
+  # `clue test` discovers every tests/t*.nim and executes it with
+  # no arguments; this file is a tool, not a suite, so a bare
+  # invocation must not sweep the corpus (in-process, exit 1 on
+  # any expected failure). Sweeps always pass explicit args.
+  if commandLineParams().len == 0:
+    echo "test262_runner: no arguments; pass --mode and test dirs to sweep"
+    quit(0)
   var root = defaultRoot()
   var mode = "run"
   var maxTests = 0
