@@ -1764,6 +1764,12 @@ proc fnPrototype*(p: ProcessState, rt: Runtime, fn: Value,
   if not create or p == nil or rt == nil:
     return undefinedValue()
   let obj = newObjectValue(rt)
+  discard pushRoot(rt, obj)
+  # JS installs a `constructor` backref on the prototype object;
+  # without it instances read `.constructor` as undefined (which
+  # breaks e.g. assert.throws identity checks on user errors).
+  setProp(rt, obj, "constructor", fn)
+  discard popRoot(rt)
   fnPropSet(p, rt, fn, "prototype", obj)
   obj
 
