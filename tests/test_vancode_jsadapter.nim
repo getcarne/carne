@@ -144,6 +144,31 @@ m;
   check runJsVanCode("const o = {n: 1}; o.n = 5; o.n;").output == "5"
   check runJsVanCode("let s = 1; { const s = 2; s; }").output == "2"
 
+test "vancode js adapter: tryRun embed API":
+  let ok = tryRunCode("1 + 2;")
+  check ok.ok
+  check ok.output == "3"
+  check ok.error == ""
+  let bad = tryRunCode("class C {}\nC();")
+  check not bad.ok
+  check bad.error.contains("Class constructor C cannot be invoked without 'new'")
+  let missing = tryRunFile("/nonexistent/carne-probe.js")
+  check not missing.ok
+  check missing.error.len > 0
+
+test "vancode js adapter: getAst embed API":
+  let ast = getAst("let x = 1;")
+  check ast.nodes.len == 1
+  check ast.sourcePath == "script.js"
+  let cls = getAst("class C { m() { return 1; } }", sourceURL = "c.js")
+  check cls.nodes[0].kind == nkClassDef
+  check cls.sourcePath == "c.js"
+  let json = getAstJson("let x = 1;")
+  check json.contains("\"ident\":\"x\"")
+  check json.contains("\"intVal\":1")
+  expect CarneError:
+    discard getAst("x = ;")
+
 test "vancode js adapter: modulo preserves negative zero":
   check runJsVanCode("1 / (-4 % 2);").output == "-Infinity"
   check runJsVanCode("1 / (4 % 2);").output == "Infinity"

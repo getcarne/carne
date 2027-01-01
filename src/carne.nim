@@ -1,7 +1,10 @@
 # Carne - a JavaScript runtime in Nim (pure-Nim vancode engine).
 #
-# Library API: runCode / runFile from ./carne/runtime.
-# CLI: `carne run <script.js> [args]`, --help, --version.
+# Library API (the embed surface, stdlib-free): `import carne` gives
+# `runCode`/`runFile` (raise CarneError) and non-raising
+# `tryRunCode`/`tryRunFile` from ./carne/runtime, plus the re-exported
+# bridge for registering host functions/providers.
+# CLI: `carne run <script.js> [args]`, --help, --version (stdlib only).
 
 import ./carne/runtime
 export runtime
@@ -687,4 +690,29 @@ when isMainModule and defined(features.carne.stdlib):
   quit(main())
 
 elif isMainModule:
-  error("Tried to install Carne without Standard Library. Pass `--features:stdlib`")
+  echo "Tried to install Carne without Standard Library. Pass `--features:stdlib`"
+  quit(1)
+else:
+  # Imported as a Nimble library (the embed case): thin, high-level
+  # API over the runtime facade re-exported above. Works without the
+  # stdlib feature — relative-file `require()` only, no pkg manager;
+  # host providers register through the bridge (`registerNativeStd`).
+  proc evalJs*(code: string; sourceURL = "script.js"): string =
+    ## Evaluate JS source, return the completion value as a string
+    ## ("" for undefined). Raises CarneError on JS failure.
+    runCode(code, sourceURL)
+
+  proc tryEvalJs*(code: string; sourceURL = "script.js"):
+      tuple[ok: bool, output: string, error: string] =
+    ## Non-raising `evalJs`: failures report `ok == false` with the
+    ## formatted error (source context included) in `error`.
+    tryRunCode(code, sourceURL)
+
+  proc runJsFile*(path: string): string =
+    ## Run a JS file, return its completion value. Raises CarneError.
+    runFile(path)
+
+  proc tryRunJsFile*(path: string):
+      tuple[ok: bool, output: string, error: string] =
+    ## Non-raising `runJsFile`.
+    tryRunFile(path)
