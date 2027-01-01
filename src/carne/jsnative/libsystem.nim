@@ -2707,6 +2707,8 @@ proc implSysPrivIn*(ctx: Runtime, exception: ptr Value,
 proc valueArg(args: ptr UncheckedArray[Value], argc: int32, idx: int): Value
 proc genStateOf(rt: Runtime, obj: Value): tuple[found: bool, st: int32]
 proc genIsAsyncGen(rt: Runtime, obj: Value): bool
+proc iterResultObject(ctx: Runtime, exception: ptr Value, res: Value): Value
+proc implSysIteratorClose*(ctx: Runtime, exception: ptr Value, v: Value): Value
 
 # --- Iterable materialization, Set/Map, iterators -------------------------
 # The protocol key is the legacy "@@iterator" string (no Symbol global
@@ -2746,6 +2748,27 @@ proc lookupMethodValue(ctx: Runtime, exception: ptr Value, obj: Value,
     return hit.value
   undefinedValue()
 
+proc lookupStepProp(ctx: Runtime, exception: ptr Value, obj: Value,
+    name: string): Value =
+  ## Accessor-invoking property read for iterator step results:
+  ## `done`/`value` may be getters (possibly throwing); a throw
+  ## lands in `exception`. Raw lookup would loop forever on a
+  ## poisoned step result whose `done` never reads true.
+  if not (isObjectValue(obj) or
+      (isCell(obj) and kindOfCell(obj) in {cellFunction, cellArray})):
+    return undefinedValue()
+  let key = internKeyZ(ctx, name.cstring)
+  let acc = objectLookupAccessor(ctx, obj, key)
+  if acc.code == 2:
+    if isUndefined(acc.get) or isEmpty(acc.get):
+      return undefinedValue()
+    return privInvokeAccessor(ctx, exception, obj, acc.get, acc.set,
+      undefinedValue(), true)
+  let hit = objectLookup(ctx, obj, key)
+  if hit.found:
+    return hit.value
+  undefinedValue()
+
 proc pushStringCodePoints(rt: Runtime, arr, v: Value) =
   ## Pushes v's code points (surrogate pairs combined, lone
   ## surrogates kept single) onto arr. Caller roots arr.
@@ -2764,6 +2787,93 @@ proc pushStringCodePoints(rt: Runtime, arr, v: Value) =
     arrayPush(arr, cv)
     discard popRoot(rt)
     i += n
+
+proc acquireIterator(ctx: Runtime, exception: ptr Value, v: Value): Value =
+  ## `@@iterator` acquisition shared by materialization and
+  ## pattern pulls: calls the method and validates the result
+  ## object (`next` is validated per step by the drain loop).
+  let iterFn = lookupMethodValue(ctx, exception, v, "@@iterator")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if not (isCell(iterFn) and kindOfCell(iterFn) == cellFunction):
+    return throwError(ctx, "value is not iterable", exception, "TypeError")
+  let (iterRes, iterSt) = callFunction(ctx, iterFn, @[], v)
+  if iterSt == runUncaughtThrow:
+    exception[] = iterRes
+    return emptyValue()
+  if not isRunOk(iterSt):
+    return throwError(ctx, "value is not iterable", exception, "TypeError")
+  if isEmpty(iterResultObject(ctx, exception, iterRes)):
+    return emptyValue()
+  iterRes
+
+proc drainIterator(ctx: Runtime, exception: ptr Value, iterRes: Value,
+    maxPulls: int32): Value =
+  ## Pull step values into a fresh array. `maxPulls < 0` drains to
+  ## done; otherwise pulls at most that many values and closes the
+  ## iterator when it has not reported done (array-pattern early
+  ## completion, per IteratorBindingInitialization).
+  let arr = newArrayValue(ctx, 0)
+  discard pushRoot(ctx, arr)
+  discard pushRoot(ctx, iterRes)
+  var doneSeen = false
+  var pulled: int32 = 0
+  while true:
+    if maxPulls >= 0 and pulled >= maxPulls:
+      break
+    let nextFn = lookupMethodValue(ctx, exception, iterRes, "next")
+    if not isEmpty(exception[]):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return emptyValue()
+    if not (isCell(nextFn) and kindOfCell(nextFn) == cellFunction):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return throwError(ctx, "iterator.next is not a function",
+        exception, "TypeError")
+    let (step, stepSt) = callFunction(ctx, nextFn, @[], iterRes)
+    if stepSt == runUncaughtThrow:
+      exception[] = step
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return emptyValue()
+    if not isRunOk(stepSt):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return throwError(ctx, "iterator.next is not a function",
+        exception, "TypeError")
+    if isEmpty(iterResultObject(ctx, exception, step)):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return emptyValue()
+    let doneV = lookupStepProp(ctx, exception, step, "done")
+    if not isEmpty(exception[]):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return emptyValue()
+    if isTruthyValue(doneV):
+      doneSeen = true
+      break
+    let valV = lookupStepProp(ctx, exception, step, "value")
+    if not isEmpty(exception[]):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return emptyValue()
+    discard pushRoot(ctx, valV)
+    discard pushRoot(ctx, step)
+    arrayPush(arr, valV)
+    discard popRoot(ctx)
+    discard popRoot(ctx)
+    inc pulled
+  if maxPulls >= 0 and not doneSeen:
+    discard implSysIteratorClose(ctx, exception, iterRes)
+    if not isEmpty(exception[]):
+      discard popRoot(ctx)
+      discard popRoot(ctx)
+      return emptyValue()
+  discard popRoot(ctx)
+  discard popRoot(ctx)
+  arr
 
 proc implSysIterableToArray*(ctx: Runtime, exception: ptr Value,
     v: Value): Value =
@@ -2788,54 +2898,10 @@ proc implSysIterableToArray*(ctx: Runtime, exception: ptr Value,
     pushStringCodePoints(ctx, arr, v)
     discard popRoot(ctx)
     return arr
-  let iterFn = lookupMethodValue(ctx, exception, v, "@@iterator")
+  let iterRes = acquireIterator(ctx, exception, v)
   if not isEmpty(exception[]):
     return emptyValue()
-  if not (isCell(iterFn) and kindOfCell(iterFn) == cellFunction):
-    return throwError(ctx, "value is not iterable", exception, "TypeError")
-  let (iterRes, iterSt) = callFunction(ctx, iterFn, @[], v)
-  if iterSt == runUncaughtThrow:
-    exception[] = iterRes
-    return emptyValue()
-  if not isRunOk(iterSt):
-    return throwError(ctx, "value is not iterable", exception, "TypeError")
-  let arr = newArrayValue(ctx, 0)
-  discard pushRoot(ctx, arr)
-  discard pushRoot(ctx, iterRes)
-  while true:
-    let nextFn = lookupMethodValue(ctx, exception, iterRes, "next")
-    if not isEmpty(exception[]):
-      discard popRoot(ctx)
-      discard popRoot(ctx)
-      return emptyValue()
-    if not (isCell(nextFn) and kindOfCell(nextFn) == cellFunction):
-      discard popRoot(ctx)
-      discard popRoot(ctx)
-      return throwError(ctx, "iterator.next is not a function",
-        exception, "TypeError")
-    let (step, stepSt) = callFunction(ctx, nextFn, @[], iterRes)
-    if stepSt == runUncaughtThrow:
-      exception[] = step
-      discard popRoot(ctx)
-      discard popRoot(ctx)
-      return emptyValue()
-    if not isRunOk(stepSt):
-      discard popRoot(ctx)
-      discard popRoot(ctx)
-      return throwError(ctx, "iterator.next is not a function",
-        exception, "TypeError")
-    let doneV = getProp(ctx, step, "done")
-    if isTruthyValue(doneV):
-      break
-    let valV = getProp(ctx, step, "value")
-    discard pushRoot(ctx, valV)
-    discard pushRoot(ctx, step)
-    arrayPush(arr, valV)
-    discard popRoot(ctx)
-    discard popRoot(ctx)
-  discard popRoot(ctx)
-  discard popRoot(ctx)
-  arr
+  drainIterator(ctx, exception, iterRes, -1)
 
 proc tryIterableToArray(rt: Runtime, v: Value,
     outValue: ptr Value): tuple[ok: bool, arr: Value] =
@@ -3725,6 +3791,18 @@ proc genPumpQueue(p: ProcessState, rt: Runtime, genObj: Value) =
     let sent = arrayGet(req, 1)
     let promObj = arrayGet(req, 2)
     stampGenSlot(rt, genObj, "Pending", promObj)
+    let (foundSt, stVal) = genSlotOf(rt, genObj, "State")
+    if foundSt and int32(jsToNumberValue(stVal)) == 3:
+      # Completed while requests were queued: settle them like
+      # genDriveAsync does for late requests (driving a segment
+      # would resume a cleared handle).
+      if mode == 1:
+        jsPromises.settlePromise(p, rt, promObj, true, sent)
+      else:
+        jsPromises.settlePromise(p, rt, promObj, false,
+          genResultObj(rt, if mode == 2: sent else: undefinedValue(),
+            true))
+      continue
     if not genDriveSegment(p, rt, genObj, mode, sent):
       return
 
@@ -3943,6 +4021,49 @@ proc implSysIsAsyncGenerator*(ctx: Runtime, exception: ptr Value,
   discard exception
   boolValue(genIsAsyncGen(ctx, v))
 
+proc implSysGetIterator*(ctx: Runtime, exception: ptr Value,
+    v: Value): Value =
+  ## The iterator for a for-of/for-await header value: generators
+  ## and async generators are their own iterators; other protocol
+  ## iterables go through @@iterator (result validated, next
+  ## callable). Throws through `exception`.
+  if genStateOf(ctx, v).found or genIsAsyncGen(ctx, v):
+    return v
+  let iterFn = lookupMethodValue(ctx, exception, v, "@@iterator")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if not (isCell(iterFn) and kindOfCell(iterFn) == cellFunction):
+    return throwError(ctx, "value is not iterable", exception, "TypeError")
+  let (iterRes, iterSt) = callFunction(ctx, iterFn, @[], v)
+  if iterSt == runUncaughtThrow:
+    exception[] = iterRes
+    return emptyValue()
+  if not isRunOk(iterSt):
+    return throwError(ctx, "value is not iterable", exception, "TypeError")
+  if isEmpty(iterResultObject(ctx, exception, iterRes)):
+    return emptyValue()
+  let nextFn = lookupMethodValue(ctx, exception, iterRes, "next")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  if not (isCell(nextFn) and kindOfCell(nextFn) == cellFunction):
+    return throwError(ctx, "iterator.next is not a function",
+      exception, "TypeError")
+  iterRes
+
+proc implSysIsProtocolIterable*(ctx: Runtime, exception: ptr Value,
+    v: Value): Value =
+  ## Branch test for the for-of desugar: protocol iterables other
+  ## than arrays/strings/generators drive live (materializing an
+  ## infinite iterator would hang). Lookup only: @@iterator is
+  ## not invoked here (its call count is observable).
+  if isArrayValue(v) or isStringCellValue(v) or
+      genStateOf(ctx, v).found or genIsAsyncGen(ctx, v):
+    return boolValue(false)
+  let iterFn = lookupMethodValue(ctx, exception, v, "@@iterator")
+  if not isEmpty(exception[]):
+    return emptyValue()
+  boolValue(isCell(iterFn) and kindOfCell(iterFn) == cellFunction)
+
 proc implSysIteratorClose*(ctx: Runtime, exception: ptr Value,
     v: Value): Value =
   ## Iterator close on abrupt for-of exit: call `return()` when the
@@ -3958,6 +4079,8 @@ proc implSysIteratorClose*(ctx: Runtime, exception: ptr Value,
     if not isRunOk(st):
       return throwError(ctx, "iterator return is not callable",
         exception, "TypeError")
+    if isEmpty(iterResultObject(ctx, exception, res)):
+      return emptyValue()
     return res
   undefinedValue()
 
@@ -5732,6 +5855,27 @@ proc makeSysGlobalProcs*(p: ProcessState): seq[tuple[name: string,
 
   result.add(("__sysIteratorClose", iteratorCloseImpl))
 
+  proc getIteratorImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
+      argc: int32, outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysGetIterator(ctx, ex, v))
+
+  result.add(("__sysGetIterator", getIteratorImpl))
+
+  proc isProtocolIterableImpl(rtPtr: pointer,
+      args: ptr UncheckedArray[Value], argc: int32,
+      outValue: ptr Value): cint {.closure.} =
+    let rt = cast[Runtime](rtPtr)
+    let v = valueArg(args, argc, 0)
+    callImpl(rt, outValue,
+      proc (ctx: Runtime, ex: ptr Value): Value {.closure.} =
+        implSysIsProtocolIterable(ctx, ex, v))
+
+  result.add(("__sysIsProtocolIterable", isProtocolIterableImpl))
+
   proc yieldStarThrowImpl(rtPtr: pointer, args: ptr UncheckedArray[Value],
       argc: int32, outValue: ptr Value): cint {.closure.} =
     let rt = cast[Runtime](rtPtr)
@@ -7414,11 +7558,36 @@ proc patRootArrImpl(p: ProcessState, rt: Runtime,
   if isArrayValue(src) or isStringCellValue(src):
     outValue[] = src
     return 1
-  let (matOk, mat) = tryIterableToArray(rt, src, outValue)
-  if not matOk:
+  let maxPulls = if argc >= 2: int32(jsToNumberValue(args[1])) else: -1
+  if maxPulls < 0:
+    let (matOk, mat) = tryIterableToArray(rt, src, outValue)
+    if not matOk:
+      return hostCallThrow
+    outValue[] = mat
+    return 1
+  # Pull-limited consumption for patterns without a rest element:
+  # pull at most `maxPulls` values, then close (an infinite
+  # iterator must not be drained). Sync generators are their own
+  # iterator; async generators are not sync-iterable.
+  if genIsAsyncGen(rt, src):
+    return throwJsError(rt, outValue, "TypeError",
+      "value is not iterable")
+  var ex = emptyValue()
+  try:
+    let iterRes = if genStateOf(rt, src).found: src
+      else: acquireIterator(rt, addr ex, src)
+    if not isEmpty(ex):
+      outValue[] = ex
+      return hostCallThrow
+    let arr = drainIterator(rt, addr ex, iterRes, maxPulls)
+    if not isEmpty(ex):
+      outValue[] = ex
+      return hostCallThrow
+    outValue[] = arr
+    return 1
+  except HostThrow as e:
+    outValue[] = e.value
     return hostCallThrow
-  outValue[] = mat
-  return 1
 
 proc isArrayImpl(p: ProcessState, rt: Runtime,
   args: ptr UncheckedArray[Value], argc: int32,
