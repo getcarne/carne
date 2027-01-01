@@ -2413,6 +2413,20 @@ proc isClassMeta*(rt: Runtime, v: Value): bool =
     return false
   objectLookupOwn(rt, v, internKeyZ(rt, "__new".cstring)).found
 
+proc notCallableMessage*(rt: Runtime, v: Value): string =
+  ## Node-style diagnostic for invoking a non-callable value: class
+  ## constructors name the class, everything else names its type.
+  if isClassMeta(rt, v):
+    let nm = jsDisplayString(rt, getProp(rt, v, "name"))
+    if nm.len > 0:
+      return "Class constructor " & nm &
+        " cannot be invoked without 'new'"
+    return "Class constructor cannot be invoked without 'new'"
+  if isNullOrUndefined(v):
+    return (if isNull(v): "null" else: "undefined") &
+      " is not a function"
+  jsDisplayString(rt, jsTypeofValue(rt, v)) & " is not a function"
+
 proc classChainHas*(rt: Runtime, obj: Value, meta: Value): bool =
   ## Whether `obj`'s hidden `__class` chain contains `meta`
   ## (compared by runtime cid), following `base` links.
@@ -8462,7 +8476,8 @@ proc makeCallFnProc*(p: ProcessState): HostProcImpl =
     if argc < 3 or args == nil or not isCell(args[0]) or
         kindOfCell(args[0]) != cellFunction:
       outValue[] = makeJsErrorValue(rt, "TypeError",
-        "value is not a function")
+        notCallableMessage(rt, args[0]))
+      recordCurrentThrowLoc(rt, outValue[])
       return hostCallThrow
     var argv: seq[Value] = @[]
     if isArrayValue(args[2]):

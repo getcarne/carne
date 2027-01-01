@@ -1,4 +1,4 @@
-import std/unittest
+import std/[unittest, strutils]
 import carne/runtime
 import carne/jsnative/vancode_adapter
 
@@ -112,6 +112,22 @@ test "vancode js adapter: calling a non-function throws a catchable TypeError":
   check runJsVanCode("var o = null; try { o.m(); 'no'; } catch (e) { e.name; }").output == "TypeError"
   check runJsVanCode("var o = {}; var s = 0; for (let i = 0; i < 50000; i++) { try { o.missing(i); } catch (e) { s += 1; } } s;").output == "50000"
   check runJsVanCode("var o = { ok: function(x) { return x + 1; } }; var s = 0; for (let i = 0; i < 50000; i++) s += o.ok(i); s;").output == "1250025000"
+
+test "vancode js adapter: uncaught class call reports context":
+  let res = runJsVanCode("""
+class User {
+  test() {}
+}
+console.log(User());
+""")
+  check res.status != 0
+  check res.uncaught.contains("Class constructor User cannot be invoked without 'new'")
+  check res.uncaught.contains(":4")
+  check res.uncaught.contains("console.log(User());")
+  check res.uncaught.contains("^")
+  let plain = runJsVanCode("var f = 1;\nf();")
+  check plain.uncaught.contains("number is not a function")
+  check plain.uncaught.contains(":2")
 
 test "vancode js adapter: modulo preserves negative zero":
   check runJsVanCode("1 / (-4 % 2);").output == "-Infinity"

@@ -763,6 +763,7 @@ proc requireFile(loader: NativeLoader, spec, path, cacheKey: string,
   if looksEsm(code):
     return loader.throwJs(outValue, "require: pkg \"" & spec &
       "\" uses ESM (import/export) - only CommonJS is supported")
+  loader.process.sources[path] = code
   var program: Ast
   try:
     program = parseJsToVanCode(code, path)
@@ -1126,6 +1127,18 @@ type
 proc spawnHttpWorkers(p: ProcessState; fd: cint; count: int) {.gcsafe.}
   ## Forward declaration (implementation after `runJsModuleProgram`).
 
+proc attachThrowContext(p: ProcessState, rt: Runtime, thrown: Value,
+    formatted: string): string =
+  ## Prepend Node-style source context (`path:ln`, source line, caret)
+  ## to a formatted uncaught throw when the engine recorded where the
+  ## error was raised and the source text is still available.
+  let loc = throwLocOf(rt, thrown)
+  if not loc.found or loc.ln <= 0 or loc.path notin p.sources:
+    return formatted
+  loc.path & ":" & $loc.ln & "\n" &
+    lineContext(p.sources[loc.path], loc.ln, loc.col) &
+    "\n\n" & formatted
+
 proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
     allowExprResult: bool, compat: bool, stdHome: string,
     formatValue: ValueFormatter, formatThrown: ValueFormatter,
@@ -1162,6 +1175,8 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
   process.workerAsyncSettle = asyncSettle
   process.workerAsyncSuspended = asyncSuspended
   process.workerResolve2 = resolve2
+  process.sources[sourceURL] = code
+  clearThrowLocs()
   let loader = newNativeLoader(script, ext, host, resolve, intrinsic,
     compat, stdHome, process, asyncMint, asyncSettle, asyncSuspended,
     resolve2 = resolve2)
@@ -1209,7 +1224,8 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
         result.output = ""
       elif tStatus == runUncaughtThrow:
         result.status = runUncaughtThrow
-        result.uncaught = formatThrown(rt, tThrown)
+        result.uncaught = attachThrowContext(process, rt, tThrown,
+          formatThrown(rt, tThrown))
       elif not isRunOk(tStatus):
         result.status = tStatus
       else:
@@ -1217,7 +1233,8 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
           jsPromises.topLevelResult(process)
         if tracked and settled and rejected:
           result.status = runUncaughtThrow
-          result.uncaught = formatThrown(rt, topValue)
+          result.uncaught = attachThrowContext(process, rt, topValue,
+            formatThrown(rt, topValue))
         else:
           result.exitCode = process.exitCode
           if allowExprResult:
@@ -1231,7 +1248,8 @@ proc runJsModuleProgram*(code: string, sourceURL: string, baseDir: string,
             else:
               result.output = formatValue(rt, res.result)
     elif res.status == runUncaughtThrow:
-      result.uncaught = formatThrown(rt, res.result)
+      result.uncaught = attachThrowContext(process, rt, res.result,
+        formatThrown(rt, res.result))
   finally:
     result.loopCreated = process.loop != nil
     result.printed = process.printBuffer

@@ -703,8 +703,12 @@ proc jsExtensionHook(hookCtx: pointer, rt: Runtime, execCtxPtr: pointer,
     let callee = slot(instr.a)
     if isCell(callee) and kindOfCell(callee) == cellFunction:
       return 0
-    return throwJsError(runtime, outValue, "TypeError",
-      "value is not a function")
+    let code = throwJsError(runtime, outValue, "TypeError",
+      libsystem.notCallableMessage(runtime, callee))
+    # The hook knows the exact instruction site; the context pc
+    # captured inside throwJsError may lag it under JIT tiers.
+    recordThrowLocAt(runtime, execCtxPtr, int(instr.site), outValue[])
+    return code
   of opGetLength:
     let base = slot(instr.a)
     if isCell(base) and kindOfCell(base) == cellFunction:

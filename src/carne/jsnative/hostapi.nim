@@ -199,6 +199,9 @@ type
     printBuffer*: string
       ## Captured console output lines (capped), surfaced on the
       ## run result for embedders (test262 $DONE markers).
+    sources*: Table[string, string]
+      ## Source texts by sourceURL, recorded by the loader as modules
+      ## compile; used to render source context for uncaught errors.
     genResumeStack*: seq[tuple[obj: Value, mode: int32, val: Value]]
       ## Generator-drive resume stack ((genObj, mode, sent) per live
       ## synchronous drive, innermost last) for `yield*` forwarding.
@@ -1194,8 +1197,56 @@ proc makeJsErrorValue*(rt: Runtime, name, msg: string): Value =
   discard popRoot(rt)
   obj
 
+var throwLocs* {.threadvar.}:
+  Table[tuple[rt, val: uint64], tuple[path: string, ln, col: int]]
+  ## Source locations captured when engine-raised errors are minted
+  ## (`throwJsError`), keyed by (runtime, error cell bits). Read by
+  ## the module loader when formatting an uncaught throw so the
+  ## report can carry Node-style source context; invisible to JS.
+  ## Cleared at run start (threadvar: worker threads stay separate).
+
+proc clearThrowLocs*() =
+  if throwLocs.len > 0:
+    throwLocs.clear()
+
+proc recordThrowLoc*(rt: Runtime, v: Value, path: string, ln, col: int) =
+  ## Remember the source location an engine-raised error came from.
+  if rt == nil or ln <= 0 or isEmpty(v):
+    return
+  throwLocs[(cast[uint64](cast[pointer](rt)), bitsOf(v))] = (path, ln, col)
+
+proc recordThrowLocAt*(rt: Runtime, ctxPtr: pointer, pc: int, v: Value) =
+  ## Record `v`'s location from an execution context at instruction
+  ## `pc` (the extension hook knows the exact site; host threads may
+  ## only have the context's current pc).
+  if ctxPtr == nil:
+    return
+  let (ln, col) = contextLocAt(ctxPtr, pc)
+  if ln > 0:
+    recordThrowLoc(rt, v, contextSourcePath(ctxPtr), ln, col)
+
+proc recordCurrentThrowLoc*(rt: Runtime, v: Value) =
+  ## Record `v`'s location from the innermost active context, if any.
+  if rt == nil:
+    return
+  let ctx = currentExecContext(rt)
+  if ctx != nil:
+    recordThrowLocAt(rt, ctx, contextPc(ctx), v)
+
+proc throwLocOf*(rt: Runtime, v: Value):
+    tuple[path: string, ln, col: int, found: bool] =
+  ## The captured source location for an engine-raised error value.
+  if rt == nil or isEmpty(v):
+    return ("", 0, 0, false)
+  let key = (cast[uint64](cast[pointer](rt)), bitsOf(v))
+  if key in throwLocs:
+    let loc = throwLocs[key]
+    return (loc.path, loc.ln, loc.col, true)
+  ("", 0, 0, false)
+
 proc throwJsError*(rt: Runtime, outValue: ptr Value, name, msg: string): cint =
   outValue[] = makeJsErrorValue(rt, name, msg)
+  recordCurrentThrowLoc(rt, outValue[])
   hostCallThrow
 
 proc jsBigIntBinary*(rt: Runtime, proto: Value, op: OpcodeId, a, b: Value,

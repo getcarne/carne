@@ -159,13 +159,16 @@ proc parseMeta*(source: string): Test262Meta =
       of "type": result.negativeType = val
 
 proc errorTypeName(uncaught: string): string =
-  ## `TypeError: msg` -> `TypeError`; plain messages -> "".
+  ## `TypeError: msg` -> `TypeError`; plain messages -> "". Uncaught
+  ## reports may carry leading source-context lines (path:ln, source,
+  ## caret) before the `Name: msg` line, so scan line by line.
   const names = ["Error", "TypeError", "RangeError", "SyntaxError",
     "ReferenceError", "EvalError", "URIError", "AggregateError",
     "Test262Error", "InternalError"]
-  let idx = uncaught.find(": ")
-  if idx > 0 and uncaught[0 ..< idx] in names:
-    return uncaught[0 ..< idx]
+  for line in uncaught.splitLines():
+    let idx = line.find(": ")
+    if idx > 0 and line[0 ..< idx] in names:
+      return line[0 ..< idx]
   ""
 
 proc readHarness(root, name: string): tuple[ok: bool, text: string] =
