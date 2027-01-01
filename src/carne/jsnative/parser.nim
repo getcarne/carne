@@ -2981,6 +2981,20 @@ proc parsePrimary(p: var Parser): Node =
       p.hasTopAwait = true
     let operand = p.parsePostfix(p.parsePrimary())
     return ast.newTree(nkAwait, operand)
+  if p.peek().kind == tkIdent and p.peek().s == "await" and
+      p.asyncDepth == 0 and p.funcDepth == 0 and not p.allowTopAwait and
+      not p.tyEnv.hasKey("await"):
+    # Top-level `await <operand>` juxtaposition: in required modules
+    # (allowTLA off) this is a loud parse error, not sloppy
+    # identifier `await` followed by a second expression. Sloppy
+    # identifier uses (assignment, call, member, binary) keep the
+    # contextual reading below.
+    let nxt = p.peekAt(1)
+    if nxt.ln == p.peek().ln and nxt.kind in {tkIdent, tkInt, tkFloat,
+        tkString, tkBigInt, tkRegexp, tkTemplate, tkFunction, tkClass,
+        tkNew, tkThis, tkSuper}:
+      raise err(p.peek(), "'await' is only allowed in async functions " &
+        "(top-level await is only supported in entry scripts)")
   # `async function` in expression position.
   if p.peek().kind == tkIdent and p.peek().s == "async" and
       p.peekAt(1).kind == tkFunction:
