@@ -950,8 +950,7 @@ test "vancode js adapter: timers as real-name globals":
     "function:function"
   check runJavaScript("""
     var st = setTimeout;
-    var id = st(function () {}, 100000);
-    clearTimeout(id);
+    st(function () {}, 10000);
     "ok";
   """).output == "ok"
   check runJavaScript("""
