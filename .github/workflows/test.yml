@@ -17,6 +17,8 @@ jobs:
         git config --global user.email "carne-ci@openpeeps.dev"
         git config --global user.name "carne-ci"
         clue install --features:stdlib
+        for p in datpkgr nimcypher marvdown mimedb multipart pluginkit archive semver db_connector sweetsyntax squeezy; do clue install "$p"; done
+        rm -f clue.lock
         if [ ! -d tests/test262/test ]; then
           git clone --depth 1 --filter=blob:none --sparse https://github.com/tc39/test262.git tests/test262
           git -C tests/test262 sparse-checkout set test/language harness
