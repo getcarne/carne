@@ -688,9 +688,6 @@ when isMainModule and defined(features.carne.stdlib):
       return 1
 
   quit(main())
-
-elif isMainModule:
-    {.error: "tried to install Carne without Standard Library. Pass `--features:stdlib`".}
 else:
   # Imported as a Nimble library (the embed case): thin, high-level
   # API over the runtime facade re-exported above. Works without the
