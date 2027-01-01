@@ -13,7 +13,7 @@ binDir        = "bin"
 
 requires "nim >= 2.2.0"
 requires "datpkgr >= 0.1.15"
-requires "vancode >= 0.5.11"
+requires "vancode >= 0.5.13"
 # bigints is vendored in vendor/bigints (see src/carne.nims path switch)
 
 requires "nimcypher >= 0.5.2"
